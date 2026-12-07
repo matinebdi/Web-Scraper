@@ -1,10 +1,10 @@
 import dataclasses
-from collections.abc import Iterator
 from typing import Final
 
 import pytest
 import requests
 
+from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.crawl_plan import CrawlPlan
 from scrapelab.core.extractors.link_extractor import LinkExtractor
 from scrapelab.core.paginators.no_paginator import NoPaginator
@@ -16,17 +16,6 @@ from scrapelab.core.sources.http_page_source import HttpPageSource
 START_URL: Final[str] = "https://example.com/catalogue/"
 
 
-@pytest.fixture
-def http_session() -> Iterator[requests.Session]:
-    """Hand a test a real HTTP session and close it afterwards.
-
-    Yields:
-        A new ``requests.Session``; the tests here never send a request with it.
-    """
-    with requests.Session() as session:
-        yield session
-
-
 class TestCrawlPlan:
     """Behaviour of CrawlPlan as a frozen holder of one run's objects."""
 
@@ -34,7 +23,7 @@ class TestCrawlPlan:
         """Each attribute is the very object passed in."""
         policy = UrlPolicy(START_URL)
         robots = RobotsGate(http_session, policy, RobotsRuleFinder())
-        source = HttpPageSource(http_session, policy)
+        source = HttpPageSource(http_session, policy, robots, CancelFlag())
         extractor = LinkExtractor()
         paginator = NoPaginator()
         plan = CrawlPlan(robots=robots, source=source, extractors=(extractor,), paginator=paginator)
@@ -63,9 +52,10 @@ class TestCrawlPlan:
     def _plan(self, session: requests.Session) -> CrawlPlan:
         """Build a plan for ``START_URL`` with no extractors."""
         policy = UrlPolicy(START_URL)
+        robots = RobotsGate(session, policy, RobotsRuleFinder())
         return CrawlPlan(
-            robots=RobotsGate(session, policy, RobotsRuleFinder()),
-            source=HttpPageSource(session, policy),
+            robots=robots,
+            source=HttpPageSource(session, policy, robots, CancelFlag()),
             extractors=(),
             paginator=NoPaginator(),
         )

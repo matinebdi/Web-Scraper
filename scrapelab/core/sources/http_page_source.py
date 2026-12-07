@@ -1,13 +1,21 @@
 import codecs
 import math
 import re
+import time
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
 import requests
+from urllib3.exceptions import HTTPError as TransportError
 
-from scrapelab.core.errors import DataLimitError, FetchError
+from scrapelab.core.crawl.cancel_flag import CancelFlag
+from scrapelab.core.errors import (
+    DataLimitError,
+    FetchError,
+    RobotsDisallowedError,
+    RunCancelledError,
+)
 from scrapelab.core.limits import (
     MAX_REDIRECTS,
     MAX_RESPONSE_BYTES,
@@ -15,6 +23,7 @@ from scrapelab.core.limits import (
     USER_AGENT,
 )
 from scrapelab.core.models import FetchedPage
+from scrapelab.core.policy.robots_gate import RobotsGate
 from scrapelab.core.policy.url_policy import UrlPolicy
 from scrapelab.core.sources.page_source import PageSource
 
@@ -41,23 +50,35 @@ class HttpPageSource(PageSource):
     """Downloads pages with ``requests``, following redirects one hop at a time.
 
     Every address, and every redirect hop, passes the run's ``UrlPolicy`` before it is
-    requested, so a redirect can never lead the run to another site. At most
-    ``MAX_REDIRECTS`` hops are followed. Only HTML, XHTML and plain text are accepted, and a
-    body larger than ``MAX_RESPONSE_BYTES`` is abandoned as soon as that is known. Every
-    response is closed before ``fetch`` returns or raises.
+    requested, so a redirect can never lead the run to another site, scheme or port. Every
+    redirect hop is also put to the run's ``RobotsGate`` before it is requested, so a
+    redirect cannot lead into a path robots.txt forbids; the first address is not, because
+    the crawl asks about it before calling ``fetch``. At most ``MAX_REDIRECTS`` hops are
+    followed. Only HTML, XHTML and plain text are accepted, and a body larger than
+    ``MAX_RESPONSE_BYTES`` is abandoned as soon as that is known. Every response is closed
+    before ``fetch`` returns or raises.
+
+    Each hop has ``timeout_seconds`` in all, from sending the request to the last byte of
+    the body: the connection and every wait on the server are bounded by it, and the body
+    is read in small steps against a monotonic clock. The run's ``CancelFlag`` is looked
+    at before every hop and between those steps, so Stop ends a slow download at the next
+    piece that arrives; a server that sends nothing at all is waited for until the
+    timeout.
 
     The HTTP session belongs to the caller, so ``open()`` and ``close()`` acquire and
     release nothing; they only mark when ``fetch()`` may be called.
 
     Attributes:
-        timeout_seconds: Longest time one request may take, in seconds, for connecting and
-            for each wait on the server.
+        timeout_seconds: Longest time one request may take in all, in seconds, from
+            sending it to the last byte of its answer; each redirect hop gets its own.
     """
 
     def __init__(
         self,
         session: requests.Session,
         policy: UrlPolicy,
+        robots: RobotsGate,
+        cancel: CancelFlag,
         timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
     ) -> None:
         """Create a page source for one run.
@@ -65,7 +86,9 @@ class HttpPageSource(PageSource):
         Args:
             session: HTTP session reused for every request; owned and closed by the caller.
             policy: The run's policy; checks every address and every redirect hop.
-            timeout_seconds: Longest time one request may take, in seconds. Must be
+            robots: The run's robots gate; checks every redirect hop before it is requested.
+            cancel: The run's stop request; looked at before every hop and while reading.
+            timeout_seconds: Longest time one request may take in all, in seconds. Must be
                 positive and finite.
 
         Raises:
@@ -75,13 +98,15 @@ class HttpPageSource(PageSource):
             raise ValueError(f"timeout_seconds must be positive and finite, got {timeout_seconds}")
         self._session: Final[requests.Session] = session
         self._policy: Final[UrlPolicy] = policy
+        self._robots: Final[RobotsGate] = robots
+        self._cancel: Final[CancelFlag] = cancel
         self._timeout_seconds: Final[float] = timeout_seconds
         self._opened: bool = False
         self._closed: bool = False
 
     @property
     def timeout_seconds(self) -> float:
-        """Longest time one request may take, in seconds."""
+        """Longest time one request may take in all, in seconds."""
         return self._timeout_seconds
 
     def open(self) -> None:
@@ -110,9 +135,16 @@ class HttpPageSource(PageSource):
             ValueError: If ``page_number`` is below 1.
             UrlNotAllowedError: If the address or a redirect hop is refused by the policy;
                 the refused address is never requested.
-            FetchError: If the request times out or cannot connect, the status is 400 or
-                above or not a usable answer, the content is not HTML, XHTML or plain
-                text, or there are more than ``MAX_REDIRECTS`` redirects.
+            RobotsDisallowedError: If robots.txt does not allow a redirect hop; that
+                address is never requested.
+            RobotsUnavailableError: If robots.txt was not read yet and cannot be read now
+                when a redirect hop is checked.
+            RunCancelledError: If the run's flag is raised before a hop or while the
+                body is read.
+            FetchError: If the request fails or cannot connect, the answer takes longer
+                than ``timeout_seconds`` in all, the status is 400 or above or not a
+                usable answer, the content is not HTML, XHTML or plain text, or there are
+                more than ``MAX_REDIRECTS`` redirects.
             DataLimitError: If the body is larger than ``MAX_RESPONSE_BYTES``.
         """
         if not self._opened or self._closed:
@@ -120,16 +152,41 @@ class HttpPageSource(PageSource):
         if page_number < 1:
             raise ValueError(f"page_number starts at 1, got {page_number}")
         address = self._policy.check(url)
-        for _ in range(MAX_REDIRECTS + 1):
+        for hop in range(MAX_REDIRECTS + 1):
+            self._stop_if_cancelled(address)
+            if hop > 0:
+                self._check_robots(address)
+            deadline = time.monotonic() + self._timeout_seconds
             with self._request(address) as response:
                 if response.status_code not in REDIRECT_STATUSES:
-                    return self._page_of(address, response, page_number)
+                    return self._page_of(address, response, page_number, deadline)
                 address = self._next_hop(address, response)
         raise FetchError(f"{url} redirects more than {MAX_REDIRECTS} times")
 
     def close(self) -> None:
         """Mark the source as finished; ``fetch()`` is refused from now on."""
         self._closed = True
+
+    def _stop_if_cancelled(self, address: str) -> None:
+        """Raise when the user stopped the run.
+
+        Raises:
+            RunCancelledError: If the run's flag is raised.
+        """
+        if self._cancel.is_cancelled:
+            raise RunCancelledError(f"the run was stopped while {address} was being downloaded")
+
+    def _check_robots(self, address: str) -> None:
+        """Ask robots.txt about a redirect hop before it is requested.
+
+        Raises:
+            RobotsDisallowedError: If robots.txt does not allow the address.
+            RobotsUnavailableError: If robots.txt cannot be read.
+            UrlNotAllowedError: If the policy refuses the address.
+        """
+        verdict = self._robots.check(address)
+        if not verdict.allowed:
+            raise RobotsDisallowedError(verdict)
 
     def _request(self, address: str) -> requests.Response:
         """Send one GET without following redirects, leaving the body unread.
@@ -160,12 +217,16 @@ class HttpPageSource(PageSource):
             raise FetchError(f"{address} redirects without a Location header")
         return self._policy.resolve(address, location)
 
-    def _page_of(self, address: str, response: requests.Response, page_number: int) -> FetchedPage:
-        """Check a final answer, read its body and build the page.
+    def _page_of(
+        self, address: str, response: requests.Response, page_number: int, deadline: float
+    ) -> FetchedPage:
+        """Check a final answer, read its body before ``deadline`` and build the page.
 
         Raises:
-            FetchError: If the status or the content type is not usable.
+            FetchError: If the status or the content type is not usable, or the body takes
+                too long.
             DataLimitError: If the body, or its text, is larger than ``MAX_RESPONSE_BYTES``.
+            RunCancelledError: If the run is stopped while the body is read.
         """
         status = response.status_code
         if status >= FIRST_ERROR_STATUS:
@@ -177,33 +238,53 @@ class HttpPageSource(PageSource):
         if media_type not in ACCEPTED_CONTENT_TYPES:
             shown = media_type or "none"
             raise FetchError(f"{address} is not a page: its Content-Type is {shown}")
-        body = self._read_body(address, response)
+        body = self._read_body(address, response, deadline)
         html = self._decode(body, content_type)
         if len(html.encode("utf-8", errors="surrogatepass")) > MAX_RESPONSE_BYTES:
             raise DataLimitError(f"the text of {address} is larger than {MAX_RESPONSE_BYTES} bytes")
         return FetchedPage(url=address, status_code=status, html=html, page_number=page_number)
 
-    def _read_body(self, address: str, response: requests.Response) -> bytes:
-        """Read the whole body in chunks, abandoning it past ``MAX_RESPONSE_BYTES``.
+    def _read_body(self, address: str, response: requests.Response, deadline: float) -> bytes:
+        """Read the whole body in small steps, abandoning it past ``MAX_RESPONSE_BYTES``.
+
+        Each step reads what has arrived, at most ``READ_CHUNK_BYTES``, so the clock and
+        the stop request are looked at between steps however slowly the server sends.
 
         Raises:
             DataLimitError: If the declared or the received size is over the limit.
-            FetchError: If the connection fails while the body is read.
+            FetchError: If the connection fails while the body is read, or the monotonic
+                clock passes ``deadline`` first.
+            RunCancelledError: If the run's flag is raised while the body is read.
+        """
+        self._check_declared_size(address, response)
+        body = bytearray()
+        try:
+            # Every step but the last adds at least one byte, so this bound is never reached.
+            for _ in range(MAX_RESPONSE_BYTES + 2):
+                self._stop_if_cancelled(address)
+                if time.monotonic() > deadline:
+                    message = f"{address} took longer than {self._timeout_seconds} s in all"
+                    raise FetchError(message)
+                chunk = response.raw.read1(READ_CHUNK_BYTES, decode_content=True)
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise DataLimitError(f"{address} is larger than {MAX_RESPONSE_BYTES} bytes")
+        except (TransportError, requests.RequestException, OSError) as error:
+            raise FetchError(f"could not read {address}: {error}") from error
+        return bytes(body)
+
+    def _check_declared_size(self, address: str, response: requests.Response) -> None:
+        """Refuse a body whose Content-Length is already over ``MAX_RESPONSE_BYTES``.
+
+        Raises:
+            DataLimitError: If the declared size is over the limit.
         """
         declared = response.headers.get("Content-Length", "")
         if declared.isascii() and declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
             message = f"{address} declares {declared} bytes; the limit is {MAX_RESPONSE_BYTES}"
             raise DataLimitError(message)
-        body = bytearray()
-        try:
-            # Bounded by MAX_RESPONSE_BYTES: every chunk adds at least one byte.
-            for chunk in response.iter_content(chunk_size=READ_CHUNK_BYTES):
-                body.extend(chunk)
-                if len(body) > MAX_RESPONSE_BYTES:
-                    raise DataLimitError(f"{address} is larger than {MAX_RESPONSE_BYTES} bytes")
-        except requests.RequestException as error:
-            raise FetchError(f"could not read {address}: {error}") from error
-        return bytes(body)
 
     def _decode(self, body: bytes, content_type: str) -> str:
         """Decode a body with the best-known character set, replacing undecodable bytes.

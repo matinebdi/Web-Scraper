@@ -18,6 +18,10 @@ class Paginator(ABC):
             listing ends.
 
         Raises:
-            UrlNotAllowedError: If the next address leads off the run's site.
-            ExtractionError: If the next-page selector is not valid CSS.
+            UrlNotAllowedError: If the next address is refused by the run's policy: another
+                site, another scheme or port, credentials, or a malformed or overlong
+                address. The refusal is reported, not turned into the end of the listing.
+            ExtractionError: If the page cannot be parsed to find the next address. A
+                next-page selector that is not valid CSS is refused earlier, when the
+                paginator is created.
         """

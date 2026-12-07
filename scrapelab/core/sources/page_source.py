@@ -31,8 +31,14 @@ class PageSource(ABC):
 
         Raises:
             FetchError: If the page cannot be downloaded.
-            UrlNotAllowedError: If the address, or a redirect hop, is refused by the policy.
+            UrlNotAllowedError: If the address, or a redirect hop, is refused by the policy;
+                the refused address is not read.
+            RobotsDisallowedError: If a redirect leads to an address robots.txt does not
+                allow; that page is not read.
             DataLimitError: If the page is larger than ``MAX_RESPONSE_BYTES``.
+            BrowserError: If the source uses a browser and the browser fails.
+            RunCancelledError: If the user stopped the run while the page was being
+                downloaded or loaded.
         """
 
     @abstractmethod
