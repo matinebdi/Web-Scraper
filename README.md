@@ -4,7 +4,7 @@ An educational desktop application for scraping a website without writing code. 
 
 The project is a course exercise. It is built to be polite to the sites it visits, and it is not meant for scraping at scale.
 
-**Status: under development.** The core (address policy, robots.txt check, fetching, extraction, export, storage) is written and tested. The crawl loop, the command-line entry point and the window are being added; until `main.py` lands, only the tests can be run.
+**Status: version 0.1.0.** The window, the command-line mode and the Windows installer all work. The tests run offline.
 
 ## What it does
 
@@ -17,10 +17,16 @@ The project is a course exercise. It is built to be polite to the sites it visit
 
 ## Rules it keeps
 
-- **robots.txt is obeyed strictly.** A disallowed address is refused, nothing is downloaded from it, and the rule that blocked it is shown. If robots.txt cannot be read, nothing is requested.
-- **One site per run.** Only the host of the start address is contacted; links and redirects to other sites are refused.
+- **robots.txt is obeyed strictly.** Every address is checked before it is requested, including each step of a redirect. A disallowed address is refused, nothing is downloaded from it, and the rule that blocked it is shown. If robots.txt cannot be read, nothing is requested.
+- **One site per run.** The application reads pages only from the site of the start address: same host, same scheme and same port (the one change allowed is the usual upgrade from `http` to `https`). Links and redirects that lead anywhere else are refused.
 - **A pause between pages** of at least one second, and at most 50 pages per run.
+- **Every wait has a time limit**, and Stop works while a page is still loading.
 - **Every limit is declared** in [`scrapelab/core/limits.py`](scrapelab/core/limits.py) and explained in [`docs/structure.md`](docs/structure.md).
+
+### What the rules do not cover
+
+- **In Chrome mode, the browser loads what the page asks for.** Images, scripts and fonts hosted elsewhere are requested by Chrome, as in any browser. The application itself never reads, shows or keeps a page from another site: if the page leaves the site, the run stops there.
+- **Host names are compared as written.** The application does not look up where a name points, so two names for the same server count as two sites.
 
 ## Requirements
 
@@ -43,7 +49,26 @@ uv sync
 ```sh
 uv run python main.py                                          # the window
 uv run python main.py --headless https://books.toscrape.com/   # one page, printed in the terminal
+uv run python main.py --headless https://books.toscrape.com/ --max-pages 3 --next "li.next a"
 ```
+
+In the terminal mode, `--max-pages` sets how many pages to visit and `--next` says how to reach the next one: a CSS selector for the next-page link, or an address pattern containing `{page}`. The exit code is 0 only when the run completed.
+
+Recipes, run history and exports are kept in a `scrapelab` folder in your home folder.
+
+## Windows installer
+
+The installer and the portable folder are built from the source; they are not stored in this repository.
+
+```sh
+uv run pyinstaller packaging/web_scraper.spec --noconfirm
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" packaging\web_scraper.iss
+```
+
+- The first command builds `dist/WebScraper/`, a folder that runs on its own: copy it anywhere and start `WebScraper.exe`.
+- The second command needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) and wraps that folder into `dist/WebScraper-Setup.exe`. It installs for the current user without administrator rights and adds a Start menu entry and an uninstaller.
+
+Google Chrome is not included. Windows may warn that the publisher is unknown, because the files are not signed.
 
 ## Tests and checks
 
@@ -60,4 +85,5 @@ The tests run against a small website served from `tests/data/site/` on `127.0.0
 - [`docs/structure.md`](docs/structure.md) describes every file and class, the data flow and the declared limits.
 - [`docs/diagrams/index.html`](docs/diagrams/index.html) shows the class diagrams on one page (open it in a browser).
 - `scrapelab/core/` holds the scraping logic and never imports Qt; `scrapelab/ui/` holds the PySide6 window.
+- `packaging/` holds the build description for PyInstaller, the installer script for Inno Setup and the application icon.
 - `.claude/skills/coding-standards/` holds the coding standards the project is written to, with the checker and the diagram generator.

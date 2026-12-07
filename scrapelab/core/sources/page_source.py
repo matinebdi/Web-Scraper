@@ -35,6 +35,8 @@ class PageSource(ABC):
                 the refused address is not read.
             RobotsDisallowedError: If a redirect leads to an address robots.txt does not
                 allow; that page is not read.
+            RobotsUnavailableError: If robots.txt has to be asked about a redirect and
+                cannot be read.
             DataLimitError: If the page is larger than ``MAX_RESPONSE_BYTES``.
             BrowserError: If the source uses a browser and the browser fails.
             RunCancelledError: If the user stopped the run while the page was being
