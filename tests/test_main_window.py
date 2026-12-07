@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+from datetime import datetime
 from typing import Final
 
 import pytest
@@ -7,6 +8,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton, QSplitter
 from pytestqt.qtbot import QtBot
 
+from scrapelab.core.models import DatasetKind, ExtractMode, FetchMode, RunStatus, ScrapeJob, ScrapeResult
 from scrapelab.ui.app.main_window import MIN_HEIGHT, MIN_WIDTH, NO_RECIPE_TEXT, MainWindow
 from scrapelab.ui.panels.log_panel import LogPanel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
@@ -18,6 +20,13 @@ from scrapelab.ui.panels.url_bar import UrlBar
 
 SIGNAL_TIMEOUT_MS: Final[int] = 1_000
 TOO_LONG_NAME: Final[str] = "x" * 65
+LONGEST_NAME: Final[str] = "y" * 64
+LONG_MESSAGE_CHARS: Final[int] = 2_000
+FINISHED_AT: Final[datetime] = datetime(2026, 12, 7, 18, 0, 0)
+JOB: Final[ScrapeJob] = ScrapeJob(
+    "https://example.com/", FetchMode.HTTP, ExtractMode.AUTO, frozenset({DatasetKind.LINKS}),
+    "", (), "", 1, 1.0,
+)
 
 
 class WindowParts:
@@ -129,6 +138,36 @@ class TestMainWindow:
         assert label.text() == "books catalogue"
         parts.window.set_recipe_name("")
         assert label.text() == NO_RECIPE_TEXT
+
+    def test_edited_recipe_name(self, parts: WindowParts) -> None:
+        """An edited recipe reads "<name> (edited)", even at the longest name; none stays unsaved."""
+        label = parts.window.findChild(QLabel, "recipeName")
+        assert isinstance(label, QLabel)
+        parts.window.set_recipe_name("books", edited=True)
+        assert label.text() == "books (edited)"
+        assert label.toolTip() == "books (edited)"
+        parts.window.set_recipe_name(LONGEST_NAME, edited=True)
+        assert label.text() == f"{LONGEST_NAME} (edited)"
+        parts.window.set_recipe_name("books")
+        assert label.text() == "books"
+        parts.window.set_recipe_name("", edited=True)
+        assert label.text() == NO_RECIPE_TEXT
+
+    def test_long_status_message_keeps_the_window_size(
+        self, parts: WindowParts, qtbot: QtBot
+    ) -> None:
+        """A 2,000-character run message neither widens the window nor its minimum."""
+        window = parts.window
+        window.show()
+        qtbot.waitExposed(window)
+        before = window.minimumSizeHint()
+        width = window.width()
+        message = "The site's robots.txt does not allow " + "b" * LONG_MESSAGE_CHARS
+        result = ScrapeResult(JOB, RunStatus.BLOCKED, (), 0, message, FINISHED_AT, FINISHED_AT)
+        parts.status.show_result(result)
+        assert window.minimumSizeHint().width() == before.width()
+        assert window.width() == width
+        assert window.minimumSizeHint().width() <= MIN_WIDTH
 
     def test_too_long_recipe_name_is_refused(self, parts: WindowParts) -> None:
         """A name longer than any recipe name raises and leaves the header alone."""

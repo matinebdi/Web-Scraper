@@ -37,6 +37,9 @@ COLOURS: Final[Mapping[Theme, Mapping[str, str]]] = MappingProxyType(
                 "bad_text": "#9A2418",
                 "spin_button": "#E9EEEC",
                 "spin_button_hover": "#CFD7D4",
+                "disabled_field": "#EEF2F0",
+                "disabled_border": "#DCE3E0",
+                "spin_button_disabled": "#F3F6F5",
             }
         ),
         Theme.DARK: MappingProxyType(
@@ -61,6 +64,9 @@ COLOURS: Final[Mapping[Theme, Mapping[str, str]]] = MappingProxyType(
                 "bad_text": "#F2A496",
                 "spin_button": "#8A9C97",
                 "spin_button_hover": "#A3B4AF",
+                "disabled_field": "#2A3639",
+                "disabled_border": "#3A4946",
+                "spin_button_disabled": "#56645F",
             }
         ),
     }
@@ -92,11 +98,14 @@ ACTIVE_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
     }
 )
 
+# Base is what Fusion fills a check box's square with; a style sheet rule on the check
+# box would have to draw its tick as a picture, and Qt has none built in.
 DISABLED_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
     {
         QPalette.ColorRole.WindowText: "muted",
         QPalette.ColorRole.Text: "muted",
         QPalette.ColorRole.ButtonText: "muted",
+        QPalette.ColorRole.Base: "disabled_field",
     }
 )
 
@@ -161,7 +170,9 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     selection-background-color: $accent; selection-color: $on_accent;
 }
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: $accent; }
-QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: $muted; }
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+    background: $disabled_field; border-color: $disabled_border; color: $muted;
+}
 QLineEdit[role="mono"] { font-family: $mono; }
 QSpinBox, QDoubleSpinBox { padding-right: 30px; }
 QSpinBox::up-button, QDoubleSpinBox::up-button,
@@ -181,15 +192,22 @@ QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
     background: $spin_button_hover;
 }
 QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled,
-QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled { background: $sunken; }
+QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled {
+    background: $spin_button_disabled; border-color: $disabled_border;
+}
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
     image: url($arrow_up); width: 9px; height: 9px;
 }
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
     image: url($arrow_down); width: 9px; height: 9px;
 }
-QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled,
-QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled { image: none; }
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {
+    image: url($arrow_up); width: 7px; height: 7px;
+}
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {
+    image: url($arrow_down); width: 7px; height: 7px;
+}
+QCheckBox:disabled { color: $muted; }
 
 QListWidget {
     background: $field; color: $text; border: 1px solid $border; border-radius: 6px;
@@ -205,7 +223,9 @@ QPushButton {
 }
 QPushButton:hover { border-color: $muted; }
 QPushButton:pressed { background: $header; }
-QPushButton:disabled { background: $window; color: $muted; border-color: $border; }
+QPushButton:disabled {
+    background: $disabled_field; color: $muted; border-color: $disabled_border;
+}
 QPushButton[role="primary"] {
     padding: 0 18px; background: $accent; border-color: $accent; color: $on_accent;
     font-weight: 600;
@@ -322,13 +342,20 @@ class ThemeManager:
     handle is transparent, so the panels' own lines show), ``QScrollBar`` (a slim
     rounded handle without arrow buttons), inputs and tooltips are styled by type, with
     no property needed. Spin boxes get a stacked pair of arrow buttons inside their right
-    edge, which hide their arrows while disabled.
+    edge. Disabled inputs, buttons and check boxes keep their shape but are filled with
+    ``disabled_field`` and written in ``muted``; disabled spin boxes keep smaller arrows
+    on ``spin_button_disabled``, so they stay recognisable in both themes. A check box's
+    square comes from the palette (its disabled ``Base`` is ``disabled_field``), because
+    a style sheet rule for it would need a picture of the tick.
 
     Colour keys in ``COLOURS``: ``window``, ``surface``, ``field``, ``sunken``,
     ``header``, ``border``, ``text``, ``muted``, ``accent``, ``accent_hover``,
     ``accent_soft``, ``on_accent``, ``ok_bg``, ``ok_text``, ``warn_bg``, ``warn_text``,
     ``bad_bg``, ``bad_text``, ``spin_button`` and ``spin_button_hover`` (the spin boxes'
-    arrow buttons, light in both themes because Qt's arrow pictures are near-black).
+    arrow buttons, light in both themes because Qt's arrow pictures are near-black),
+    ``disabled_field`` and ``disabled_border`` (fill and outline of disabled inputs,
+    buttons and check boxes) and ``spin_button_disabled`` (disabled arrow buttons, light
+    enough for the near-black arrows to show).
     """
 
     def __init__(self, app: QApplication, theme: Theme = DEFAULT_THEME) -> None:

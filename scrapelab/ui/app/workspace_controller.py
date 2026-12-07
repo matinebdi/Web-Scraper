@@ -55,7 +55,6 @@ MAX_RECIPE_NAME_CHARS: Final[int] = 64
 NOT_NAME_CHARACTERS: Final[re.Pattern[str]] = re.compile(r"\W+")
 NAME_EDGE_CHARACTERS: Final[str] = "-_ "
 DEFAULT_RECIPE_NAME: Final[str] = "my recipe"
-NO_ADDRESS_MESSAGE: Final[str] = "Type the address of a page first."
 NOT_STARTED_MESSAGE: Final[str] = "Nothing was started: {reason}"
 RUN_IN_PROGRESS_MESSAGE: Final[str] = (
     "A run is still going. Press Stop, or wait for it to finish, before starting another."
@@ -104,10 +103,16 @@ class WorkspaceController(QObject):
 
     Starting a run (Analyse or Run) hands the job to the runner first; only when the
     runner accepted it are the results, the preview, the robots chip and the status bar
-    cleared and Run swapped for Stop. Settings that cannot make a job, and a start while
-    a run is going, start nothing and are told in the status bar and the activity log.
-    The activity log is kept across runs: every run after the first begins with a
-    separator line.
+    cleared, the status bar set to "Starting…", Run swapped for Stop, and Analyse, the
+    Enter key and the export buttons disabled until the run ends. An address typed
+    without a scheme is completed with ``https://`` and shown so in the address bar once
+    the run has started. A blank address, one with a scheme other than http or https,
+    settings that cannot make a job, and a start while a run is going start nothing, are
+    not added to the history, and are told in the status bar and the activity log. A Run
+    whose settings or address differ from the open recipe's shows the recipe's name as
+    "<name> (edited)" in the header; saving or opening a recipe shows the plain name. The
+    activity log is kept across runs: every run after the first begins with a separator
+    line. "Enter another address" on the refusal puts the focus in the address field.
 
     While a run goes on, each picture is shown in the preview with its "Live" badge, which
     is taken away when the run ends in any way. Each scraped page fills the preview's
@@ -119,6 +124,9 @@ class WorkspaceController(QObject):
     later page keeps its datasets on show, and the status bar says it was refused. Every
     ended run is added to the history; a history that cannot be written becomes a warning
     line in the log. An unexpected error ending the run is also shown in a message box.
+
+    Closing the window hides it at once, then stops the run and waits for its thread (see
+    ``shutdown``), so a slow page never leaves a frozen window on the screen.
     """
 
     def __init__(
@@ -179,21 +187,27 @@ class WorkspaceController(QObject):
         self._pages_seen: int = 0
         self._blocking_verdict: RobotsVerdict | None = None
         self._runs_started: int = 0
-        self._recipe_name: str = ""
+        self._recipe: Recipe | None = None
         self._connect_requests()
         self._connect_run(signals)
 
     def analyse(self, url: str) -> None:
         """Run a one-page, plain-HTTP job that auto-detects every kind of content.
 
+        An address without a scheme is completed with ``https://``; when it came from the
+        address bar, the bar shows the completed address once the run has started.
+
         Args:
-            url: The page's address; surrounding whitespace is removed. A blank address
-                starts nothing and is told to the user.
+            url: The page's address; surrounding whitespace is removed. A blank address or
+                one with a scheme other than http or https starts nothing and is told to
+                the user.
         """
-        address = url.strip()
-        if not address:
-            self._refuse_start(NO_ADDRESS_MESSAGE)
+        try:
+            address = self._url_bar.completed(url)
+        except ValueError as error:
+            self._refuse_start(str(error))
             return
+        typed = url.strip()
         job = ScrapeJob(
             start_url=address,
             fetch_mode=FetchMode.HTTP,
@@ -205,19 +219,28 @@ class WorkspaceController(QObject):
             max_pages=ANALYSE_PAGES,
             delay_seconds=DEFAULT_DELAY_SECONDS,
         )
-        self._start(job)
+        if self._start(job) and self._url_bar.url() == typed:
+            self._url_bar.set_url(address)
 
     def run(self) -> None:
         """Run the job the setup panel describes, starting at the address bar's address.
 
-        Settings that cannot make a job start nothing; the reason is told to the user.
+        An address without a scheme is completed with ``https://`` and shown so once the
+        run has started. A blank address, another scheme, and settings that cannot make a
+        job start nothing; the reason is told to the user. When a recipe is open, the
+        header says whether this run's job differs from the recipe's.
         """
         try:
-            job = self._setup.job(self._url_bar.url())
+            address = self._url_bar.completed(self._url_bar.url())
+            job = self._setup.job(address)
         except ValueError as error:
             self._refuse_start(str(error))
             return
-        self._start(job)
+        if not self._start(job):
+            return
+        self._url_bar.set_url(address)
+        if self._recipe is not None:
+            self._window.set_recipe_name(self._recipe.name, edited=job != self._recipe.job)
 
     def stop(self) -> None:
         """Ask the current run to stop before its next page, and say so.
@@ -269,21 +292,23 @@ class WorkspaceController(QObject):
             text = OPEN_FAILED_TEXT.format(name=recipe.name, error=error)
             self._dialogs.show_message(OPEN_FAILED_TITLE, text)
             return
-        self._set_recipe_name(recipe.name)
+        self._set_recipe(recipe)
         self._log(LogLevel.INFO, OPENED_MESSAGE.format(name=recipe.name))
 
     def save_recipe(self) -> None:
         """Ask for a name and save the current settings and address as a recipe.
 
+        The address is completed with ``https://`` when it names no scheme, as for a run.
         Settings that cannot make a job, a name that is not file-safe and a store that
         cannot write are each told in a message box; a cancelled question does nothing.
         """
         try:
-            job = self._setup.job(self._url_bar.url())
+            job = self._setup.job(self._url_bar.completed(self._url_bar.url()))
         except ValueError as error:
             self._dialogs.show_message(SAVE_FAILED_TITLE, str(error))
             return
-        suggestion = self._recipe_name or self._suggested_recipe_name(job.start_url)
+        suggestion = self._recipe.name if self._recipe is not None else ""
+        suggestion = suggestion or self._suggested_recipe_name(job.start_url)
         name = self._dialogs.ask_recipe_name(suggestion)
         if name is None:
             return
@@ -297,7 +322,8 @@ class WorkspaceController(QObject):
         except StorageError as error:
             self._dialogs.show_message(SAVE_FAILED_TITLE, STORAGE_FAILED_TEXT.format(error=error))
             return
-        self._set_recipe_name(recipe.name)
+        self._url_bar.set_url(job.start_url)
+        self._set_recipe(recipe)
         self._log(LogLevel.INFO, SAVED_MESSAGE.format(name=recipe.name, path=path))
 
     def show_history(self) -> None:
@@ -309,11 +335,13 @@ class WorkspaceController(QObject):
         self._theme.toggle()
 
     def shutdown(self) -> None:
-        """Stop the run and wait for its thread before the window closes.
+        """Hide the window, then stop the run and wait for its thread before it closes.
 
-        Waits at most ``RUNNER_STOP_TIMEOUT_SECONDS``; the thread is never terminated. A
-        thread still running after the wait is logged.
+        The window disappears at once, so the wait never shows as a frozen window. Waits
+        at most ``RUNNER_STOP_TIMEOUT_SECONDS``; the thread is never terminated. A thread
+        still running after the wait is logged.
         """
+        self._window.hide()
         self._runner.stop()
         if self._runner.wait(RUNNER_WAIT_MS):
             return
@@ -327,6 +355,7 @@ class WorkspaceController(QObject):
         self._setup.run_requested.connect(self.run)
         self._setup.stop_requested.connect(self.stop)
         self._results.export_requested.connect(self.export)
+        self._results.new_address_requested.connect(self._url_bar.focus_address)
         self._window.open_recipe_requested.connect(self.open_recipe)
         self._window.save_recipe_requested.connect(self.save_recipe)
         self._window.history_requested.connect(self.show_history)
@@ -344,18 +373,21 @@ class WorkspaceController(QObject):
         signals.run_completed.connect(self._on_completed, queued)
         signals.run_failed.connect(self._on_failed, queued)
 
-    def _start(self, job: ScrapeJob) -> None:
+    def _start(self, job: ScrapeJob) -> bool:
         """Hand a job to the runner, then reset the panels for the new run.
 
         The panels are reset after the runner accepted the job, so a refused start leaves
         the current run's display alone. The run's signals are queued, so none of them
         is handled before this method returns.
+
+        Returns:
+            Whether the runner accepted the job; a refusal has been told to the user.
         """
         try:
             self._runner.start_job(job)
         except RunInProgressError:
             self._refuse_start(RUN_IN_PROGRESS_MESSAGE)
-            return
+            return False
         self._job = job
         self._started_at = self._now()
         self._merger = DatasetMerger()
@@ -366,11 +398,18 @@ class WorkspaceController(QObject):
         self._preview.clear()
         self._url_bar.clear_verdict()
         self._status.clearMessage()
-        self._status.show_idle()
-        self._setup.set_running(True)
+        self._status.show_starting()
+        self._set_running(True)
         if self._runs_started > 0:
             self._log(LogLevel.INFO, SEPARATOR_TEXT)
         self._runs_started += 1
+        return True
+
+    def _set_running(self, running: bool) -> None:
+        """Switch the setup panel, the address bar and the export buttons together."""
+        self._setup.set_running(running)
+        self._url_bar.set_running(running)
+        self._results.set_running(running)
 
     def _refuse_start(self, reason: str) -> None:
         """Tell the user, in the status bar and the log, why nothing was started."""
@@ -432,7 +471,7 @@ class WorkspaceController(QObject):
             self._results.show_refusal(verdict)
         else:
             self._results.show_datasets(result.datasets)
-        self._setup.set_running(False)
+        self._set_running(False)
         self._record(result)
 
     def _on_failed(self, error: str) -> None:
@@ -444,7 +483,7 @@ class WorkspaceController(QObject):
         self._status.clearMessage()
         if job is not None:
             self._status.show_result(self._failed_result(job))
-        self._setup.set_running(False)
+        self._set_running(False)
         text = UNEXPECTED_ERROR_TEXT.format(error=error)
         self._dialogs.show_message(UNEXPECTED_ERROR_TITLE, text)
 
@@ -500,10 +539,10 @@ class WorkspaceController(QObject):
         message = EXPORT_DONE_MESSAGE.format(kind=kind, folder=files[0].parent, names=names)
         self._log(LogLevel.INFO, message)
 
-    def _set_recipe_name(self, name: str) -> None:
-        """Remember the open recipe's name and show it in the header."""
-        self._recipe_name = name
-        self._window.set_recipe_name(name)
+    def _set_recipe(self, recipe: Recipe) -> None:
+        """Remember the open recipe and show its plain name in the header."""
+        self._recipe = recipe
+        self._window.set_recipe_name(recipe.name)
 
     @staticmethod
     def _suggested_recipe_name(url: str) -> str:

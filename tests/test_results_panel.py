@@ -28,6 +28,35 @@ GROWTH_STEPS: Final[int] = 10
 SETTLE_MILLISECONDS: Final[int] = 20
 
 
+class RecordingResultsPanel(ResultsPanel):
+    """A results panel that records the addresses it is asked to open, opening none.
+
+    Attributes:
+        opened: Every address ``open_in_browser`` was given, in order.
+    """
+
+    def __init__(self, preview: PreviewPanel) -> None:
+        """Build the panel with nothing opened yet.
+
+        Args:
+            preview: The preview panel shown in the first tab.
+        """
+        super().__init__(preview)
+        self.opened: list[str] = []
+
+    def open_in_browser(self, address: str) -> bool:
+        """Record the address instead of starting a web browser.
+
+        Args:
+            address: The address the panel would open.
+
+        Returns:
+            Always ``True``, as if the browser had accepted it.
+        """
+        self.opened.append(address)
+        return True
+
+
 class ResultsPanelChecks:
     """Shared helpers of the results panel tests."""
 
@@ -81,7 +110,7 @@ def panel(qtbot: QtBot, preview: PreviewPanel) -> ResultsPanel:
     Returns:
         A new panel in its empty state.
     """
-    widget = ResultsPanel(preview)
+    widget = RecordingResultsPanel(preview)
     qtbot.addWidget(widget)
     return widget
 
@@ -126,6 +155,13 @@ class TestResultsPanelTabs(ResultsPanelChecks):
         table = self._child(panel, QTableView, "datasetTable")
         assert isinstance(table, QTableView)
         assert table.editTriggers() == QTableView.EditTrigger.NoEditTriggers
+
+    def test_tables_show_no_row_numbers(self, panel: ResultsPanel) -> None:
+        """Dataset tables have no row-number column, as in the approved design."""
+        panel.show_datasets((self._dataset("Links", 2), self._dataset("Images", 3)))
+        tables = panel.findChildren(QTableView, "datasetTable")
+        assert len(tables) == 2
+        assert not any(table.verticalHeader().isVisibleTo(table) for table in tables)
 
     def test_repeated_updates_reuse_the_tables(self, panel: ResultsPanel) -> None:
         """Showing growing datasets once per page keeps one table and one model per tab."""
@@ -189,6 +225,23 @@ class TestResultsPanelExport(ResultsPanelChecks):
         panel.clear()
         assert not any(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
 
+    def test_buttons_are_disabled_while_a_run_goes_on(self, panel: ResultsPanel) -> None:
+        """Partial results cannot be exported during a run; at its end the data can."""
+        panel.show_datasets((self._dataset("Links", 1),))
+        panel.set_running(True)
+        assert not any(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
+        panel.show_datasets((self._dataset("Links", 2),))
+        assert not any(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
+        panel.set_running(False)
+        assert all(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
+
+    def test_a_run_ending_without_data_leaves_export_disabled(self, panel: ResultsPanel) -> None:
+        """A run that ends with nothing shown keeps the buttons disabled."""
+        panel.set_running(True)
+        panel.clear()
+        panel.set_running(False)
+        assert not any(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
+
     @pytest.mark.parametrize(("name", "export_format"), EXPORT_BUTTONS)
     def test_button_announces_its_format(
         self, panel: ResultsPanel, qtbot: QtBot, name: str, export_format: ExportFormat
@@ -244,3 +297,45 @@ class TestResultsPanelRefusal(ResultsPanelChecks):
         allowed = RobotsVerdict(PAGE, True, "https://books.toscrape.com/robots.txt", "")
         with pytest.raises(ValueError, match="allows"):
             panel.show_refusal(allowed)
+
+    def test_view_robots_txt_opens_the_robots_address(
+        self, panel: RecordingResultsPanel, qtbot: QtBot
+    ) -> None:
+        """"View robots.txt" opens the robots.txt that refused the address, nothing else."""
+        panel.show_refusal(BLOCKED)
+        button = self._child(panel, QPushButton, "viewRobotsButton")
+        assert button.isVisibleTo(panel)
+        QTest.mouseClick(button, LEFT)
+        assert panel.opened == [ROBOTS_URL]
+
+    @pytest.mark.parametrize("robots_url", ["", "   ", "ftp://example.com/robots.txt", "robots.txt"])
+    def test_view_robots_txt_is_hidden_without_a_web_address(
+        self, panel: RecordingResultsPanel, robots_url: str
+    ) -> None:
+        """A verdict naming no http or https robots.txt address hides the button."""
+        panel.show_refusal(RobotsVerdict(REFUSED_ADDRESS, False, robots_url, RULE))
+        assert not self._child(panel, QPushButton, "viewRobotsButton").isVisibleTo(panel)
+        assert self._child(panel, QPushButton, "anotherAddressButton").isVisibleTo(panel)
+        panel.open_robots_txt()
+        assert panel.opened == []
+
+    def test_a_later_refusal_shows_the_button_again(self, panel: RecordingResultsPanel) -> None:
+        """The button follows the verdict shown last."""
+        panel.show_refusal(RobotsVerdict(REFUSED_ADDRESS, False, "", RULE))
+        panel.show_refusal(BLOCKED)
+        assert self._child(panel, QPushButton, "viewRobotsButton").isVisibleTo(panel)
+
+    def test_enter_another_address_is_announced(self, panel: ResultsPanel, qtbot: QtBot) -> None:
+        """"Enter another address" asks for the address field."""
+        panel.show_refusal(BLOCKED)
+        with qtbot.waitSignal(panel.new_address_requested):
+            QTest.mouseClick(self._child(panel, QPushButton, "anotherAddressButton"), LEFT)
+
+    @pytest.mark.parametrize(
+        "address", ["ftp://example.com/robots.txt", "file:///C:/robots.txt", "", "example.com"]
+    )
+    def test_only_web_addresses_are_opened(self, preview: PreviewPanel, qtbot: QtBot, address: str) -> None:
+        """The real panel refuses to open anything but an http or https address."""
+        real = ResultsPanel(preview)
+        qtbot.addWidget(real)
+        assert not real.open_in_browser(address)

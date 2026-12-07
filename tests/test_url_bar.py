@@ -8,7 +8,7 @@ from pytestqt.qtbot import QtBot
 
 from scrapelab.core.limits import MAX_URL_LENGTH
 from scrapelab.core.models import RobotsVerdict
-from scrapelab.ui.panels.url_bar import UrlBar
+from scrapelab.ui.panels.url_bar import NO_ADDRESS_MESSAGE, UrlBar
 
 ADDRESS: Final[str] = "https://example.com/private/report"
 ROBOTS_URL: Final[str] = "https://example.com/robots.txt"
@@ -68,15 +68,46 @@ class TestUrlBarAddress:
             QTest.mouseClick(button, Qt.MouseButton.LeftButton)
         assert blocker.args == [ADDRESS]
 
-    def test_blank_address_requests_nothing(self, url_bar: UrlBar, qtbot: QtBot) -> None:
-        """Enter or Analyse with a blank field emits no signal."""
+    def test_blank_address_is_still_announced(self, url_bar: UrlBar, qtbot: QtBot) -> None:
+        """Analyse with a blank field announces an empty address, so the user can be told."""
+        QTest.keyClicks(self._field(url_bar), "   ")
+        with qtbot.waitSignal(url_bar.analyse_requested) as blocker:
+            QTest.mouseClick(self._button(url_bar), Qt.MouseButton.LeftButton)
+        assert blocker.args == [""]
+
+    def test_running_disables_analyse_and_enter(self, url_bar: UrlBar, qtbot: QtBot) -> None:
+        """While a run goes on, Analyse is disabled and Enter announces nothing."""
         field = self._field(url_bar)
-        button = url_bar.findChild(QPushButton, "analyseButton")
-        assert button is not None
-        QTest.keyClicks(field, "   ")
+        url_bar.set_url(ADDRESS)
+        url_bar.set_running(True)
+        assert not self._button(url_bar).isEnabled()
+        assert field.isEnabled()
         with qtbot.assertNotEmitted(url_bar.analyse_requested):
             QTest.keyClick(field, Qt.Key.Key_Return)
-            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            QTest.mouseClick(self._button(url_bar), Qt.MouseButton.LeftButton)
+        url_bar.set_running(False)
+        assert self._button(url_bar).isEnabled()
+        with qtbot.waitSignal(url_bar.analyse_requested) as blocker:
+            QTest.keyClick(field, Qt.Key.Key_Return)
+        assert blocker.args == [ADDRESS]
+
+    def test_focus_address_selects_the_whole_address(self, url_bar: UrlBar, qtbot: QtBot) -> None:
+        """Asking for another address puts the focus in the field with its text selected."""
+        url_bar.show()
+        qtbot.waitExposed(url_bar)
+        url_bar.activateWindow()
+        url_bar.set_url(ADDRESS)
+        url_bar.focus_address()
+        field = self._field(url_bar)
+        qtbot.waitUntil(field.hasFocus)
+        assert field.selectedText() == ADDRESS
+
+    @staticmethod
+    def _button(url_bar: UrlBar) -> QPushButton:
+        """The bar's Analyse button."""
+        button = url_bar.findChild(QPushButton, "analyseButton")
+        assert button is not None
+        return button
 
     @staticmethod
     def _field(url_bar: UrlBar) -> QLineEdit:
@@ -132,3 +163,49 @@ class TestUrlBarChip:
         chip = url_bar.findChild(QLabel, "robotsChip")
         assert chip is not None
         return chip
+
+
+class TestUrlBarCompletion:
+    """Checks how a typed address is completed or refused before a run."""
+
+    @pytest.mark.parametrize(
+        ("typed", "completed"),
+        [
+            ("example.com", "https://example.com"),
+            ("  example.com/list?page=2  ", "https://example.com/list?page=2"),
+            ("localhost:8000/page.html", "https://localhost:8000/page.html"),
+            ("127.0.0.1:8080", "https://127.0.0.1:8080"),
+            ("//example.com/a", "https://example.com/a"),
+            ("http://example.com/", "http://example.com/"),
+            ("HTTPS://Example.com/", "HTTPS://Example.com/"),
+        ],
+    )
+    def test_address_without_a_scheme_gets_https(self, typed: str, completed: str) -> None:
+        """An address naming no scheme gets ``https://``; http and https are kept."""
+        assert UrlBar.completed(typed) == completed
+
+    @pytest.mark.parametrize(
+        ("typed", "scheme"),
+        [
+            ("ftp://example.com/file", "ftp"),
+            ("file:///C:/Users/report.html", "file"),
+            ("mailto:someone@example.com", "mailto"),
+            ("javascript:alert(1)", "javascript"),
+        ],
+    )
+    def test_other_schemes_are_refused_in_plain_words(self, typed: str, scheme: str) -> None:
+        """Any other scheme is refused with a sentence naming it and what to type instead."""
+        with pytest.raises(ValueError, match="http:// or https://") as caught:
+            UrlBar.completed(typed)
+        assert f"“{scheme}:”" in str(caught.value)
+
+    def test_blank_address_is_refused(self) -> None:
+        """A blank address gives the same sentence as Run does."""
+        with pytest.raises(ValueError) as caught:
+            UrlBar.completed("   ")
+        assert str(caught.value) == NO_ADDRESS_MESSAGE
+
+    def test_completed_address_must_still_fit(self) -> None:
+        """An address that is too long once completed is refused instead of cut."""
+        with pytest.raises(ValueError, match="longer"):
+            UrlBar.completed("a" * MAX_URL_LENGTH)

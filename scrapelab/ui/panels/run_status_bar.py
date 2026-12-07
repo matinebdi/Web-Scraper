@@ -2,12 +2,15 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QStatusBar, QWidget
 
 from scrapelab.core.limits import MAX_PAGES
 from scrapelab.core.models import RunStatus, ScrapeResult
+from scrapelab.ui.panels.elided_label import ElidedLabel
 
 READY_TEXT: Final[str] = "Ready"
+STARTING_TEXT: Final[str] = "Starting…"
 RUNNING_TEXT: Final[str] = "Running"
 NOTHING_DOWNLOADED_TEXT: Final[str] = "Nothing downloaded"
 PROGRESS_WIDTH: Final[int] = 160
@@ -40,7 +43,9 @@ class RunStatusBar(QStatusBar):
 
     The labels carry object names a test or a style sheet can find: ``statusWord`` (with
     the ``status`` role and a ``tone``), ``pageLabel``, ``runProgress``, ``rowLabel``
-    and ``statusNote``, the last one on the right-hand side.
+    and ``statusNote``, the last one on the right-hand side. The note is shortened with
+    "…" to the width left for it, never widening the window, and its tooltip holds the
+    whole text.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -56,7 +61,7 @@ class RunStatusBar(QStatusBar):
         self._page: Final[QLabel] = QLabel(self)
         self._progress: Final[QProgressBar] = QProgressBar(self)
         self._rows: Final[QLabel] = QLabel(self)
-        self._note: Final[QLabel] = QLabel(self)
+        self._note: Final[ElidedLabel] = ElidedLabel(self)
         self._build()
         self.show_idle()
 
@@ -80,7 +85,8 @@ class RunStatusBar(QStatusBar):
         self._progress.setRange(0, max_pages)
         self._progress.setValue(page_number)
         self._progress.setVisible(True)
-        self._note.setText("Stops at 1 page" if max_pages == 1 else f"Stops at {max_pages} pages")
+        note = "Stops at 1 page" if max_pages == 1 else f"Stops at {max_pages} pages"
+        self._note.set_full_text(note)
 
     def show_rows(self, row_count: int) -> None:
         """Show how many rows the run has collected.
@@ -114,20 +120,27 @@ class RunStatusBar(QStatusBar):
         else:
             self._page.setText("1 page" if pages == 1 else f"{pages} pages")
             self.show_rows(sum(len(dataset.rows) for dataset in result.datasets))
-        self._note.setText(result.message)
-        self._note.setToolTip(result.message)
+        self._note.set_full_text(result.message)
 
     def show_idle(self) -> None:
         """Reset to "Ready" with no progress, rows or note."""
         self._set_word(READY_TEXT, "neutral")
+        self._clear_details()
+
+    def show_starting(self) -> None:
+        """Show "Starting…" with no progress, rows or note, until the run first reports."""
+        self._set_word(STARTING_TEXT, "ok")
+        self._clear_details()
+
+    def _clear_details(self) -> None:
+        """Hide the page, the progress bar and the row count, and empty the note."""
         self._page.clear()
         self._page.setVisible(False)
         self._progress.reset()
         self._progress.setVisible(False)
         self._rows.clear()
         self._rows.setVisible(False)
-        self._note.clear()
-        self._note.setToolTip("")
+        self._note.set_full_text("")
 
     def _build(self) -> None:
         """Place the labels and the progress bar in one row; the note sits on the right."""
@@ -139,7 +152,13 @@ class RunStatusBar(QStatusBar):
         self._progress.setFixedWidth(PROGRESS_WIDTH)
         self._rows.setObjectName("rowLabel")
         self._note.setObjectName("statusNote")
-        self._note.setContentsMargins(0, 0, MARGIN_X, 0)
+        self._note.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        # The gap on the right is the holder's margin: a style sheet may reset the
+        # label's own contents margins when the bar is moved into the window.
+        note_holder = QWidget(self)
+        note_layout = QHBoxLayout(note_holder)
+        note_layout.setContentsMargins(0, 0, MARGIN_X, 0)
+        note_layout.addWidget(self._note)
         row = QWidget(self)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(MARGIN_X, MARGIN_Y, 0, MARGIN_Y)
@@ -153,7 +172,7 @@ class RunStatusBar(QStatusBar):
         layout.addWidget(self._rows)
         layout.addStretch(1)
         self.addWidget(row, 1)
-        self.addPermanentWidget(self._note)
+        self.addPermanentWidget(note_holder)
 
     def _set_word(self, text: str, tone: str) -> None:
         """Change the status word and its colour."""

@@ -2,8 +2,20 @@ from collections.abc import Iterator
 from typing import Final
 
 import pytest
+from PySide6.QtCore import QPoint
 from PySide6.QtGui import QColor, QFont, QPalette
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QStyle,
+    QStyleOptionButton,
+    QStyleOptionSpinBox,
+    QWidget,
+)
 from pytestqt.qtbot import QtBot
 
 from scrapelab.ui.app.theme import Theme
@@ -11,6 +23,10 @@ from scrapelab.ui.app.theme_manager import COLOURS, ThemeManager
 
 CHIP_WIDTH: Final[int] = 120
 CHIP_HEIGHT: Final[int] = 36
+FIELD_WIDTH: Final[int] = 160
+FIELD_HEIGHT: Final[int] = 36
+# A pixel this far inside a spin button misses its border and its arrow.
+BUTTON_INSET: Final[QPoint] = QPoint(4, 3)
 
 
 @pytest.fixture
@@ -111,8 +127,61 @@ class TestThemeManager:
         theme_manager.apply(Theme.DARK)
         assert self._centre_colour(chip) == COLOURS[Theme.DARK]["ok_bg"]
 
+    @pytest.mark.parametrize("theme", list(Theme))
+    def test_disabled_check_box_square_is_filled(
+        self, theme_manager: ThemeManager, qtbot: QtBot, theme: Theme
+    ) -> None:
+        """A disabled check box keeps a visible square, filled with ``disabled_field``."""
+        theme_manager.apply(theme)
+        box = QCheckBox("Tables")
+        qtbot.addWidget(box)
+        box.setEnabled(False)
+        box.adjustSize()
+        option = QStyleOptionButton()
+        box.initStyleOption(option)
+        square = box.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, box)
+        image = box.grab().toImage()
+        centre = image.pixelColor(square.center()).name().upper()
+        assert centre == COLOURS[theme]["disabled_field"]
+        disabled_base = box.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base)
+        assert disabled_base == QColor(COLOURS[theme]["disabled_field"])
+
+    @pytest.mark.parametrize("theme", list(Theme))
+    def test_disabled_inputs_and_buttons_are_greyed(
+        self, theme_manager: ThemeManager, qtbot: QtBot, theme: Theme
+    ) -> None:
+        """Disabled fields and buttons are filled with ``disabled_field`` in both themes."""
+        theme_manager.apply(theme)
+        for widget in (QLineEdit(), QPushButton()):
+            qtbot.addWidget(widget)
+            widget.setEnabled(False)
+            widget.resize(FIELD_WIDTH, FIELD_HEIGHT)
+            assert self._centre_colour(widget) == COLOURS[theme]["disabled_field"]
+
+    @pytest.mark.parametrize("theme", list(Theme))
+    def test_disabled_spin_box_keeps_its_arrow_buttons(
+        self, theme_manager: ThemeManager, qtbot: QtBot, qapp: QApplication, theme: Theme
+    ) -> None:
+        """A disabled spin box's buttons stay, tinted ``spin_button_disabled``, arrows drawn."""
+        theme_manager.apply(theme)
+        spin = QSpinBox()
+        qtbot.addWidget(spin)
+        spin.setEnabled(False)
+        spin.resize(FIELD_WIDTH, FIELD_HEIGHT)
+        option = QStyleOptionSpinBox()
+        spin.initStyleOption(option)
+        up = spin.style().subControlRect(
+            QStyle.ComplexControl.CC_SpinBox, option, QStyle.SubControl.SC_SpinBoxUp, spin
+        )
+        image = spin.grab().toImage()
+        corner = image.pixelColor(up.topLeft() + BUTTON_INSET).name().upper()
+        assert corner == COLOURS[theme]["spin_button_disabled"]
+        colours = {image.pixelColor(x, up.center().y()).name() for x in range(up.left(), up.right())}
+        assert len(colours) > 2, "the up arrow is drawn on the button"
+        assert "image: none" not in qapp.styleSheet()
+
     @staticmethod
-    def _centre_colour(widget: QLabel) -> str:
+    def _centre_colour(widget: QWidget) -> str:
         """Colour of the pixel in the middle of a widget's picture, as ``#RRGGBB``."""
         image = widget.grab().toImage()
         return image.pixelColor(image.width() // 2, image.height() // 2).name().upper()

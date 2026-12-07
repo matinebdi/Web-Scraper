@@ -2,14 +2,15 @@ from typing import Final
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QLineEdit, QPushButton, QWidget
+from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QLabel, QLineEdit, QPushButton, QSpinBox, QWidget
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
-from scrapelab.core.limits import DEFAULT_DELAY_SECONDS
+from scrapelab.core.limits import DEFAULT_DELAY_SECONDS, MAX_DELAY_SECONDS, MAX_PAGES
 from scrapelab.core.models import DatasetKind, ExtractMode, FetchMode, FieldSpec, ScrapeJob
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
-from scrapelab.ui.panels.setup_panel import SetupPanel
+from scrapelab.ui.panels.elided_label import ElidedLabel
+from scrapelab.ui.panels.setup_panel import KIND_CHOICES, SetupPanel
 
 ADDRESS: Final[str] = "https://books.toscrape.com/catalogue/page-1.html"
 LEFT: Final[Qt.MouseButton] = Qt.MouseButton.LeftButton
@@ -192,10 +193,48 @@ class TestSetupPanelControls(SetupPanelChecks):
         with qtbot.waitSignal(panel.stop_requested):
             QTest.mouseClick(self._find(panel, QPushButton, "stopButton"), LEFT)
 
-    def test_next_page_hint_explains_both_forms(self, panel: SetupPanel) -> None:
-        """The hint below the next-page field names the selector, {page} and one page."""
-        hint = panel.findChild(QWidget, "nextPageHint")
-        assert hint is not None
-        text = hint.property("text")
-        assert isinstance(text, str)
-        assert "CSS selector" in text and "{page}" in text and "one page" in text
+    def test_next_page_hint_is_one_line_with_the_rest_as_tooltip(self, panel: SetupPanel) -> None:
+        """The hint is one short line; the tooltip names the selector, {page} and one page."""
+        hint = self._find(panel, QLabel, "nextPageHint")
+        field = self._find(panel, QLineEdit, "nextPageField")
+        assert isinstance(hint, QLabel)
+        assert not hint.wordWrap()
+        assert "\n" not in hint.text()
+        assert "CSS selector" in hint.text() and "{page}" in hint.text()
+        tooltip = hint.toolTip()
+        assert "CSS selector" in tooltip and "{page}" in tooltip and "one page" in tooltip
+        assert field.toolTip() == tooltip
+
+    def test_each_kind_has_its_description_beside_it(self, panel: SetupPanel) -> None:
+        """Every kind's description is on its row and whole in the tooltips."""
+        notes = panel.findChildren(ElidedLabel)
+        assert [note.full_text for note in notes] == [choice[2] for choice in KIND_CHOICES]
+        for (_, _, description, name), note in zip(KIND_CHOICES, notes, strict=True):
+            box = self._find(panel, QCheckBox, name)
+            assert box.toolTip() == description
+            assert note.toolTip() == description
+            assert note.property("role") == "muted"
+
+    @pytest.mark.parametrize(
+        ("name", "typed", "expected"),
+        [
+            ("maxPagesSpin", "51", MAX_PAGES),
+            ("maxPagesSpin", "0", 1),
+            ("delaySpin", "99", MAX_DELAY_SECONDS),
+        ],
+    )
+    def test_typing_beyond_a_limit_gives_the_limit(
+        self, panel: SetupPanel, qtbot: QtBot, name: str, typed: str, expected: float
+    ) -> None:
+        """A number typed past a spin box's limit becomes that limit when Enter is pressed."""
+        panel.show()
+        qtbot.waitExposed(panel)
+        spin = self._find(panel, QWidget, name)
+        assert isinstance(spin, QSpinBox | QDoubleSpinBox)
+        spin.setFocus()
+        spin.selectAll()
+        QTest.keyClicks(spin, typed)
+        QTest.keyClick(spin, Qt.Key.Key_Return)
+        assert spin.value() == expected
+        job = panel.job(ADDRESS)
+        assert expected in (job.max_pages, job.delay_seconds)

@@ -1,6 +1,7 @@
 from typing import Final
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QTabBar,
@@ -48,6 +50,10 @@ REFUSAL_EXPLANATION: Final[str] = (
 REFUSAL_ADDRESS_LABEL: Final[str] = "Address you entered"
 REFUSAL_RULE_LABEL: Final[str] = "Rule that matched, from {robots_url}"
 REFUSAL_ADVICE: Final[str] = "Try a different page on this site, or one the rule does not cover."
+VIEW_ROBOTS_TEXT: Final[str] = "View robots.txt"
+VIEW_ROBOTS_TOOLTIP: Final[str] = "Open {robots_url} in your web browser"
+ANOTHER_ADDRESS_TEXT: Final[str] = "Enter another address"
+WEB_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 NO_RULE_TEXT: Final[str] = "(robots.txt named no single rule; it refuses this address.)"
 MAX_RULE_LINES: Final[int] = 8
 RULE_EXTRA_HEIGHT: Final[int] = 6
@@ -75,7 +81,12 @@ class ResultsPanel(QWidget):
     one tab holding the empty state before any result, or one tab holding the refusal
     when robots.txt blocked the address. Above the tables sits the export row: a short
     summary of the selected dataset and the CSV, JSON, Excel and SQLite buttons, which
-    are enabled only while datasets are shown.
+    are enabled only while datasets are shown and no run is going (``set_running``).
+
+    The refusal card ends with two buttons: "View robots.txt" opens the robots.txt that
+    refused the address in the user's web browser (it is hidden when the verdict names
+    no http or https robots.txt address), and "Enter another address" asks, through
+    ``new_address_requested``, for the address field to take the focus.
 
     Rebuilding the tabs reuses the table views already made, so calling ``show_datasets``
     once per page keeps at most ``MAX_DATASETS`` tables alive; tables no longer needed
@@ -84,15 +95,19 @@ class ResultsPanel(QWidget):
     Child object names: ``resultTabs`` (the tab bar), ``resultPages``, ``exportRow``,
     ``datasetSummary``, ``exportCsvButton``, ``exportJsonButton``, ``exportExcelButton``,
     ``exportSqliteButton``, ``resultsEmpty`` (with ``emptyTitle`` and ``emptyHint``),
-    ``datasetPage`` and ``datasetTable`` (one per dataset), and ``refusalView`` (with
-    ``refusalChip``, ``refusalTitle``, ``refusalAddress``, ``refusalRuleLabel``,
-    ``refusalRule`` and ``refusalAdvice``).
+    ``datasetPage`` and ``datasetTable`` (one per dataset), and ``refusalView`` (a scroll
+    area, so the card is never squeezed in a short window, holding ``refusalContent``
+    with ``refusalChip``, ``refusalTitle``, ``refusalAddress``, ``refusalRuleLabel``,
+    ``refusalRule``, ``refusalAdvice``, ``viewRobotsButton`` and ``anotherAddressButton``).
+    Dataset tables show no row numbers.
 
     Attributes:
         export_requested: Emitted with the ``ExportFormat`` of the button the user pressed.
+        new_address_requested: Emitted when the user presses "Enter another address".
     """
 
     export_requested = Signal(object)
+    new_address_requested = Signal()
 
     def __init__(self, preview: PreviewPanel, parent: QWidget | None = None) -> None:
         """Build the panel showing the empty state.
@@ -112,15 +127,24 @@ class ResultsPanel(QWidget):
         self._summary: Final[QLabel] = QLabel(self._export_row)
         self._exports: Final[QButtonGroup] = QButtonGroup(self)
         self._empty_page: Final[QWidget] = QWidget(self._pages)
-        self._refusal_page: Final[QWidget] = QWidget(self._pages)
+        self._refusal_view: Final[QScrollArea] = QScrollArea(self._pages)
+        self._refusal_page: Final[QWidget] = QWidget(self._refusal_view)
         self._refusal_address: Final[QLabel] = QLabel(self._refusal_page)
         self._refusal_rule_label: Final[QLabel] = QLabel(self._refusal_page)
         self._refusal_rule: Final[QPlainTextEdit] = QPlainTextEdit(self._refusal_page)
+        self._robots_button: Final[QPushButton] = QPushButton(VIEW_ROBOTS_TEXT, self._refusal_page)
+        self._another_button: Final[QPushButton] = QPushButton(
+            ANOTHER_ADDRESS_TEXT, self._refusal_page
+        )
+        self._robots_url: str = ""
+        self._running: bool = False
         self._table_pages: Final[list[tuple[QWidget, QTableView, DatasetTableModel]]] = []
         self._other_page: QWidget = self._empty_page
         self._build()
         self._tabs.currentChanged.connect(self._show_tab)
         self._exports.idClicked.connect(self._request_export)
+        self._robots_button.clicked.connect(self.open_robots_txt)
+        self._another_button.clicked.connect(self._request_new_address)
         self._show_other_page(self._empty_page, EMPTY_TAB_TEXT, select=True)
 
     def show_datasets(self, datasets: tuple[Dataset, ...]) -> None:
@@ -157,13 +181,14 @@ class ResultsPanel(QWidget):
         elif selected_name in names:
             target = FIRST_RESULT_TAB + names.index(selected_name)
         self._set_result_tabs(texts, target)
-        self._set_exports_enabled(True)
+        self._update_exports()
 
     def show_refusal(self, verdict: RobotsVerdict) -> None:
         """Explain that robots.txt blocks the address, in place of the dataset tabs.
 
         The refusal tab is selected. The view names the address, the robots.txt it came
-        from and the rule that decided, and says that nothing was downloaded.
+        from and the rule that decided, and says that nothing was downloaded. "View
+        robots.txt" is shown only when the robots.txt address is an http or https one.
 
         Args:
             verdict: The refusal; it must not allow the address.
@@ -179,7 +204,11 @@ class ResultsPanel(QWidget):
         rule = verdict.rule.strip() or NO_RULE_TEXT
         self._refusal_rule.setPlainText(rule)
         self._fit_rule_height(rule)
-        self._show_other_page(self._refusal_page, REFUSED_TAB_TEXT, select=True)
+        robots_url = verdict.robots_url.strip()
+        self._robots_url = robots_url if self._is_web_address(robots_url) else ""
+        self._robots_button.setVisible(bool(self._robots_url))
+        self._robots_button.setToolTip(VIEW_ROBOTS_TOOLTIP.format(robots_url=self._robots_url))
+        self._show_other_page(self._refusal_view, REFUSED_TAB_TEXT, select=True)
 
     def datasets(self) -> tuple[Dataset, ...]:
         """Give what the dataset tabs show, for export.
@@ -192,6 +221,40 @@ class ResultsPanel(QWidget):
     def clear(self) -> None:
         """Return to the empty state; the Live preview tab and its content are kept."""
         self._show_other_page(self._empty_page, EMPTY_TAB_TEXT, select=False)
+
+    def set_running(self, running: bool) -> None:
+        """Disable the export buttons while a run is going; after it, enable them for data.
+
+        Args:
+            running: Whether a run is going on.
+        """
+        self._running = running
+        self._update_exports()
+
+    def open_robots_txt(self) -> None:
+        """Open the robots.txt of the refusal shown in the user's web browser.
+
+        Nothing happens when no refusal with an http or https robots.txt address is shown.
+        """
+        if self._robots_url:
+            self.open_in_browser(self._robots_url)
+
+    def open_in_browser(self, address: str) -> bool:
+        """Open an http or https address in the user's default web browser.
+
+        This is the only place the panel leaves the application; a test overrides it in a
+        subclass to record the address instead.
+
+        Args:
+            address: The address to open.
+
+        Returns:
+            Whether the system accepted the request; ``False`` also for any address that
+            is not an http or https one, which is never opened.
+        """
+        if not self._is_web_address(address):
+            return False
+        return QDesktopServices.openUrl(QUrl(address.strip()))
 
     def _build(self) -> None:
         """Lay out the tab strip, the export row and the stacked pages."""
@@ -261,8 +324,8 @@ class ResultsPanel(QWidget):
         return self._empty_page
 
     def _build_refusal_page(self) -> QWidget:
-        """Build the card that explains a robots.txt refusal."""
-        self._refusal_page.setObjectName("refusalView")
+        """Build the scroll area holding the card that explains a robots.txt refusal."""
+        self._refusal_page.setObjectName("refusalContent")
         card = QFrame(self._refusal_page)
         card.setProperty("role", "card")
         card.setMaximumWidth(CARD_MAX_WIDTH)
@@ -277,11 +340,20 @@ class ResultsPanel(QWidget):
         column.addLayout(self._build_refusal_address(card))
         column.addLayout(self._build_refusal_rule(card))
         column.addWidget(self._refusal_label(card, REFUSAL_ADVICE, "refusalAdvice", "hint"))
+        column.addLayout(self._build_refusal_buttons(card))
         page = QVBoxLayout(self._refusal_page)
         page.setContentsMargins(PAGE_MARGIN_X, PAGE_MARGIN_TOP, PAGE_MARGIN_X, PAGE_MARGIN_X)
         page.addLayout(self._centred(card))
         page.addStretch(1)
-        return self._refusal_page
+        self._refusal_view.setObjectName("refusalView")
+        self._refusal_view.setFrameShape(QFrame.Shape.NoFrame)
+        self._refusal_view.setWidgetResizable(True)
+        self._refusal_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._refusal_view.setWidget(self._refusal_page)
+        # The page's own background must show through, as in the other pages.
+        self._refusal_page.setAutoFillBackground(False)
+        self._refusal_view.viewport().setAutoFillBackground(False)
+        return self._refusal_view
 
     @staticmethod
     def _centred(widget: QWidget) -> QHBoxLayout:
@@ -329,6 +401,19 @@ class ResultsPanel(QWidget):
         column.addWidget(self._refusal_rule)
         return column
 
+    def _build_refusal_buttons(self, card: QFrame) -> QHBoxLayout:
+        """Build the row with "View robots.txt" and "Enter another address" on the left."""
+        self._robots_button.setParent(card)
+        self._robots_button.setObjectName("viewRobotsButton")
+        self._another_button.setParent(card)
+        self._another_button.setObjectName("anotherAddressButton")
+        row = QHBoxLayout()
+        row.setSpacing(ROW_SPACING)
+        row.addWidget(self._robots_button)
+        row.addWidget(self._another_button)
+        row.addStretch(1)
+        return row
+
     @staticmethod
     def _refusal_label(card: QFrame, text: str, name: str, role: str) -> QLabel:
         """Make one wrapped label of the refusal card with its object name and role."""
@@ -354,6 +439,7 @@ class ResultsPanel(QWidget):
         view.setTextElideMode(Qt.TextElideMode.ElideRight)
         view.horizontalHeader().setStretchLastSection(True)
         view.horizontalHeader().setMinimumSectionSize(MIN_COLUMN_WIDTH)
+        view.verticalHeader().setVisible(False)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(PAGE_MARGIN_X, 0, PAGE_MARGIN_X, PAGE_MARGIN_X)
         layout.addWidget(view)
@@ -396,7 +482,7 @@ class ResultsPanel(QWidget):
         self._other_page = page
         target = PREVIEW_TAB if on_preview and not select else FIRST_RESULT_TAB
         self._set_result_tabs([text], target)
-        self._set_exports_enabled(False)
+        self._update_exports()
 
     def _set_result_tabs(self, texts: list[str], target: int) -> None:
         """Give the tabs after Live preview these texts, select one, and show its page."""
@@ -434,8 +520,9 @@ class ResultsPanel(QWidget):
             return self._datasets[dataset_index].name
         return ""
 
-    def _set_exports_enabled(self, enabled: bool) -> None:
-        """Enable or disable the four export buttons together."""
+    def _update_exports(self) -> None:
+        """Enable the four export buttons while datasets are shown and no run is going."""
+        enabled = bool(self._datasets) and not self._running
         for button in self._exports.buttons():
             button.setEnabled(enabled)
 
@@ -446,6 +533,16 @@ class ResultsPanel(QWidget):
         margins = 2 * (self._refusal_rule.document().documentMargin() + self._refusal_rule.frameWidth())
         line_height = self._refusal_rule.fontMetrics().lineSpacing()
         self._refusal_rule.setFixedHeight(int(lines * line_height + margins) + RULE_EXTRA_HEIGHT)
+
+    def _request_new_address(self) -> None:
+        """Announce that the user pressed "Enter another address"."""
+        self.new_address_requested.emit()
+
+    @staticmethod
+    def _is_web_address(address: str) -> bool:
+        """Whether an address is a valid http or https address with a host."""
+        url = QUrl(address.strip(), QUrl.ParsingMode.StrictMode)
+        return url.isValid() and url.scheme().lower() in WEB_SCHEMES and bool(url.host())
 
     def _request_export(self, button_id: int) -> None:
         """Announce the format of the export button the user pressed."""

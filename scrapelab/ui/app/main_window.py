@@ -22,6 +22,7 @@ WINDOW_TITLE: Final[str] = "Web Scraper"
 APP_NAME: Final[str] = "Web Scraper"
 LOGO_TEXT: Final[str] = "≡›"
 NO_RECIPE_TEXT: Final[str] = "Unsaved recipe"
+EDITED_TEXT: Final[str] = "{name} (edited)"
 OPEN_RECIPE_TEXT: Final[str] = "Open recipe"
 SAVE_RECIPE_TEXT: Final[str] = "Save recipe"
 HISTORY_TEXT: Final[str] = "History"
@@ -108,12 +109,14 @@ class MainWindow(QMainWindow):
         self._theme_button.clicked.connect(self._request_theme_toggle)
         self.set_recipe_name("")
 
-    def set_recipe_name(self, name: str) -> None:
+    def set_recipe_name(self, name: str, edited: bool = False) -> None:
         """Show the open recipe's name in the header.
 
         Args:
             name: The recipe's name; empty means no recipe is open, which the header
                 shows as "Unsaved recipe". Surrounding whitespace is removed.
+            edited: Whether the settings now differ from the recipe's, shown as
+                "<name> (edited)"; ignored when no recipe is open.
 
         Raises:
             ValueError: If the name is longer than ``MAX_RECIPE_NAME_CHARS`` characters.
@@ -121,8 +124,9 @@ class MainWindow(QMainWindow):
         trimmed = name.strip()
         if len(trimmed) > MAX_RECIPE_NAME_CHARS:
             raise ValueError(f"a recipe name has at most {MAX_RECIPE_NAME_CHARS} characters")
-        self._recipe_label.setText(trimmed or NO_RECIPE_TEXT)
-        self._recipe_label.setToolTip(trimmed)
+        shown = EDITED_TEXT.format(name=trimmed) if trimmed and edited else trimmed
+        self._recipe_label.setText(shown or NO_RECIPE_TEXT)
+        self._recipe_label.setToolTip(shown)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt virtual override
         """Announce that the window is closing, then let it close.

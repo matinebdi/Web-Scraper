@@ -6,7 +6,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -14,7 +13,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -27,6 +25,9 @@ from scrapelab.core.limits import (
     MIN_DELAY_SECONDS,
 )
 from scrapelab.core.models import DatasetKind, ExtractMode, FetchMode, FieldSpec, ScrapeJob
+from scrapelab.ui.panels.bounded_double_spin_box import BoundedDoubleSpinBox
+from scrapelab.ui.panels.bounded_spin_box import BoundedSpinBox
+from scrapelab.ui.panels.elided_label import ElidedLabel
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 
 EXTRACT_SECTION: Final[str] = "WHAT TO EXTRACT"
@@ -50,7 +51,8 @@ ITEM_PLACEHOLDER: Final[str] = "article.product_pod"
 FIELDS_LABEL: Final[str] = "Fields (name and CSS selector)"
 NEXT_LABEL: Final[str] = "Next-page link"
 NEXT_PLACEHOLDER: Final[str] = "li.next a"
-NEXT_HINT: Final[str] = (
+NEXT_HINT: Final[str] = "A CSS selector, or an address with {page}."
+NEXT_TOOLTIP: Final[str] = (
     "The CSS selector of the link to the next page, such as li.next a, or an address with "
     "{page} where the page number goes, such as https://example.com/list?page={page}. "
     "Leave it empty to scrape one page."
@@ -84,8 +86,8 @@ BUTTON_MARGIN_TOP: Final[int] = 8
 SPACING: Final[int] = 14
 SECTION_GAP: Final[int] = 6
 LABEL_SPACING: Final[int] = 4
-KIND_SPACING: Final[int] = 2
-KIND_INDENT: Final[int] = 20
+KIND_ROW_SPACING: Final[int] = 6
+KIND_COLUMN_SPACING: Final[int] = 10
 GRID_SPACING: Final[int] = 12
 BUTTON_SPACING: Final[int] = 8
 SEGMENT_MARGIN: Final[int] = 3
@@ -96,10 +98,16 @@ class SetupPanel(QWidget):
     """Holds the left side of the workspace: what to extract, crawl options, Run and Stop.
 
     A segmented toggle chooses between auto-detect (one checkbox per kind of content, all
-    ticked at first) and the user's own selectors (the item selector and the fields
-    editor); only the chosen mode's controls are visible. Below them sit the crawl
-    options and the Run and Stop buttons. The panel never shows a dialog: ``job`` raises
-    ``ValueError`` with a sentence for the user and the caller decides how to show it.
+    ticked at first, each with a muted one-line description beside it, shortened with
+    "…" when the panel is too narrow and whole in its tooltip) and the user's own
+    selectors (the item selector and the fields editor); only the chosen mode's controls
+    are visible. At the window's default size everything in auto-detect mode fits
+    without scrolling. Below them sit the crawl
+    options and the Run and Stop buttons. The next-page field has a one-line hint below
+    it; the full explanation is the tooltip of both. A number typed into a spin box
+    beyond its limits becomes the nearest allowed number. The panel never shows a
+    dialog: ``job`` raises ``ValueError`` with a sentence for the user and the caller
+    decides how to show it.
 
     Child object names: ``setupSettings`` (everything disabled while running),
     ``autoModeButton``, ``selectorModeButton``, ``autoOptions``, ``selectorOptions``,
@@ -136,8 +144,8 @@ class SetupPanel(QWidget):
         self._kind_boxes: Final[dict[DatasetKind, QCheckBox]] = {}
         self._item_field: Final[QLineEdit] = QLineEdit(self._settings)
         self._next_field: Final[QLineEdit] = QLineEdit(self._settings)
-        self._pages_spin: Final[QSpinBox] = QSpinBox(self._settings)
-        self._delay_spin: Final[QDoubleSpinBox] = QDoubleSpinBox(self._settings)
+        self._pages_spin: Final[BoundedSpinBox] = BoundedSpinBox(self._settings)
+        self._delay_spin: Final[BoundedDoubleSpinBox] = BoundedDoubleSpinBox(self._settings)
         self._chrome_check: Final[QCheckBox] = QCheckBox(CHROME_TEXT, self._settings)
         self._run_button: Final[QPushButton] = QPushButton(RUN_TEXT, self)
         self._stop_button: Final[QPushButton] = QPushButton(STOP_TEXT, self)
@@ -278,22 +286,24 @@ class SetupPanel(QWidget):
         return segmented
 
     def _build_auto_options(self) -> QWidget:
-        """Build one ticked checkbox per kind, each with a muted description below."""
+        """Build one ticked checkbox per kind, each with a muted description beside it."""
         self._auto_options.setObjectName("autoOptions")
-        column = QVBoxLayout(self._auto_options)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(KIND_SPACING)
-        for kind, title, description, name in KIND_CHOICES:
+        grid = QGridLayout(self._auto_options)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(KIND_COLUMN_SPACING)
+        grid.setVerticalSpacing(KIND_ROW_SPACING)
+        for row, (kind, title, description, name) in enumerate(KIND_CHOICES):
             box = QCheckBox(title, self._auto_options)
             box.setObjectName(name)
             box.setChecked(True)
-            note = QLabel(description, self._auto_options)
+            box.setToolTip(description)
+            note = ElidedLabel(self._auto_options)
             note.setProperty("role", "muted")
-            note.setWordWrap(True)
-            note.setContentsMargins(KIND_INDENT, 0, 0, KIND_SPACING * 2)
-            column.addWidget(box)
-            column.addWidget(note)
+            note.set_full_text(description)
+            grid.addWidget(box, row, 0)
+            grid.addWidget(note, row, 1)
             self._kind_boxes[kind] = box
+        grid.setColumnStretch(1, 1)
         return self._auto_options
 
     def _build_selector_options(self) -> QWidget:
@@ -322,10 +332,11 @@ class SetupPanel(QWidget):
         self._next_field.setProperty("role", "mono")
         self._next_field.setPlaceholderText(NEXT_PLACEHOLDER)
         self._next_field.setMaxLength(MAX_URL_LENGTH)
+        self._next_field.setToolTip(NEXT_TOOLTIP)
         hint = QLabel(NEXT_HINT, self._settings)
         hint.setObjectName("nextPageHint")
         hint.setProperty("role", "muted")
-        hint.setWordWrap(True)
+        hint.setToolTip(NEXT_TOOLTIP)
         next_page = self._labelled(NEXT_LABEL, self._next_field)
         next_layout = next_page.layout()
         assert next_layout is not None, "_labelled always sets a layout"

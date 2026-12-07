@@ -6,12 +6,13 @@ from typing import Final
 
 import pytest
 import requests
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QDeadlineTimer, QEvent, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QStackedWidget,
@@ -40,6 +41,7 @@ from scrapelab.core.models import (
     FrameStage,
     PreviewFrame,
     Recipe,
+    RobotsVerdict,
     RunStatus,
     ScrapeJob,
     ScrapeResult,
@@ -64,7 +66,7 @@ from scrapelab.ui.dialogs.user_dialogs import UserDialogs
 from scrapelab.ui.panels.log_panel import LogPanel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
 from scrapelab.ui.panels.results_panel import PREVIEW_TAB_TEXT, REFUSED_TAB_TEXT, ResultsPanel
-from scrapelab.ui.panels.run_status_bar import STATUS_WORDS, RunStatusBar
+from scrapelab.ui.panels.run_status_bar import STARTING_TEXT, STATUS_WORDS, RunStatusBar
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.setup_panel import NO_ADDRESS_MESSAGE, NO_ITEM_MESSAGE, SetupPanel
 from scrapelab.ui.panels.url_bar import ALLOWED_TEXT, BLOCKED_TEXT, UrlBar
@@ -85,6 +87,13 @@ STAFF_PATH: Final[str] = "/private/staff.html"
 LISTING_PAGES: Final[int] = 3
 CARDS_PER_PAGE: Final[int] = 4
 BUG_TEXT: Final[str] = "a bug in the service"
+FOREVER: Final[QDeadlineTimer.ForeverConstant] = QDeadlineTimer.ForeverConstant.Forever
+EXPORT_BUTTON_NAMES: Final[tuple[str, ...]] = (
+    "exportCsvButton",
+    "exportJsonButton",
+    "exportExcelButton",
+    "exportSqliteButton",
+)
 PICTURE_WIDTH: Final[int] = 64
 PICTURE_HEIGHT: Final[int] = 40
 PICTURE_FILE_NAME: Final[str] = "frame.png"
@@ -133,6 +142,41 @@ class FailsOnceService(ScrapeService):
             self._failures_left -= 1
             raise KeyError(BUG_TEXT)
         return super().run(job, observer, cancel)
+
+
+class WaitWatchingRunner(ScrapeRunner):
+    """A real runner that notes whether a widget was visible each time it was waited for.
+
+    Attributes:
+        visible_at_wait: Whether the watched widget was visible, once per ``wait`` call.
+    """
+
+    def __init__(
+        self, service: ScrapeService, observer: SignalObserver, signals: RunSignals, watched: QWidget
+    ) -> None:
+        """Create a runner that watches one widget.
+
+        Args:
+            service: Runs each job.
+            observer: Receives the reports of each run.
+            signals: Where the end of each run is announced.
+            watched: The widget whose visibility is noted at every wait.
+        """
+        super().__init__(service, observer, signals)
+        self._watched: Final[QWidget] = watched
+        self.visible_at_wait: list[bool] = []
+
+    def wait(self, deadline: QDeadlineTimer | QDeadlineTimer.ForeverConstant | int = FOREVER) -> bool:
+        """Note the widget's visibility, then wait as the real runner does.
+
+        Args:
+            deadline: How long to wait, as Qt takes it.
+
+        Returns:
+            Whether the thread had ended before the deadline.
+        """
+        self.visible_at_wait.append(self._watched.isVisible())
+        return super().wait(deadline)
 
 
 class FakeUserDialogs(UserDialogs):
@@ -254,7 +298,7 @@ class Workspace:
         self.status = RunStatusBar()
         self.window = MainWindow(self.url_bar, self.setup, self.results, self.log, self.status)
         self.signals = RunSignals(self.window)
-        self.runner = ScrapeRunner(service, SignalObserver(self.signals), self.signals)
+        self.runner = self._new_runner(service)
         self.recipes = RecipeStore(folder / "recipes", JobCodec())
         self.history = HistoryStore(folder / "history.json")
         self.dialogs = FakeUserDialogs(self.window, self.recipes, self.history)
@@ -285,6 +329,17 @@ class Workspace:
             self.theme,
             self.window,
         )
+
+    def _new_runner(self, service: ScrapeService) -> ScrapeRunner:
+        """Make the runner; a subclass may return a watching one.
+
+        Args:
+            service: Runs the jobs.
+
+        Returns:
+            A real runner on the workspace's signals.
+        """
+        return ScrapeRunner(service, SignalObserver(self.signals), self.signals)
 
     def is_idle(self) -> bool:
         """Tell whether no run is going and Run is enabled again.
@@ -359,6 +414,35 @@ class Workspace:
         assert isinstance(pages, QStackedWidget), "the results panel has stacked pages"
         return pages.currentWidget()
 
+    def is_enabled(self, name: str) -> bool:
+        """Tell whether the push button with this object name is enabled.
+
+        Args:
+            name: The button's object name.
+
+        Returns:
+            Whether the button can be pressed.
+        """
+        return self._button(name).isEnabled()
+
+    def header(self) -> str:
+        """Read the recipe name the header shows.
+
+        Returns:
+            The header's recipe text.
+        """
+        return self._label("recipeName").text()
+
+    def address_field(self) -> QLineEdit:
+        """Find the address bar's text field.
+
+        Returns:
+            The field.
+        """
+        found = self.window.findChild(QLineEdit, "urlField")
+        assert isinstance(found, QLineEdit), "the address bar has a field"
+        return found
+
     def click(self, name: str) -> None:
         """Click the push button with this object name, as the user would.
 
@@ -386,6 +470,37 @@ class Workspace:
         found = self.window.findChild(QLabel, name)
         assert isinstance(found, QLabel), f"no label named {name}"
         return found
+
+
+class WatchedWorkspace(Workspace):
+    """A workspace whose runner notes whether the window was visible at each wait.
+
+    Attributes:
+        watching_runner: The runner, typed as the watching kind.
+    """
+
+    def __init__(self, service: ScrapeService, folder: Path, app: QApplication) -> None:
+        """Build the workspace around a watching runner.
+
+        Args:
+            service: Runs the jobs.
+            folder: Where exports, recipes and history are written.
+            app: The application the theme is applied to.
+        """
+        super().__init__(service, folder, app)
+        assert isinstance(self.runner, WaitWatchingRunner)
+        self.watching_runner: WaitWatchingRunner = self.runner
+
+    def _new_runner(self, service: ScrapeService) -> ScrapeRunner:
+        """Make a runner that watches the window.
+
+        Args:
+            service: Runs the jobs.
+
+        Returns:
+            The watching runner.
+        """
+        return WaitWatchingRunner(service, SignalObserver(self.signals), self.signals, self.window)
 
 
 @pytest.fixture
@@ -446,6 +561,27 @@ def failing_workspace(
     """
     service = FailsOnceService(JobPlanner(http_session, FakeDriverFactory(None)))
     built = Workspace(service, tmp_path, app_look)
+    yield built
+    built.close()
+
+
+@pytest.fixture
+def watched_workspace(
+    http_session: requests.Session, tmp_path: Path, app_look: QApplication, qtbot: QtBot
+) -> Iterator[WatchedWorkspace]:
+    """Hand a test a workspace whose runner notes the window's visibility at each wait.
+
+    Args:
+        http_session: Session the real service downloads with.
+        tmp_path: The test's own folder for exports, recipes and history.
+        app_look: The application, whose look is restored afterwards.
+        qtbot: pytest-qt's helper; asking for it makes sure the application exists.
+
+    Yields:
+        The workspace, idle.
+    """
+    service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
+    built = WatchedWorkspace(service, tmp_path, app_look)
     yield built
     built.close()
 
@@ -676,6 +812,22 @@ class TestStartAndStop:
         assert not workspace.runner.isRunning()
         assert time.monotonic() - started < PROMPT_STOP_SECONDS
 
+    def test_closing_hides_the_window_before_waiting(
+        self, watched_workspace: WatchedWorkspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Closing during a slow run hides the window first, then waits for the thread."""
+        workspace = watched_workspace
+        workspace.window.show()
+        qtbot.waitExposed(workspace.window)
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        assert workspace.window.close()
+        assert workspace.watching_runner.visible_at_wait[:1] == [False]
+        assert not workspace.runner.isRunning()
+
     def test_shutdown_without_a_run_returns_at_once(self, workspace: Workspace) -> None:
         """Shutting down an idle workspace neither blocks nor logs anything."""
         workspace.controller.shutdown()
@@ -705,6 +857,108 @@ class TestStartAndStop:
         path = folder / PICTURE_FILE_NAME
         assert image.save(str(path))
         return path.read_bytes()
+
+
+class TestRunFeedback:
+    """What the window shows and allows from pressing Run until the run has ended."""
+
+    def test_status_says_starting_until_the_first_report(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Right after Run the status bar says "Starting…", never "Ready"."""
+        workspace.url_bar.set_url(sample_site.url(HOME_PATH))
+        workspace.click("runButton")
+        assert workspace.status_word() == STARTING_TEXT
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.COMPLETED]
+
+    def test_analyse_enter_and_export_are_off_during_a_run(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """During a run Analyse, Enter and export are off; afterwards they work again."""
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.click("runButton")
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        assert not workspace.is_enabled("analyseButton")
+        assert not any(workspace.is_enabled(name) for name in EXPORT_BUTTON_NAMES)
+        with qtbot.assertNotEmitted(workspace.url_bar.analyse_requested):
+            QTest.keyClick(workspace.address_field(), Qt.Key.Key_Return)
+        assert RUN_IN_PROGRESS_MESSAGE not in workspace.log_text()
+        workspace.click("stopButton")
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert workspace.is_enabled("analyseButton")
+        assert all(workspace.is_enabled(name) for name in EXPORT_BUTTON_NAMES)
+
+    def test_run_without_data_leaves_export_off(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A refused run ends with nothing to export, so the buttons stay off."""
+        workspace.url_bar.set_url(sample_site.url(STAFF_PATH))
+        workspace.click("analyseButton")
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.is_enabled("analyseButton")
+        assert not any(workspace.is_enabled(name) for name in EXPORT_BUTTON_NAMES)
+
+    def test_blank_analyse_tells_the_user(self, workspace: Workspace) -> None:
+        """Analyse with an empty address says what is missing, as Run does."""
+        workspace.click("analyseButton")
+        assert NO_ADDRESS_MESSAGE in workspace.status.currentMessage()
+        assert NO_ADDRESS_MESSAGE in workspace.log_text()
+        assert workspace.history.records() == ()
+
+    def test_address_without_a_scheme_gets_https(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """``host/page`` runs as ``https://host/page``, which the address bar then shows."""
+        typed = sample_site.url(HOME_PATH).removeprefix("http://")
+        workspace.url_bar.set_url(typed)
+        workspace.click("runButton")
+        assert workspace.url_bar.url() == f"https://{typed}"
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert [record.start_url for record in workspace.history.records()] == [f"https://{typed}"]
+
+    def test_analyse_completes_the_address_too(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Analyse from the bar completes the address in the bar in the same way."""
+        typed = sample_site.url(HOME_PATH).removeprefix("http://")
+        workspace.url_bar.set_url(typed)
+        workspace.click("analyseButton")
+        assert workspace.url_bar.url() == f"https://{typed}"
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+
+    @pytest.mark.parametrize("address", ["ftp://example.com/file.txt", "mailto:me@example.com"])
+    def test_other_schemes_start_nothing(
+        self, workspace: Workspace, sample_site: SampleSite, address: str
+    ) -> None:
+        """An address of another scheme is refused in plain words and leaves no history."""
+        workspace.url_bar.set_url(address)
+        workspace.click("runButton")
+        workspace.controller.analyse(address)
+        assert "http:// or https://" in workspace.status.currentMessage()
+        assert workspace.log_text().count("http:// or https://") == 2
+        assert workspace.url_bar.url() == address
+        assert workspace.is_idle()
+        assert workspace.history.records() == ()
+        assert sample_site.hits == ()
+
+    def test_enter_another_address_focuses_the_field(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """The refusal's "Enter another address" selects the address for typing over."""
+        address = "https://example.com/private/report"
+        workspace.window.show()
+        qtbot.waitExposed(workspace.window)
+        workspace.window.activateWindow()
+        workspace.url_bar.set_url(address)
+        verdict = RobotsVerdict(address, False, "https://example.com/robots.txt", "Disallow: /")
+        workspace.results.show_refusal(verdict)
+        workspace.click("anotherAddressButton")
+        field = workspace.address_field()
+        qtbot.waitUntil(field.hasFocus)
+        assert field.selectedText() == address
 
 
 class TestExport:
@@ -792,6 +1046,55 @@ class TestRecipesAndHeader:
         assert "Opened the recipe" in workspace.log_text()
         workspace.controller.save_recipe()
         assert workspace.dialogs.name_suggestions[-1] == "listing pages"
+
+    def test_header_marks_a_run_with_other_settings_as_edited(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A run whose settings differ from the recipe's shows "(edited)" until saved."""
+        job = SiteJobs.listing(sample_site, MIN_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.dialogs.recipe_name = "listing pages"
+        workspace.controller.save_recipe()
+        workspace.setup.set_job(replace(job, max_pages=1))
+        workspace.controller.run()
+        assert workspace.header() == "listing pages (edited)"
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        workspace.controller.save_recipe()
+        assert workspace.header() == "listing pages"
+        workspace.controller.run()
+        assert workspace.header() == "listing pages"
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+
+    def test_opening_the_recipe_shows_the_plain_name(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Opening the recipe after an edited run shows its plain name again."""
+        job = SiteJobs.listing(sample_site, MIN_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.dialogs.recipe_name = "listing pages"
+        workspace.controller.save_recipe()
+        workspace.url_bar.set_url(sample_site.url(HOME_PATH))
+        workspace.controller.run()
+        assert workspace.header() == "listing pages (edited)"
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        workspace.dialogs.recipe_to_open = "listing pages"
+        workspace.controller.open_recipe()
+        assert workspace.header() == "listing pages"
+
+    def test_analyse_does_not_mark_the_recipe_edited(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Analyse runs its own fixed job, so the recipe's settings are not changed by it."""
+        job = SiteJobs.listing(sample_site, MIN_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.dialogs.recipe_name = "listing pages"
+        workspace.controller.save_recipe()
+        workspace.click("analyseButton")
+        assert workspace.header() == "listing pages"
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
 
     def test_bad_recipe_name_is_refused(
         self, workspace: Workspace, sample_site: SampleSite
