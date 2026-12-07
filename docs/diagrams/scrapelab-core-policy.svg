@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1304" height="172" viewBox="0 0 1304 172" role="img" aria-label="The 3 classes in scrapelab/core/policy."><style>svg{--panel:#FFFFFF;--line:#B9C4C0;--muted:#51605B;--accent:#0B6E63;--soft:#DFF0EC;--sans:'IBM Plex Sans','Segoe UI',system-ui,sans-serif;--mono:'IBM Plex Mono',Consolas,monospace;color:#17201E}.bg{fill:#F1F4F3}
+.bx{fill:var(--panel);stroke:var(--line);stroke-width:1.4}
+.bx.new{stroke:var(--accent);stroke-width:2.4}
+.bx.plan{stroke-dasharray:6 4}
+.hd{fill:var(--soft)}
+.sep{stroke:var(--line);stroke-width:1}
+.kd{fill:var(--muted);font-family:var(--sans);font-size:10px;font-weight:600;letter-spacing:0.08em}
+.nm{fill:currentColor;font-family:var(--sans);font-size:14px;font-weight:600}
+.nm.ab{font-style:italic}
+.ex{fill:var(--muted);font-family:var(--sans);font-size:11px}
+.tx{fill:currentColor;font-family:var(--mono);font-size:11.5px}
+.co{fill:var(--muted);font-family:var(--mono);font-size:11.5px}
+.inh{stroke:currentColor;stroke-width:1.3;fill:none}
+.tri{fill:var(--panel);stroke:currentColor;stroke-width:1.3}
+</style><rect class="bg" width="100%" height="100%"/><rect class="bx" x="20" y="20" width="384" height="132" rx="5"/><text class="kd" x="32" y="37">CLASS</text><text class="nm" x="32" y="55">UrlPolicy</text><line class="sep" x1="20" y1="64" x2="404" y2="64"/><text class="tx" x="32" y="82">start_url: str</text><text class="tx" x="32" y="98">allowed_host: str</text><line class="sep" x1="20" y1="108" x2="404" y2="108"/><text class="tx" x="32" y="126">check(url: str) -&gt; str</text><text class="tx" x="32" y="142">resolve(base_url: str, link: str) -&gt; str</text><rect class="bx" x="460" y="20" width="384" height="72" rx="5"/><text class="kd" x="472" y="37">CLASS</text><text class="nm" x="472" y="55">RobotsRuleFinder</text><line class="sep" x1="460" y1="64" x2="844" y2="64"/><text class="tx" x="472" y="82">find(robots_text: str, url: str) -&gt; str</text><rect class="bx" x="900" y="20" width="384" height="132" rx="5"/><text class="kd" x="912" y="37">CLASS</text><text class="nm" x="912" y="55">RobotsGate</text><line class="sep" x1="900" y1="64" x2="1284" y2="64"/><text class="tx" x="912" y="82">check(url: str) -&gt; RobotsVerdict</text><line class="sep" x1="900" y1="92" x2="1284" y2="92"/><text class="co" x="912" y="110">→ UrlPolicy: locates robots.txt with</text><text class="co" x="912" y="126">→ RobotsRuleFinder: finds the rule to show with</text><text class="co" x="912" y="142">→ RobotsVerdict: returns</text></svg>
