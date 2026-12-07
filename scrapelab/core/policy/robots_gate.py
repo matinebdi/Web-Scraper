@@ -1,0 +1,187 @@
+from collections.abc import Mapping
+from http import HTTPStatus
+from types import MappingProxyType
+from typing import Final
+
+import requests
+from protego import Protego
+
+from scrapelab.core.errors import RobotsUnavailableError, UrlNotAllowedError
+from scrapelab.core.limits import MAX_REDIRECTS, REQUEST_TIMEOUT_SECONDS, USER_AGENT
+from scrapelab.core.models import RobotsVerdict
+from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
+from scrapelab.core.policy.url_policy import UrlPolicy
+
+ROBOTS_PATH: Final[str] = "/robots.txt"
+MAX_ROBOTS_BYTES: Final[int] = 512_000
+READ_CHUNK_BYTES: Final[int] = 65_536
+ROBOTS_ENCODING: Final[str] = "utf-8-sig"
+REQUEST_HEADERS: Final[Mapping[str, str]] = MappingProxyType({"User-Agent": USER_AGENT})
+REDIRECT_STATUSES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
+SUCCESS_STATUSES: Final[range] = range(200, 300)
+CLIENT_ERROR_STATUSES: Final[range] = range(400, 500)
+
+
+class RobotsGate:
+    """Reads a site's robots.txt once per run and answers whether an address may be requested.
+
+    The file is downloaded on the first ``check()`` from the root of the run's host, with
+    this program's user agent and ``REQUEST_TIMEOUT_SECONDS``. Redirects are followed one hop
+    at a time, at most ``MAX_REDIRECTS``, and every hop must pass the run's ``UrlPolicy``. At
+    most ``MAX_ROBOTS_BYTES`` of the body are read; a longer file is cut after its last
+    complete line within that size, as RFC 9309 allows.
+
+    What the download gives is kept for the rest of the run: a 2xx answer is the rule file,
+    and a 4xx answer (other than 429) means the site has none, so every address is allowed.
+    A failure is not kept: a 5xx or 429 answer, a timeout, a connection error, a refused or
+    endless redirect raise ``RobotsUnavailableError``, and the next ``check()`` tries again.
+    Protego makes every decision; ``RobotsRuleFinder`` only finds the lines to show.
+    """
+
+    def __init__(
+        self, session: requests.Session, policy: UrlPolicy, rule_finder: RobotsRuleFinder
+    ) -> None:
+        """Create the gate for one run; nothing is downloaded until the first check.
+
+        Args:
+            session: HTTP session the robots.txt is downloaded with; owned by the caller.
+            policy: The run's policy; it locates robots.txt and checks every address and hop.
+            rule_finder: Finds the robots.txt lines shown with each verdict.
+
+        Raises:
+            UrlNotAllowedError: If the policy refuses the robots.txt address of its own host.
+        """
+        self._session: Final[requests.Session] = session
+        self._policy: Final[UrlPolicy] = policy
+        self._rule_finder: Final[RobotsRuleFinder] = rule_finder
+        self._robots_url: str = policy.resolve(policy.start_url, ROBOTS_PATH)
+        self._robots_text: str = ""
+        self._parser: Protego | None = None
+
+    def check(self, url: str) -> RobotsVerdict:
+        """Answer whether robots.txt lets this program request an address.
+
+        Args:
+            url: Absolute address about to be requested.
+
+        Returns:
+            The verdict for the address as normalised by the policy, with where robots.txt
+            was read from and the lines that decided it; the lines are empty when the site
+            has no robots.txt or no rule matches.
+
+        Raises:
+            UrlNotAllowedError: If the policy refuses the address; nothing is downloaded then.
+            RobotsUnavailableError: If robots.txt has not been read yet and cannot be read now.
+        """
+        address = self._policy.check(url)
+        parser = self._parser
+        if parser is None:
+            parser = self._load()
+        allowed = parser.can_fetch(address, USER_AGENT)
+        rule = self._rule_finder.find(self._robots_text, address)
+        return RobotsVerdict(url=address, allowed=allowed, robots_url=self._robots_url, rule=rule)
+
+    def _load(self) -> Protego:
+        """Download robots.txt, then parse and keep it for the rest of the run.
+
+        Raises:
+            RobotsUnavailableError: If the file cannot be read; nothing is kept then.
+        """
+        text = self._download()
+        parser = Protego.parse(text)
+        self._robots_text = text
+        self._parser = parser
+        return parser
+
+    def _download(self) -> str:
+        """Fetch robots.txt, following at most ``MAX_REDIRECTS`` redirects by hand.
+
+        Returns:
+            The text of the file, or an empty string when the site answers 4xx.
+
+        Raises:
+            RobotsUnavailableError: If the server fails, the request fails, or a redirect is
+                refused or one too many.
+        """
+        address = self._robots_url
+        for _ in range(MAX_REDIRECTS + 1):
+            with self._request(address) as response:
+                status = response.status_code
+                if status not in REDIRECT_STATUSES:
+                    text = self._text_of(address, response)
+                    self._robots_url = address
+                    return text
+                address = self._next_hop(address, response)
+        message = f"{self._robots_url} redirects more than {MAX_REDIRECTS} times"
+        raise RobotsUnavailableError(message)
+
+    def _request(self, address: str) -> requests.Response:
+        """Send one GET for robots.txt without following redirects.
+
+        Raises:
+            RobotsUnavailableError: If the request times out or cannot connect.
+        """
+        try:
+            return self._session.get(
+                address,
+                headers=REQUEST_HEADERS,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+        except requests.RequestException as error:
+            raise RobotsUnavailableError(f"could not request {address}: {error}") from error
+
+    def _next_hop(self, address: str, response: requests.Response) -> str:
+        """Return the address a redirect points to, once the policy accepts it.
+
+        Raises:
+            RobotsUnavailableError: If the redirect has no target or the policy refuses it.
+        """
+        location = response.headers.get("Location")
+        if not location:
+            raise RobotsUnavailableError(f"{address} redirects without a Location header")
+        try:
+            return self._policy.resolve(address, location)
+        except UrlNotAllowedError as error:
+            raise RobotsUnavailableError(f"{address} redirects to a refused address") from error
+
+    def _text_of(self, address: str, response: requests.Response) -> str:
+        """Turn a final answer into the robots.txt text.
+
+        Raises:
+            RobotsUnavailableError: If the status is a server error, 429, or not a
+                success or client error, or the body cannot be read.
+        """
+        status = response.status_code
+        is_missing = status in CLIENT_ERROR_STATUSES and status != HTTPStatus.TOO_MANY_REQUESTS
+        if is_missing:
+            return ""
+        if status not in SUCCESS_STATUSES:
+            raise RobotsUnavailableError(f"{address} answered with status {status}")
+        body = self._read_body(address, response)
+        text = body[:MAX_ROBOTS_BYTES].decode(ROBOTS_ENCODING, errors="replace")
+        if len(body) > MAX_ROBOTS_BYTES:
+            text = text.rpartition("\n")[0]
+        return text
+
+    def _read_body(self, address: str, response: requests.Response) -> bytes:
+        """Read the body up to one byte past ``MAX_ROBOTS_BYTES``, abandoning the rest.
+
+        Returns:
+            The body; longer than ``MAX_ROBOTS_BYTES`` only when the file is longer.
+
+        Raises:
+            RobotsUnavailableError: If the connection fails while the body is read.
+        """
+        body = bytearray()
+        wanted = MAX_ROBOTS_BYTES + 1
+        try:
+            # Bounded by MAX_ROBOTS_BYTES: every chunk adds at least one byte.
+            for chunk in response.iter_content(chunk_size=READ_CHUNK_BYTES):
+                body.extend(chunk[: wanted - len(body)])
+                if len(body) >= wanted:
+                    break
+        except requests.RequestException as error:
+            raise RobotsUnavailableError(f"could not read {address}: {error}") from error
+        return bytes(body)
