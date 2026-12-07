@@ -1,3 +1,8 @@
+from typing import Final
+
+from scrapelab.core.models import RobotsVerdict
+
+
 class ScraperError(Exception):
     """Base class of every error this project raises on purpose."""
 
@@ -44,3 +49,37 @@ class StorageError(ScraperError):
 
 class RunInProgressError(ScraperError):
     """Raised when a run is started while another is still going."""
+
+
+class RobotsDisallowedError(ScraperError):
+    """Raised when a redirect leads to an address robots.txt does not allow.
+
+    The page the redirect points at is not read. The crawl ends the run as blocked and shows
+    the verdict, exactly as it does for a start address robots.txt refuses.
+
+    Attributes:
+        verdict: The answer robots.txt gave for the address the redirect led to.
+    """
+
+    def __init__(self, verdict: RobotsVerdict) -> None:
+        """Keep the verdict and word the message from it.
+
+        Args:
+            verdict: The refusing answer of robots.txt.
+
+        Raises:
+            ValueError: If the verdict allows its address, which is not a refusal.
+        """
+        if verdict.allowed:
+            raise ValueError(f"robots.txt allows {verdict.url}; this is not a refusal")
+        super().__init__(f"robots.txt does not allow {verdict.url}")
+        self._verdict: Final[RobotsVerdict] = verdict
+
+    @property
+    def verdict(self) -> RobotsVerdict:
+        """The answer robots.txt gave for the address the redirect led to."""
+        return self._verdict
+
+
+class RunCancelledError(ScraperError):
+    """Raised when the user stops the run while a page is being downloaded or loaded."""
