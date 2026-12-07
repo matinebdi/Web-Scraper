@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from typing import Final
 
 import pytest
+import requests
 
 from tests.support.sample_site import SampleSite
 
@@ -49,3 +50,14 @@ def sample_site(sample_site_session: SampleSite) -> Iterator[SampleSite]:
     sample_site_session.reset()
     yield sample_site_session
     sample_site_session.reset()
+
+
+@pytest.fixture
+def http_session() -> Iterator[requests.Session]:
+    """Hand a test a real HTTP session and close it afterwards.
+
+    Yields:
+        A new ``requests.Session``.
+    """
+    with requests.Session() as session:
+        yield session

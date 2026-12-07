@@ -20,12 +20,13 @@ class SampleSite:
     """A small website on the loopback interface for tests that need real HTTP.
 
     Static files come from ``tests/data/site``; the dynamic routes (redirects, slow,
-    error, big and non-HTML answers, and the ``/robots.txt`` modes) are listed on
-    ``SampleSiteHandler``. The site listens on ``127.0.0.1`` at a free port and also
-    on ``::1`` at the same port, so ``other_host_url()`` (host ``localhost``) answers
-    at once instead of after the two-second IPv6 retry Windows makes when nothing
-    listens there. Both names reach the same files, settings and hit record, which is
-    how a test sees a different host without leaving the machine.
+    trickling, error, big, non-HTML and differently encoded answers, and the
+    ``/robots.txt`` modes) are listed on ``SampleSiteHandler``. The site listens on
+    ``127.0.0.1`` at a free port and also on ``::1`` at the same port, so
+    ``other_host_url()`` (host ``localhost``) answers at once instead of after the
+    two-second IPv6 retry Windows makes when nothing listens there. Both names reach
+    the same files, settings and hit record, which is how a test sees a different host
+    without leaving the machine.
 
     Call ``start()`` before use and ``stop()`` at the end. Settings changed by a test
     stay until ``reset()``.
@@ -179,6 +180,21 @@ class SampleSite:
             ValueError: If ``seconds`` is out of range.
         """
         self._settings.set_slow_seconds(seconds)
+
+    def set_trickle_seconds(self, seconds: float) -> None:
+        """Choose how long ``/trickle`` and ``RobotsMode.TRICKLE`` take, until the next reset.
+
+        The default is 2 s. The pieces of the body come every
+        ``TRICKLE_STEP_SECONDS``, far apart from no client timeout, so only a limit on
+        the total time of an answer ends the wait early.
+
+        Args:
+            seconds: Time from the headers to the last byte, positive and at most 30 s.
+
+        Raises:
+            ValueError: If ``seconds`` is out of range.
+        """
+        self._settings.set_trickle_seconds(seconds)
 
     def set_big_bytes(self, size: int) -> None:
         """Choose the body size of ``/big`` and ``/big/unsized``, until the next reset.

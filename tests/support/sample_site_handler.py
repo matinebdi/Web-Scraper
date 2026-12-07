@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
@@ -6,20 +7,24 @@ from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import unquote, urlsplit
 
+from scrapelab.core.policy.robots_gate import MAX_ROBOTS_BYTES
 from tests.support.robots_mode import RobotsMode
 from tests.support.sample_site_server import SampleSiteServer
 
 INDEX_FILE: Final[str] = "index.html"
 ROBOTS_PATH: Final[str] = "/robots.txt"
+MOVED_ROBOTS_PATH: Final[str] = "/robots-moved.txt"
 HOME_PATH: Final[str] = "/index.html"
+STAFF_PATH: Final[str] = "/private/staff.html"
 CHAIN_STEP_PATH: Final[str] = "/redirect/chain/step-2"
 LOOP_PATH: Final[str] = "/redirect/loop"
 HTML_TYPE: Final[str] = "text/html; charset=utf-8"
+TEXT_TYPE: Final[str] = "text/plain; charset=utf-8"
 BINARY_TYPE: Final[str] = "application/octet-stream"
 CONTENT_TYPES: Final[Mapping[str, str]] = MappingProxyType(
     {
         ".html": HTML_TYPE,
-        ".txt": "text/plain; charset=utf-8",
+        ".txt": TEXT_TYPE,
         ".svg": "image/svg+xml",
         ".json": "application/json",
     }
@@ -30,6 +35,24 @@ STATUS_PAGE: Final[str] = (
     '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{code} {phrase}</title>'
     "</head><body><h1>{code} {phrase}</h1></body></html>"
 )
+TRICKLE_STEP_SECONDS: Final[float] = 0.05
+TRICKLE_PAGE_HEAD: Final[bytes] = (
+    b"<!DOCTYPE html><html><head><title>Trickle</title></head><body>"
+)
+TRICKLE_PAGE_PIECE: Final[bytes] = b"<p>one more piece</p>\n"
+TRICKLE_PAGE_TAIL: Final[bytes] = b"<h1>Trickle</h1></body></html>"
+TRICKLE_ROBOTS_PIECE: Final[bytes] = b"# still coming\n"
+CHARSET_TEXT: Final[str] = "Café £5 €9"
+CHARSET_PAGE: Final[str] = (
+    "<html><head>{meta}<title>Charset</title></head><body><p>{text}</p></body></html>"
+)
+WINDOWS_1252_META: Final[str] = '<meta charset="windows-1252">'
+LATIN_1_TEXT: Final[str] = "Café £5"
+OVERSIZED_ROBOTS_HEAD: Final[bytes] = b"User-agent: *\nDisallow: /private/\n"
+OVERSIZED_ROBOTS_STRADDLING: Final[bytes] = b"Disallow: /index.html\n"
+OVERSIZED_ROBOTS_INSIDE_BYTES: Final[int] = len(b"Disallow: /ind")
+OVERSIZED_ROBOTS_PAST: Final[bytes] = b"Disallow: /listing/\n"
+FILLER_LINE: Final[bytes] = b"#" * 99 + b"\n"
 
 
 class SampleSiteHandler(BaseHTTPRequestHandler):
@@ -37,12 +60,24 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
 
     Every request is first recorded in the site's hits. Dynamic routes:
 
-    - ``/robots.txt``: the data file, 404, 503 or a slow answer, as ``RobotsMode`` says.
+    - ``/robots.txt``: the data file, 404, 503, 429, a slow, trickling, redirected or
+      oversized answer, as ``RobotsMode`` says.
     - ``/redirect/inside``: 302 to ``/index.html``.
     - ``/redirect/chain``: 302 to ``/redirect/chain/step-2``, which 302s to ``/index.html``.
     - ``/redirect/outside``: 302 to ``http://localhost:<port>/index.html``.
     - ``/redirect/loop``: 302 to itself.
+    - ``/redirect/private``: 302 to ``/private/staff.html``, which robots.txt disallows.
+    - ``/redirect/dot-private``: 302 to ``/listing/%2e%2e/private/staff.html``, the
+      staff page behind a percent-encoded ``..``.
+    - ``/redirect/other-port``: 302 to ``/index.html`` on the same host, one port higher.
+    - ``/redirect/https``: 302 to ``https://127.0.0.1:<port>/index.html``.
     - ``/slow``: ``index.html`` after the configured wait.
+    - ``/trickle``: an HTML page whose headers come at once and whose body comes in
+      small pieces every ``TRICKLE_STEP_SECONDS`` over the configured trickle time.
+    - ``/charset/header``: a page in ISO-8859-1, declared in the Content-Type header.
+    - ``/charset/meta``: a page in windows-1252, declared only by ``<meta charset>``.
+    - ``/charset/bom``: a UTF-8 page with a byte order mark whose header wrongly says
+      ISO-8859-1.
     - ``/error/503``: 503. ``/missing``: 404.
     - ``/big``: an HTML body of the configured size with a Content-Length header.
     - ``/big/unsized``: the same body without Content-Length; the connection close ends it.
@@ -87,13 +122,13 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
                 self._send_redirect(HOME_PATH)
             case "/redirect/chain":
                 self._send_redirect(CHAIN_STEP_PATH)
-            case "/redirect/outside":
-                self._send_redirect(server.other_host_url(HOME_PATH))
             case "/redirect/loop":
                 self._send_redirect(LOOP_PATH)
             case "/slow":
                 if not server.pause(settings.slow_seconds):
                     self._send_static(HOME_PATH, server)
+            case "/trickle":
+                self._send_trickle(server, TRICKLE_PAGE_HEAD, TRICKLE_PAGE_PIECE, TRICKLE_PAGE_TAIL)
             case "/error/503":
                 self._send_status_page(HTTPStatus.SERVICE_UNAVAILABLE)
             case "/missing":
@@ -104,6 +139,46 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
                 self._send_big(settings.big_bytes, with_length=False)
             case "/not-html":
                 self._send_body(HTTPStatus.OK, NOT_HTML_BODY, BINARY_TYPE)
+            case _ if path.startswith("/redirect/"):
+                self._send_named_redirect(path, server)
+            case _ if path.startswith("/charset/"):
+                self._send_charset_page(path, server)
+            case _:
+                self._send_static(path, server)
+
+    def _send_named_redirect(self, path: str, server: SampleSiteServer) -> None:
+        """Answer the redirects off the site, to another port or scheme, or into ``/private/``.
+
+        Any other ``/redirect/`` path is looked up as a file, so it gets 404.
+        """
+        port = server.port
+        match path:
+            case "/redirect/outside":
+                self._send_redirect(server.other_host_url(HOME_PATH))
+            case "/redirect/private":
+                self._send_redirect(STAFF_PATH)
+            case "/redirect/dot-private":
+                self._send_redirect("/listing/%2e%2e/private/staff.html")
+            case "/redirect/other-port":
+                self._send_redirect(server.url(HOME_PATH).replace(f":{port}/", f":{port + 1}/"))
+            case "/redirect/https":
+                self._send_redirect(server.url(HOME_PATH).replace("http://", "https://"))
+            case _:
+                self._send_static(path, server)
+
+    def _send_charset_page(self, path: str, server: SampleSiteServer) -> None:
+        """Answer the pages that test how a body's character set is found."""
+        match path:
+            case "/charset/header":
+                body = CHARSET_PAGE.format(meta="", text=LATIN_1_TEXT).encode("iso-8859-1")
+                self._send_body(HTTPStatus.OK, body, "text/html; charset=iso-8859-1")
+            case "/charset/meta":
+                page = CHARSET_PAGE.format(meta=WINDOWS_1252_META, text=CHARSET_TEXT)
+                self._send_body(HTTPStatus.OK, page.encode("windows-1252"), "text/html")
+            case "/charset/bom":
+                page = CHARSET_PAGE.format(meta="", text=CHARSET_TEXT)
+                body = b"\xef\xbb\xbf" + page.encode("utf-8")
+                self._send_body(HTTPStatus.OK, body, "text/html; charset=iso-8859-1")
             case _:
                 self._send_static(path, server)
 
@@ -111,12 +186,47 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
         """Answer ``/robots.txt`` the way the current ``RobotsMode`` asks for."""
         settings = server.settings
         mode = settings.robots_mode
-        if mode is RobotsMode.MISSING:
-            self._send_status_page(HTTPStatus.NOT_FOUND)
-        elif mode is RobotsMode.SERVER_ERROR:
-            self._send_status_page(HTTPStatus.SERVICE_UNAVAILABLE)
-        elif mode is RobotsMode.FILE or not server.pause(settings.robots_delay_seconds):
-            self._send_static(ROBOTS_PATH, server)
+        match mode:
+            case RobotsMode.MISSING:
+                self._send_status_page(HTTPStatus.NOT_FOUND)
+            case RobotsMode.SERVER_ERROR:
+                self._send_status_page(HTTPStatus.SERVICE_UNAVAILABLE)
+            case RobotsMode.TOO_MANY_REQUESTS:
+                self._send_status_page(HTTPStatus.TOO_MANY_REQUESTS)
+            case RobotsMode.REDIRECT:
+                self._send_redirect(MOVED_ROBOTS_PATH)
+            case RobotsMode.REDIRECT_OUTSIDE:
+                self._send_redirect(server.other_host_url(ROBOTS_PATH))
+            case RobotsMode.OVERSIZED:
+                self._send_body(HTTPStatus.OK, self._oversized_robots(), TEXT_TYPE)
+            case RobotsMode.TRICKLE:
+                tail = (server.folder / "robots.txt").read_bytes()
+                self._send_trickle(server, b"", TRICKLE_ROBOTS_PIECE, tail, TEXT_TYPE)
+            case RobotsMode.SLOW:
+                if not server.pause(settings.robots_delay_seconds):
+                    self._send_static(ROBOTS_PATH, server)
+            case _:
+                self._send_static(ROBOTS_PATH, server)
+
+    def _oversized_robots(self) -> bytes:
+        """Build a robots.txt longer than ``MAX_ROBOTS_BYTES``, as ``RobotsMode.OVERSIZED`` says.
+
+        The straddling line starts exactly ``OVERSIZED_ROBOTS_INSIDE_BYTES`` before the
+        limit, so the part within it reads ``Disallow: /ind``.
+        """
+        inside = MAX_ROBOTS_BYTES - OVERSIZED_ROBOTS_INSIDE_BYTES
+        filler_bytes = inside - len(OVERSIZED_ROBOTS_HEAD)
+        full_lines, remainder = divmod(filler_bytes, len(FILLER_LINE))
+        last_line = b"#" * (remainder - 1) + b"\n" if remainder else b""
+        return b"".join(
+            (
+                OVERSIZED_ROBOTS_HEAD,
+                FILLER_LINE * full_lines,
+                last_line,
+                OVERSIZED_ROBOTS_STRADDLING,
+                OVERSIZED_ROBOTS_PAST,
+            )
+        )
 
     def _send_static(self, path: str, server: SampleSiteServer) -> None:
         """Send a file below the site folder, or 404 when there is none."""
@@ -155,6 +265,30 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
         self.send_header("Location", location)
         self._finish_headers(HTML_TYPE, len(body))
         self.wfile.write(body)
+
+    def _send_trickle(
+        self,
+        server: SampleSiteServer,
+        head: bytes,
+        piece: bytes,
+        tail: bytes,
+        content_type: str = HTML_TYPE,
+    ) -> None:
+        """Send the headers at once, then ``head``, one ``piece`` per step, and ``tail``.
+
+        The pieces fill the configured trickle time, one every ``TRICKLE_STEP_SECONDS``.
+        Sending stops early when the site is stopping; a client that hangs up ends it too.
+        """
+        steps = max(1, math.ceil(server.settings.trickle_seconds / TRICKLE_STEP_SECONDS))
+        self.send_response(HTTPStatus.OK)
+        self._finish_headers(content_type, len(head) + steps * len(piece) + len(tail))
+        self.wfile.write(head)
+        for _ in range(steps):
+            if server.pause(TRICKLE_STEP_SECONDS):
+                return
+            self.wfile.write(piece)
+            self.wfile.flush()
+        self.wfile.write(tail)
 
     def _send_big(self, size: int, with_length: bool) -> None:
         """Send an HTML body of exactly ``size`` bytes, in chunks."""

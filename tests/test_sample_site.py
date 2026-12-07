@@ -1,4 +1,5 @@
 import http.client
+import time
 from typing import Final
 
 import pytest
@@ -6,10 +7,12 @@ import requests
 from bs4 import BeautifulSoup
 
 from scrapelab.core.limits import MAX_RESPONSE_BYTES
+from scrapelab.core.policy.robots_gate import MAX_ROBOTS_BYTES
 from tests.support.robots_mode import RobotsMode
 from tests.support.sample_site import SampleSite
 
 REQUEST_TIMEOUT_SECONDS: Final[float] = 5.0
+TRICKLE_SECONDS: Final[float] = 0.6
 SHORT_TIMEOUT_SECONDS: Final[float] = 0.3
 LONGER_THAN_SHORT_SECONDS: Final[float] = 1.0
 QUICK_WAIT_SECONDS: Final[float] = 0.05
@@ -260,3 +263,121 @@ class TestSampleSite:
         soup = BeautifulSoup(response.text, "lxml")
         assert soup.select(".card") == []
         assert soup.select_one("#offers") is not None
+
+    @pytest.mark.parametrize(
+        ("path", "location"),
+        [
+            ("/redirect/private", "/private/staff.html"),
+            ("/redirect/dot-private", "/listing/%2e%2e/private/staff.html"),
+        ],
+    )
+    def test_redirects_into_the_private_folder(
+        self, sample_site: SampleSite, path: str, location: str
+    ) -> None:
+        """Two routes lead into ``/private/``, the second behind an encoded ``..``."""
+        response = requests.get(
+            sample_site.url(path), timeout=REQUEST_TIMEOUT_SECONDS, allow_redirects=False
+        )
+        assert response.status_code == 302
+        assert response.headers["Location"] == location
+
+    def test_redirects_to_another_port_and_scheme(self, sample_site: SampleSite) -> None:
+        """Two routes stay on ``127.0.0.1`` but change the port or the scheme."""
+        other_port = requests.get(
+            sample_site.url("/redirect/other-port"),
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
+        )
+        https = requests.get(
+            sample_site.url("/redirect/https"),
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
+        )
+        port = sample_site.port
+        assert other_port.headers["Location"] == f"http://127.0.0.1:{port + 1}/index.html"
+        assert https.headers["Location"] == f"https://127.0.0.1:{port}/index.html"
+
+    def test_trickle_route_sends_its_body_over_the_trickle_time(
+        self, sample_site: SampleSite
+    ) -> None:
+        """The headers come at once; the whole body takes about the configured time."""
+        sample_site.set_trickle_seconds(TRICKLE_SECONDS)
+        started = time.monotonic()
+        response = requests.get(sample_site.url("/trickle"), timeout=REQUEST_TIMEOUT_SECONDS)
+        elapsed = time.monotonic() - started
+        assert response.status_code == 200
+        assert response.text.endswith("<h1>Trickle</h1></body></html>")
+        assert len(response.content) == int(response.headers["Content-Length"])
+        assert elapsed >= TRICKLE_SECONDS * 0.8
+
+    def test_trickle_pieces_each_beat_a_short_timeout(self, sample_site: SampleSite) -> None:
+        """No single wait is long, so a per-read timeout alone never ends a trickling answer."""
+        sample_site.set_trickle_seconds(TRICKLE_SECONDS)
+        response = requests.get(sample_site.url("/trickle"), timeout=SHORT_TIMEOUT_SECONDS)
+        assert response.status_code == 200
+
+    @pytest.mark.parametrize(
+        ("mode", "status", "location"),
+        [
+            (RobotsMode.TOO_MANY_REQUESTS, 429, ""),
+            (RobotsMode.REDIRECT, 302, "/robots-moved.txt"),
+            (RobotsMode.REDIRECT_OUTSIDE, 302, "OTHER/robots.txt"),
+        ],
+    )
+    def test_robots_status_and_redirect_modes(
+        self, sample_site: SampleSite, mode: RobotsMode, status: int, location: str
+    ) -> None:
+        """429 and the two redirects are answered as ``RobotsMode`` describes them."""
+        sample_site.set_robots_mode(mode)
+        response = requests.get(
+            sample_site.url("/robots.txt"), timeout=REQUEST_TIMEOUT_SECONDS, allow_redirects=False
+        )
+        expected = location.replace("OTHER", sample_site.other_host_url("/").removesuffix("/"))
+        assert response.status_code == status
+        assert response.headers.get("Location", "") == expected
+
+    def test_robots_oversized_mode_straddles_the_limit(self, sample_site: SampleSite) -> None:
+        """The oversized file is longer than the limit and cuts ``Disallow: /index.html``."""
+        sample_site.set_robots_mode(RobotsMode.OVERSIZED)
+        response = requests.get(sample_site.url("/robots.txt"), timeout=REQUEST_TIMEOUT_SECONDS)
+        body = response.content
+        assert len(body) > MAX_ROBOTS_BYTES
+        assert body[:MAX_ROBOTS_BYTES].endswith(b"\nDisallow: /ind")
+        assert body.startswith(b"User-agent: *\nDisallow: /private/\n")
+        assert body.endswith(b"Disallow: /index.html\nDisallow: /listing/\n")
+
+    def test_robots_trickle_mode_ends_with_the_file(self, sample_site: SampleSite) -> None:
+        """The trickling robots.txt is comment lines, then the data file."""
+        sample_site.set_robots_mode(RobotsMode.TRICKLE)
+        sample_site.set_trickle_seconds(QUICK_WAIT_SECONDS)
+        response = requests.get(sample_site.url("/robots.txt"), timeout=REQUEST_TIMEOUT_SECONDS)
+        assert response.text.startswith("# still coming\n")
+        assert response.text.endswith("Disallow: /listing/\n")
+
+    @pytest.mark.parametrize(
+        ("path", "charset", "body"),
+        [
+            ("/charset/header", "iso-8859-1", b"Caf\xe9 \xa35"),
+            ("/charset/meta", None, b"Caf\xe9 \xa35 \x809"),
+            ("/charset/bom", "iso-8859-1", "Café £5 €9".encode()),
+        ],
+    )
+    def test_charset_routes_encode_their_text(
+        self, sample_site: SampleSite, path: str, charset: str | None, body: bytes
+    ) -> None:
+        """Each charset page holds its text in the encoding the route describes."""
+        response = requests.get(sample_site.url(path), timeout=REQUEST_TIMEOUT_SECONDS)
+        assert body in response.content
+        assert response.headers["Content-Type"].startswith("text/html")
+        declared = response.headers["Content-Type"].partition("charset=")[2]
+        assert declared == (charset or "")
+
+    def test_trail_pages_link_into_the_private_folder(self, sample_site: SampleSite) -> None:
+        """The two trail pages' next links lead to the staff page, directly or by redirect."""
+        hrefs = []
+        for path in ("/trail/to-private.html", "/trail/to-redirect.html"):
+            response = requests.get(sample_site.url(path), timeout=REQUEST_TIMEOUT_SECONDS)
+            link = BeautifulSoup(response.text, "lxml").select_one("a.next")
+            assert link is not None
+            hrefs.append(link["href"])
+        assert hrefs == ["/private/staff.html", "/redirect/private"]

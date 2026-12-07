@@ -8,6 +8,7 @@ MAX_HITS: Final[int] = 10_000
 MAX_WAIT_SECONDS: Final[float] = 30.0
 DEFAULT_SLOW_SECONDS: Final[float] = 2.0
 DEFAULT_ROBOTS_DELAY_SECONDS: Final[float] = 2.0
+DEFAULT_TRICKLE_SECONDS: Final[float] = 2.0
 DEFAULT_BIG_BYTES: Final[int] = MAX_RESPONSE_BYTES + 1
 MAX_BIG_BYTES: Final[int] = 10 * MAX_RESPONSE_BYTES
 
@@ -27,6 +28,7 @@ class SiteSettings:
         self._robots_mode: RobotsMode = RobotsMode.FILE
         self._robots_delay_seconds: float = DEFAULT_ROBOTS_DELAY_SECONDS
         self._slow_seconds: float = DEFAULT_SLOW_SECONDS
+        self._trickle_seconds: float = DEFAULT_TRICKLE_SECONDS
         self._big_bytes: int = DEFAULT_BIG_BYTES
 
     @property
@@ -52,6 +54,12 @@ class SiteSettings:
         """How long the ``/slow`` route waits before answering."""
         with self._lock:
             return self._slow_seconds
+
+    @property
+    def trickle_seconds(self) -> float:
+        """How long ``/trickle`` and ``RobotsMode.TRICKLE`` take to send their whole body."""
+        with self._lock:
+            return self._trickle_seconds
 
     @property
     def big_bytes(self) -> int:
@@ -110,6 +118,20 @@ class SiteSettings:
         with self._lock:
             self._slow_seconds = seconds
 
+    def set_trickle_seconds(self, seconds: float) -> None:
+        """Choose how long the trickling answers take to send their whole body.
+
+        Args:
+            seconds: Time from the headers to the last byte. Must be positive and at most
+                ``MAX_WAIT_SECONDS``.
+
+        Raises:
+            ValueError: If ``seconds`` is out of range.
+        """
+        self._check_wait(seconds)
+        with self._lock:
+            self._trickle_seconds = seconds
+
     def set_big_bytes(self, size: int) -> None:
         """Choose the size of the body the ``/big`` routes send.
 
@@ -131,6 +153,7 @@ class SiteSettings:
             self._robots_mode = RobotsMode.FILE
             self._robots_delay_seconds = DEFAULT_ROBOTS_DELAY_SECONDS
             self._slow_seconds = DEFAULT_SLOW_SECONDS
+            self._trickle_seconds = DEFAULT_TRICKLE_SECONDS
             self._big_bytes = DEFAULT_BIG_BYTES
 
     @staticmethod
