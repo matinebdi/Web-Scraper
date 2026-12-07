@@ -109,9 +109,11 @@ class WorkspaceController(QObject):
     The activity log is kept across runs: every run after the first begins with a
     separator line.
 
-    While a run goes on, each scraped page fills the preview's HTML view and is merged,
-    for display only, into the result tabs and the row count; if that merging reaches a
-    declared limit, the tables keep what they show until the run ends. When it ends, the
+    While a run goes on, each picture is shown in the preview with its "Live" badge, which
+    is taken away when the run ends in any way. Each scraped page fills the preview's
+    HTML view and is merged, for display only, into the result tabs and the row count;
+    if that merging reaches a declared limit, the tables keep what they show until the
+    run ends. When it ends, the
     tabs show the run's own merged datasets. A run refused by robots.txt before anything
     was collected shows the refusal with the verdict that blocked it; one refused on a
     later page keeps its datasets on show, and the status bar says it was refused. Every
@@ -413,7 +415,7 @@ class WorkspaceController(QObject):
         self._status.show_rows(self._merger.row_count)
 
     def _on_completed(self, result: ScrapeResult) -> None:
-        """Show how the run ended, re-enable Run and add the run to the history.
+        """Show how the run ended, end the live preview, re-enable Run and record the run.
 
         A result for a job other than the current one (a run that ended while the next
         was already starting) is ignored.
@@ -421,6 +423,7 @@ class WorkspaceController(QObject):
         if result.job is not self._job:
             return
         self._job = None
+        self._preview.end_run()
         self._status.clearMessage()
         self._status.show_result(result)
         verdict = self._blocking_verdict
@@ -433,9 +436,10 @@ class WorkspaceController(QObject):
         self._record(result)
 
     def _on_failed(self, error: str) -> None:
-        """Report a run that ended with an unexpected error and re-enable Run."""
+        """Report a run ended by an unexpected error, end the live preview, re-enable Run."""
         job = self._job
         self._job = None
+        self._preview.end_run()
         self._log(LogLevel.ERROR, UNEXPECTED_ERROR_LOG.format(error=error))
         self._status.clearMessage()
         if job is not None:

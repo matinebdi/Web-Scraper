@@ -100,7 +100,8 @@ DISABLED_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
     }
 )
 
-MONO_FONT: Final[str] = '"IBM Plex Mono", Consolas, "Courier New", monospace'
+MONO_FAMILIES: Final[tuple[str, ...]] = ("IBM Plex Mono", "Consolas", "Courier New", "monospace")
+MONO_FONT: Final[str] = ", ".join(f'"{family}"' for family in MONO_FAMILIES)
 # Qt's own arrow pictures, built into QtWidgets; they are near-black, so the spin buttons
 # behind them keep a light colour in both themes.
 ARROW_UP_IMAGE: Final[str] = ":/qt-project.org/styles/commonstyle/images/arrow-up-16.png"
@@ -308,7 +309,10 @@ class ThemeManager:
     - ``QLabel`` ``chip`` (36 px badge beside inputs), ``pill`` (small rounded badge) and
       ``status`` (the status bar's bold word) take a second property ``tone``: ``ok``
       (green), ``warn`` (amber), ``bad`` (red) or ``neutral``.
-    - ``QLineEdit``, ``QPlainTextEdit`` and ``QTextEdit`` ``mono``: monospace text.
+    - ``QLineEdit``, ``QPlainTextEdit`` and ``QTextEdit`` ``mono``: monospace text in
+      the families of ``MONO_FAMILIES``. A table cell cannot carry a property, so a
+      cell meant to look the same takes a font with only those families set (its size
+      still comes from the style sheet), and its in-place editor gets the ``mono`` role.
 
     Object names the style sheet matches: ``logPanel`` (the log's colours are set
     through its Qt properties ``time_color``, ``info_color``, ``warning_color`` and

@@ -72,6 +72,21 @@ class TestRunStatusBar:
         assert self._label(status_bar, "statusNote").text() == "Stops at 5 pages"
 
     @pytest.mark.parametrize(
+        ("max_pages", "note"), [(1, "Stops at 1 page"), (2, "Stops at 2 pages")]
+    )
+    def test_page_limit_note_counts_in_words(
+        self, status_bar: RunStatusBar, max_pages: int, note: str
+    ) -> None:
+        """The note names the page limit in the singular for one page, the plural above."""
+        status_bar.show_progress(1, max_pages)
+        assert self._label(status_bar, "statusNote").text() == note
+
+    def test_single_page_result_says_page(self, status_bar: RunStatusBar) -> None:
+        """A run that downloaded one page reads "1 page", not "1 pages"."""
+        status_bar.show_result(self._result(RunStatus.COMPLETED, 1, (LINKS,)))
+        assert self._label(status_bar, "pageLabel").text() == "1 page"
+
+    @pytest.mark.parametrize(
         ("page_number", "max_pages"), [(0, 5), (6, 5), (1, 0), (1, MAX_PAGES + 1)]
     )
     def test_impossible_progress_is_refused(

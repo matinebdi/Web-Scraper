@@ -1,7 +1,7 @@
 from typing import Final
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtCore import QChildEvent, QEvent, QObject, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from scrapelab.core.limits import MAX_FIELDS
 from scrapelab.core.models import FieldSpec
+from scrapelab.ui.app.theme_manager import MONO_FAMILIES
 
 HEADERS: Final[tuple[str, ...]] = ("Name", "CSS selector", "Attribute")
 HEADER_TIPS: Final[tuple[str, ...]] = (
@@ -26,9 +27,15 @@ NAME_COLUMN: Final[int] = 0
 SELECTOR_COLUMN: Final[int] = 1
 ATTRIBUTE_COLUMN: Final[int] = 2
 MONO_COLUMNS: Final[frozenset[int]] = frozenset({SELECTOR_COLUMN, ATTRIBUTE_COLUMN})
+MONO_ROLE: Final[str] = "mono"
 NAME_COLUMN_WIDTH: Final[int] = 110
 ATTRIBUTE_COLUMN_WIDTH: Final[int] = 90
-MIN_TABLE_HEIGHT: Final[int] = 132
+# As tall as the theme's text fields (34 px inside a 1 px border), so the in-place
+# editor fits its row and the text is never clipped.
+ROW_HEIGHT: Final[int] = 36
+MIN_VISIBLE_ROWS: Final[int] = 3
+HEADER_ALLOWANCE: Final[int] = 40
+MIN_TABLE_HEIGHT: Final[int] = HEADER_ALLOWANCE + MIN_VISIBLE_ROWS * ROW_HEIGHT
 ADD_TEXT: Final[str] = "Add field"
 REMOVE_TEXT: Final[str] = "Remove field"
 LIMIT_TIP: Final[str] = f"At most {MAX_FIELDS} fields"
@@ -42,6 +49,9 @@ class SelectorFieldsEditor(QWidget):
     The rows live in a small editable table with Add and Remove buttons. The table never
     holds more than ``MAX_FIELDS`` rows: Add is disabled at the limit. Rows the user left
     without a name or a selector are kept on screen but not returned by ``fields()``.
+    Every row is ``ROW_HEIGHT`` tall, as tall as the theme's text fields. The selector
+    and attribute cells show their text in the theme's monospace families, and their
+    in-place editor carries the ``mono`` role, so typing looks like the text shown.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -55,7 +65,10 @@ class SelectorFieldsEditor(QWidget):
         self._table: Final[QTableWidget] = QTableWidget(0, len(HEADERS), self)
         self._add_button: Final[QPushButton] = QPushButton(ADD_TEXT, self)
         self._remove_button: Final[QPushButton] = QPushButton(REMOVE_TEXT, self)
+        self._mono_font: Final[QFont] = QFont()
+        self._mono_font.setFamilies(list(MONO_FAMILIES))
         self._build()
+        self._table.viewport().installEventFilter(self)
         self._add_button.clicked.connect(self._add_empty_row)
         self._remove_button.clicked.connect(self._remove_current_row)
         self._update_buttons()
@@ -91,6 +104,29 @@ class SelectorFieldsEditor(QWidget):
             self._append_row((field.name, field.selector, field.attribute))
         self._update_buttons()
 
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt virtual override
+        """Give the in-place editor of a selector or attribute cell the ``mono`` role.
+
+        The table creates the editor as a child of its viewport for the cell being
+        edited, which is always the current cell; the role is set before the editor is
+        first shown, so the style sheet already finds it.
+
+        Args:
+            watched: The object the event is for.
+            event: The event.
+
+        Returns:
+            Always ``False``, so the event is still delivered as usual.
+        """
+        if (
+            watched is self._table.viewport()
+            and event.type() == QEvent.Type.ChildAdded
+            and isinstance(event, QChildEvent)
+            and self._table.currentColumn() in MONO_COLUMNS
+        ):
+            event.child().setProperty("role", MONO_ROLE)
+        return super().eventFilter(watched, event)
+
     def _build(self) -> None:
         """Lay out the table above the two buttons."""
         self._table.setObjectName("fieldsTable")
@@ -106,7 +142,11 @@ class SelectorFieldsEditor(QWidget):
         header.setSectionResizeMode(ATTRIBUTE_COLUMN, QHeaderView.ResizeMode.Interactive)
         header.resizeSection(NAME_COLUMN, NAME_COLUMN_WIDTH)
         header.resizeSection(ATTRIBUTE_COLUMN, ATTRIBUTE_COLUMN_WIDTH)
-        self._table.verticalHeader().setVisible(False)
+        rows = self._table.verticalHeader()
+        rows.setVisible(False)
+        rows.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        rows.setMinimumSectionSize(ROW_HEIGHT)
+        rows.setDefaultSectionSize(ROW_HEIGHT)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._table.setMinimumHeight(MIN_TABLE_HEIGHT)
@@ -129,11 +169,11 @@ class SelectorFieldsEditor(QWidget):
         assert self._table.rowCount() < MAX_FIELDS, "the field limit is checked by callers"
         row = self._table.rowCount()
         self._table.insertRow(row)
-        mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         for column, text in enumerate(texts):
             item = QTableWidgetItem(text)
             if column in MONO_COLUMNS:
-                item.setFont(mono)
+                # Only the families are set; the size still comes from the style sheet.
+                item.setFont(self._mono_font)
             self._table.setItem(row, column, item)
 
     def _add_empty_row(self) -> None:

@@ -1,14 +1,24 @@
+from collections.abc import Iterator
 from typing import Final
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QPushButton, QTableWidget
+from PySide6.QtGui import QFont, QFontMetrics, QPalette
+from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QTableWidget
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
 from scrapelab.core.limits import MAX_FIELDS
 from scrapelab.core.models import FieldSpec
-from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
+from scrapelab.ui.app.theme import Theme
+from scrapelab.ui.app.theme_manager import MONO_FAMILIES, ThemeManager
+from scrapelab.ui.panels.selector_fields_editor import (
+    ATTRIBUTE_COLUMN,
+    NAME_COLUMN,
+    ROW_HEIGHT,
+    SELECTOR_COLUMN,
+    SelectorFieldsEditor,
+)
 
 BOOK_FIELDS: Final[tuple[FieldSpec, ...]] = (
     FieldSpec("title", "h3 a", "title"),
@@ -16,6 +26,7 @@ BOOK_FIELDS: Final[tuple[FieldSpec, ...]] = (
     FieldSpec("rating", "p.star-rating", "class"),
 )
 LEFT: Final[Qt.MouseButton] = Qt.MouseButton.LeftButton
+EDITOR_SIZE: Final[tuple[int, int]] = (360, 240)
 
 
 @pytest.fixture
@@ -31,6 +42,127 @@ def editor(qtbot: QtBot) -> SelectorFieldsEditor:
     widget = SelectorFieldsEditor()
     qtbot.addWidget(widget)
     return widget
+
+
+@pytest.fixture(params=list(Theme))
+def themed_app(request: pytest.FixtureRequest, qapp: QApplication) -> Iterator[QApplication]:
+    """Apply each theme in turn and restore the application's look after the test.
+
+    Args:
+        request: pytest's request, whose ``param`` is the theme to apply.
+        qapp: The test session's application.
+
+    Yields:
+        The application, with the theme's palette and style sheet.
+    """
+    style_name = qapp.style().name()
+    palette = QPalette(qapp.palette())
+    font = QFont(qapp.font())
+    ThemeManager(qapp, request.param)
+    yield qapp
+    qapp.setStyleSheet("")
+    qapp.setPalette(palette)
+    qapp.setFont(font)
+    qapp.setStyle(style_name)
+
+
+class TestSelectorFieldsEditorLook:
+    """Checks the row height and the monospace selector cells, in both themes."""
+
+    def test_rows_are_as_tall_as_a_text_field(
+        self, themed_app: QApplication, editor: SelectorFieldsEditor, qtbot: QtBot
+    ) -> None:
+        """Rows set from code and rows added by the user are all ``ROW_HEIGHT`` tall."""
+        editor.set_fields(BOOK_FIELDS)
+        self._show(editor, qtbot)
+        self._button(editor, "addFieldButton").click()
+        table = self._table(editor)
+        assert [table.rowHeight(row) for row in range(table.rowCount())] == [ROW_HEIGHT] * (len(BOOK_FIELDS) + 1)
+
+    def test_text_fits_its_row(
+        self, themed_app: QApplication, editor: SelectorFieldsEditor, qtbot: QtBot
+    ) -> None:
+        """The cell text is not clipped: each row is taller than a line of its font."""
+        editor.set_fields(BOOK_FIELDS)
+        self._show(editor, qtbot)
+        table = self._table(editor)
+        for column in (NAME_COLUMN, SELECTOR_COLUMN, ATTRIBUTE_COLUMN):
+            item = table.item(0, column)
+            assert item is not None
+            shown = item.font().resolve(table.font())
+            assert QFontMetrics(shown).height() < table.rowHeight(0)
+
+    @pytest.mark.parametrize("column", [SELECTOR_COLUMN, ATTRIBUTE_COLUMN])
+    def test_selector_cells_are_monospace_at_the_theme_size(
+        self, themed_app: QApplication, editor: SelectorFieldsEditor, qtbot: QtBot, column: int
+    ) -> None:
+        """Selector and attribute cells use the theme's monospace families, not a smaller font."""
+        editor.set_fields(BOOK_FIELDS)
+        self._show(editor, qtbot)
+        table = self._table(editor)
+        item = table.item(0, column)
+        assert item is not None
+        shown = item.font().resolve(table.font())
+        assert shown.families() == list(MONO_FAMILIES)
+        assert shown.pixelSize() == table.font().pixelSize()
+
+    def test_name_cells_keep_the_table_font(
+        self, themed_app: QApplication, editor: SelectorFieldsEditor, qtbot: QtBot
+    ) -> None:
+        """Field names are shown in the table's own font."""
+        editor.set_fields(BOOK_FIELDS)
+        self._show(editor, qtbot)
+        table = self._table(editor)
+        item = table.item(0, NAME_COLUMN)
+        assert item is not None
+        assert item.font().resolve(table.font()).families() == table.font().families()
+
+    @pytest.mark.parametrize(
+        ("column", "role"),
+        [(NAME_COLUMN, None), (SELECTOR_COLUMN, "mono"), (ATTRIBUTE_COLUMN, "mono")],
+    )
+    def test_cell_editor_has_its_role_and_fits_its_row(
+        self,
+        themed_app: QApplication,
+        editor: SelectorFieldsEditor,
+        qtbot: QtBot,
+        column: int,
+        role: str | None,
+    ) -> None:
+        """The in-place editor of a selector cell takes the mono role and fits its row."""
+        editor.set_fields(BOOK_FIELDS)
+        self._show(editor, qtbot)
+        table = self._table(editor)
+        table.setCurrentCell(1, column)
+        item = table.item(1, column)
+        assert item is not None
+        table.editItem(item)
+        line_edit = table.findChild(QLineEdit)
+        assert isinstance(line_edit, QLineEdit)
+        assert line_edit.property("role") == role
+        assert line_edit.sizeHint().height() <= table.rowHeight(1)
+        assert line_edit.height() <= table.rowHeight(1)
+
+    @staticmethod
+    def _show(editor: SelectorFieldsEditor, qtbot: QtBot) -> None:
+        """Show the editor so the style sheet has been applied to it and its table."""
+        editor.resize(*EDITOR_SIZE)
+        editor.show()
+        qtbot.waitExposed(editor)
+
+    @staticmethod
+    def _table(editor: SelectorFieldsEditor) -> QTableWidget:
+        """The editor's table of rows."""
+        table = editor.findChild(QTableWidget, "fieldsTable")
+        assert table is not None
+        return table
+
+    @staticmethod
+    def _button(editor: SelectorFieldsEditor, name: str) -> QPushButton:
+        """One of the editor's buttons, by object name."""
+        button = editor.findChild(QPushButton, name)
+        assert button is not None
+        return button
 
 
 class TestSelectorFieldsEditor:

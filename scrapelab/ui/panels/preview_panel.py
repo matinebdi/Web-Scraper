@@ -61,8 +61,9 @@ class PreviewPanel(QWidget):
     """Shows the live preview of a run: pictures of the hidden browser and the page's HTML.
 
     A Picture/HTML toggle switches between two views. The Picture view shows the newest
-    picture scaled to fit while keeping its proportions, a "Live" badge with the page
-    address and the stage the picture was taken at, and a strip with the last picture of
+    picture scaled to fit while keeping its proportions, the page address and the stage
+    the picture was taken at, a "Live" badge while pictures arrive during a run (taken
+    away by ``end_run()`` and ``clear()``), and a strip with the last picture of
     each of the last ``MAX_PREVIEW_PAGES`` pages. Before the first picture it shows a hint
     that pictures need Chrome. The HTML view shows the newest page's HTML as plain text,
     never rendered, cut at ``MAX_HTML_PREVIEW_CHARS`` characters with a note.
@@ -103,7 +104,7 @@ class PreviewPanel(QWidget):
         self.clear()
 
     def show_frame(self, frame: PreviewFrame) -> None:
-        """Display a picture as soon as it arrives.
+        """Display a picture as soon as it arrives, with the "Live" badge.
 
         A picture whose bytes cannot be decoded is ignored.
 
@@ -139,9 +140,19 @@ class PreviewPanel(QWidget):
                 "the rest was cut."
             )
         else:
-            note = f"Page {page.page_number}: {page.url} ({length:,} characters)"
+            characters = "1 character" if length == 1 else f"{length:,} characters"
+            note = f"Page {page.page_number}: {page.url} ({characters})"
         self._html_note.setText(note)
         self._html_note.setVisible(True)
+
+    def end_run(self) -> None:
+        """Take the "Live" badge away because the run has ended, however it ended.
+
+        The last picture, its page, address and stage, the strip and the HTML stay on
+        show until the next ``clear()``. A picture arriving afterwards shows the badge
+        again.
+        """
+        self._live_label.setVisible(False)
 
     def clear(self) -> None:
         """Empty the panel before a run: no picture, no thumbnails, no HTML."""

@@ -7,7 +7,7 @@ from typing import Final
 import pytest
 import requests
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtGui import QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QImage, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,6 +37,8 @@ from scrapelab.core.models import (
     ExtractMode,
     FetchMode,
     FieldSpec,
+    FrameStage,
+    PreviewFrame,
     Recipe,
     RunStatus,
     ScrapeJob,
@@ -83,6 +85,9 @@ STAFF_PATH: Final[str] = "/private/staff.html"
 LISTING_PAGES: Final[int] = 3
 CARDS_PER_PAGE: Final[int] = 4
 BUG_TEXT: Final[str] = "a bug in the service"
+PICTURE_WIDTH: Final[int] = 64
+PICTURE_HEIGHT: Final[int] = 40
+PICTURE_FILE_NAME: Final[str] = "frame.png"
 LISTING_FIELDS: Final[tuple[FieldSpec, ...]] = (
     FieldSpec("title", "h2.title", ""),
     FieldSpec("price", "span.price", ""),
@@ -297,6 +302,16 @@ class Workspace:
         """
         return bool(self.results.datasets())
 
+    def is_live(self) -> bool:
+        """Tell whether the preview shows its "Live" badge.
+
+        Returns:
+            True while the badge is shown.
+        """
+        badge = self.preview.findChild(QLabel, "previewLive")
+        assert isinstance(badge, QLabel), "the preview has a Live badge"
+        return badge.isVisibleTo(self.preview)
+
     def log_text(self) -> str:
         """Read the activity log.
 
@@ -371,17 +386,6 @@ class Workspace:
         found = self.window.findChild(QLabel, name)
         assert isinstance(found, QLabel), f"no label named {name}"
         return found
-
-
-@pytest.fixture
-def http_session() -> Iterator[requests.Session]:
-    """Hand a test a real HTTP session and close it afterwards.
-
-    Yields:
-        A new ``requests.Session``.
-    """
-    with requests.Session() as session:
-        yield session
 
 
 @pytest.fixture
@@ -641,6 +645,23 @@ class TestStartAndStop:
         assert [len(dataset.rows) for dataset in workspace.results.datasets()] == [CARDS_PER_PAGE]
         assert workspace.history.records()[0].status is RunStatus.CANCELLED
 
+    def test_live_badge_goes_when_the_run_is_stopped(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot, tmp_path: Path
+    ) -> None:
+        """A picture during the run shows "Live"; once the run has stopped the badge is gone."""
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        frame = PreviewFrame(job.start_url, 1, FrameStage.LOADING, self._png(tmp_path), 0)
+        workspace.signals.frame_captured.emit(frame)
+        qtbot.waitUntil(workspace.is_live, timeout=RUN_TIMEOUT_MS)
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.CANCELLED]
+        assert not workspace.is_live()
+
     def test_closing_the_window_stops_the_run(
         self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
     ) -> None:
@@ -675,6 +696,15 @@ class TestStartAndStop:
         failing_workspace.controller.analyse(sample_site.url(HOME_PATH))
         qtbot.waitUntil(failing_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
         assert failing_workspace.status_word() == STATUS_WORDS[RunStatus.COMPLETED]
+
+    @staticmethod
+    def _png(folder: Path) -> bytes:
+        """Encode a small real picture as PNG through a file in the test's folder."""
+        image = QImage(PICTURE_WIDTH, PICTURE_HEIGHT, QImage.Format.Format_RGB32)
+        image.fill(QColor(Qt.GlobalColor.darkCyan))
+        path = folder / PICTURE_FILE_NAME
+        assert image.save(str(path))
+        return path.read_bytes()
 
 
 class TestExport:

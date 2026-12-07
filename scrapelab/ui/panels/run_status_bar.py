@@ -80,7 +80,7 @@ class RunStatusBar(QStatusBar):
         self._progress.setRange(0, max_pages)
         self._progress.setValue(page_number)
         self._progress.setVisible(True)
-        self._note.setText(f"Stops at {max_pages} pages")
+        self._note.setText("Stops at 1 page" if max_pages == 1 else f"Stops at {max_pages} pages")
 
     def show_rows(self, row_count: int) -> None:
         """Show how many rows the run has collected.

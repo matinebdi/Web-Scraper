@@ -126,6 +126,34 @@ class TestPreviewPanelPictures:
         current = [s.property("current") for s in self._visible_slots(preview)]
         assert current == [False, True]
 
+    def test_end_of_run_takes_the_live_badge_away(
+        self, preview: PreviewPanel, png: bytes
+    ) -> None:
+        """When the run ends the badge goes; the last picture, page and strip stay."""
+        preview.show_frame(self._frame(2, png, FrameStage.MATCHED, 3))
+        preview.end_run()
+        assert not self._label(preview, "previewLive").isVisibleTo(preview)
+        assert not self._label(preview, "previewPicture").pixmap().isNull()
+        assert self._label(preview, "previewPage").text() == "Page 2"
+        assert self._label(preview, "previewPage").isVisibleTo(preview)
+        assert self._visible_captions(preview) == ["Page 2"]
+
+    def test_end_of_run_without_pictures_keeps_the_hint(self, preview: PreviewPanel) -> None:
+        """A run that sent no picture ends with the hint and still no badge."""
+        preview.end_run()
+        assert "loaded with Chrome" in self._label(preview, "previewPicture").text()
+        assert not self._label(preview, "previewLive").isVisibleTo(preview)
+
+    def test_new_picture_after_the_end_shows_the_badge_again(
+        self, preview: PreviewPanel, png: bytes
+    ) -> None:
+        """The badge comes back with the first picture of the next run."""
+        preview.show_frame(self._frame(1, png, FrameStage.LOADING))
+        preview.end_run()
+        preview.clear()
+        preview.show_frame(self._frame(1, png, FrameStage.LOADING))
+        assert self._label(preview, "previewLive").isVisibleTo(preview)
+
     def test_clear_returns_to_the_hint(self, preview: PreviewPanel, png: bytes) -> None:
         """Clearing removes the picture, the badge and the strip."""
         preview.show_frame(self._frame(1, png, FrameStage.LOADING))
@@ -198,6 +226,14 @@ class TestPreviewPanelHtml:
         note = self._note(preview).text()
         assert PAGE_URL.format(1) in note
         assert "cut" not in note
+
+    @pytest.mark.parametrize(("html", "count"), [("a", "(1 character)"), ("ab", "(2 characters)")])
+    def test_note_counts_characters_in_words(
+        self, preview: PreviewPanel, html: str, count: str
+    ) -> None:
+        """The note names the length in the singular for one character, the plural above."""
+        preview.show_page(FetchedPage(PAGE_URL.format(1), 200, html, 1))
+        assert self._note(preview).text().endswith(count)
 
     def test_long_html_is_cut_with_a_note(self, preview: PreviewPanel) -> None:
         """HTML longer than ``MAX_HTML_PREVIEW_CHARS`` is cut, and the note says so."""
