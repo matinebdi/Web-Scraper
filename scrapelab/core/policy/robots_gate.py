@@ -1,5 +1,4 @@
 import math
-import time
 from collections.abc import Mapping
 from http import HTTPStatus
 from types import MappingProxyType
@@ -9,11 +8,20 @@ import requests
 from protego import Protego
 from urllib3.exceptions import HTTPError as TransportError
 
-from scrapelab.core.errors import RobotsUnavailableError, UrlNotAllowedError
+from scrapelab.core.crawl.cancel_flag import CancelFlag
+from scrapelab.core.errors import (
+    RobotsUnavailableError,
+    RunCancelledError,
+    ScraperError,
+    UrlNotAllowedError,
+)
 from scrapelab.core.limits import MAX_REDIRECTS, REQUEST_TIMEOUT_SECONDS, USER_AGENT
 from scrapelab.core.models import RobotsVerdict
 from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
 from scrapelab.core.policy.url_policy import UrlPolicy
+from scrapelab.core.sources.guarded_adapter import GuardedAdapter
+from scrapelab.core.sources.request_failure_wording import RequestFailureWording
+from scrapelab.core.sources.request_guard import RequestGuard
 
 ROBOTS_PATH: Final[str] = "/robots.txt"
 MAX_ROBOTS_BYTES: Final[int] = 512_000
@@ -23,6 +31,7 @@ REQUEST_HEADERS: Final[Mapping[str, str]] = MappingProxyType({"User-Agent": USER
 REDIRECT_STATUSES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
 SUCCESS_STATUSES: Final[range] = range(200, 300)
 CLIENT_ERROR_STATUSES: Final[range] = range(400, 500)
+FIRST_ERROR_STATUS: Final[int] = 400
 
 
 class RobotsGate:
@@ -31,18 +40,24 @@ class RobotsGate:
     The file is downloaded on the first ``check()`` from the root of the run's host, with
     this program's user agent. Redirects are followed one hop at a time, at most
     ``MAX_REDIRECTS``, and every hop must pass the run's ``UrlPolicy``. Each hop has
-    ``timeout_seconds`` in all, from sending the request to the last byte read: the
-    connection and every wait on the server are bounded by it, and the body is read in
-    small steps against a clock, so a server that sends the file slowly cannot hold the
-    run longer. At most ``MAX_ROBOTS_BYTES`` of the body are read; a longer file is cut
-    after its last complete line within that size, as RFC 9309 allows.
+    ``timeout_seconds`` in all, from sending the request to the last byte read, and ends
+    at once when the user presses Stop: a ``RequestGuard`` watches every hop and cuts its
+    connection when the time is up or the run's ``CancelFlag`` is raised, also while the
+    server is still trickling its headers, so a slow server cannot hold the run longer.
+    At most ``MAX_ROBOTS_BYTES`` of the body are read; a longer file is cut after its
+    last complete line within that size, as RFC 9309 allows.
 
     What the download gives is kept for the rest of the run: a 2xx answer is the rule file,
     and a 4xx answer (other than 429) means the site has none, so every address is allowed.
     A failure is not kept: a 5xx or 429 answer, an answer over its time, a connection
-    error, a refused or endless redirect raise ``RobotsUnavailableError``, so nothing is
-    requested, and the next ``check()`` tries again. Protego makes every decision;
+    error, an unreadable, refused or endless redirect raise ``RobotsUnavailableError``
+    with the reason in plain words (``RequestFailureWording``), so nothing is
+    requested, and the next ``check()`` tries again. Stop raises ``RunCancelledError``
+    instead, also when it ends a request under way. Protego makes every decision;
     ``RobotsRuleFinder`` only finds the lines to show.
+
+    The HTTP session belongs to the caller; a ``GuardedAdapter`` is mounted on it for
+    http and https unless one is there, so the guard can cut its requests.
     """
 
     def __init__(
@@ -50,14 +65,19 @@ class RobotsGate:
         session: requests.Session,
         policy: UrlPolicy,
         rule_finder: RobotsRuleFinder,
+        cancel: CancelFlag | None = None,
         timeout_seconds: float = REQUEST_TIMEOUT_SECONDS,
     ) -> None:
         """Create the gate for one run; nothing is downloaded until the first check.
 
         Args:
             session: HTTP session the robots.txt is downloaded with; owned by the caller.
+                A ``GuardedAdapter`` is mounted on it for http and https unless one is.
             policy: The run's policy; it locates robots.txt and checks every address and hop.
             rule_finder: Finds the robots.txt lines shown with each verdict.
+            cancel: The run's stop request, looked at before every hop and watched while
+                a request is under way. None gives the gate a flag of its own that is
+                never raised, for callers that have no run to stop.
             timeout_seconds: Longest time one request for robots.txt may take in all, in
                 seconds; tests pass a shorter one. Must be positive and finite.
 
@@ -67,9 +87,11 @@ class RobotsGate:
         """
         if not (math.isfinite(timeout_seconds) and timeout_seconds > 0):
             raise ValueError(f"timeout_seconds must be positive and finite, got {timeout_seconds}")
+        GuardedAdapter.install(session)
         self._session: Final[requests.Session] = session
         self._policy: Final[UrlPolicy] = policy
         self._rule_finder: Final[RobotsRuleFinder] = rule_finder
+        self._cancel: Final[CancelFlag] = CancelFlag() if cancel is None else cancel
         self._timeout_seconds: Final[float] = timeout_seconds
         self._robots_url: str = policy.resolve(policy.start_url, ROBOTS_PATH)
         self._robots_text: str = ""
@@ -89,6 +111,8 @@ class RobotsGate:
         Raises:
             UrlNotAllowedError: If the policy refuses the address; nothing is downloaded then.
             RobotsUnavailableError: If robots.txt has not been read yet and cannot be read now.
+            RunCancelledError: If robots.txt has not been read yet and the run's flag is
+                raised before or while it is downloaded.
         """
         address = self._policy.check(url)
         parser = self._parser
@@ -103,6 +127,7 @@ class RobotsGate:
 
         Raises:
             RobotsUnavailableError: If the file cannot be read; nothing is kept then.
+            RunCancelledError: If the run's flag is raised; nothing is kept then.
         """
         text = self._download()
         parser = Protego.parse(text)
@@ -119,25 +144,30 @@ class RobotsGate:
         Raises:
             RobotsUnavailableError: If the server fails, the request fails, or a redirect is
                 refused or one too many.
+            RunCancelledError: If the run's flag is raised before or during a hop.
         """
         address = self._robots_url
         for _ in range(MAX_REDIRECTS + 1):
-            deadline = time.monotonic() + self._timeout_seconds
-            with self._request(address) as response:
+            if self._cancel.is_cancelled:
+                raise RunCancelledError(f"the run was stopped before {address} was read")
+            guard = RequestGuard(self._cancel, self._timeout_seconds)
+            with guard, self._request(address, guard) as response:
                 status = response.status_code
                 if status not in REDIRECT_STATUSES:
-                    text = self._text_of(address, response, deadline)
+                    text = self._text_of(address, response, guard)
                     self._robots_url = address
                     return text
                 address = self._next_hop(address, response)
         message = f"{self._robots_url} redirects more than {MAX_REDIRECTS} times"
         raise RobotsUnavailableError(message)
 
-    def _request(self, address: str) -> requests.Response:
+    def _request(self, address: str, guard: RequestGuard) -> requests.Response:
         """Send one GET for robots.txt without following redirects.
 
         Raises:
-            RobotsUnavailableError: If the request times out or cannot connect.
+            RobotsUnavailableError: If the request fails, times out, cannot connect, or its
+                answer, a redirect address included, cannot be read.
+            RunCancelledError: If the run's flag is raised while the request is under way.
         """
         try:
             return self._session.get(
@@ -147,8 +177,31 @@ class RobotsGate:
                 allow_redirects=False,
                 stream=True,
             )
-        except requests.RequestException as error:
-            raise RobotsUnavailableError(f"could not request {address}: {error}") from error
+        except (requests.RequestException, TransportError, OSError, ValueError) as error:
+            raise self._failure(address, guard, error) from error
+
+    def _failure(self, address: str, guard: RequestGuard, error: Exception) -> ScraperError:
+        """Turn an error of a request or a read into the project error that explains it.
+
+        Returns:
+            ``RunCancelledError`` when the run's flag is raised, ``RobotsUnavailableError``
+            saying the time ran out when the guard cut the request or its time is up, and
+            otherwise ``RobotsUnavailableError`` with the failure in plain words.
+        """
+        interrupted = self._interruption(address, guard)
+        if interrupted is not None:
+            return interrupted
+        return RobotsUnavailableError(RequestFailureWording.describe(address, error))
+
+    def _interruption(self, address: str, guard: RequestGuard) -> ScraperError | None:
+        """The error for a download the user stopped or whose time is up, or None."""
+        if self._cancel.is_cancelled:
+            return RunCancelledError(f"the run was stopped while {address} was being read")
+        if guard.tripped or guard.expired:
+            return RobotsUnavailableError(
+                f"{address} took longer than {self._timeout_seconds} s in all"
+            )
+        return None
 
     def _next_hop(self, address: str, response: requests.Response) -> str:
         """Return the address a redirect points to, once the policy accepts it.
@@ -164,50 +217,68 @@ class RobotsGate:
         except UrlNotAllowedError as error:
             raise RobotsUnavailableError(f"{address} redirects to a refused address") from error
 
-    def _text_of(self, address: str, response: requests.Response, deadline: float) -> str:
+    def _text_of(self, address: str, response: requests.Response, guard: RequestGuard) -> str:
         """Turn a final answer into the robots.txt text.
 
         Raises:
             RobotsUnavailableError: If the status is a server error, 429, or not a
-                success or client error, or the body cannot be read before ``deadline``.
+                success or client error, or the body cannot be read within the guard's time.
+            RunCancelledError: If the run's flag is raised while the body is read.
         """
         status = response.status_code
         is_missing = status in CLIENT_ERROR_STATUSES and status != HTTPStatus.TOO_MANY_REQUESTS
         if is_missing:
             return ""
+        if status < FIRST_ERROR_STATUS and status not in SUCCESS_STATUSES:
+            raise RobotsUnavailableError(f"{address} answered with unexpected status {status}")
         if status not in SUCCESS_STATUSES:
-            raise RobotsUnavailableError(f"{address} answered with status {status}")
-        body = self._read_body(address, response, deadline)
+            reason = response.reason or ""
+            raise RobotsUnavailableError(
+                RequestFailureWording.describe_status(address, status, reason)
+            )
+        body = self._read_body(address, response, guard)
         text = body[:MAX_ROBOTS_BYTES].decode(ROBOTS_ENCODING, errors="replace")
         if len(body) > MAX_ROBOTS_BYTES:
             text = text.rpartition("\n")[0]
         return text
 
-    def _read_body(self, address: str, response: requests.Response, deadline: float) -> bytes:
+    def _read_body(self, address: str, response: requests.Response, guard: RequestGuard) -> bytes:
         """Read the body up to one byte past ``MAX_ROBOTS_BYTES``, abandoning the rest.
 
-        Each step reads what has arrived, at most ``READ_CHUNK_BYTES``, so the clock is
-        looked at between steps however slowly the server sends.
+        Each step reads what has arrived, at most ``READ_CHUNK_BYTES``, so the clock and
+        the stop request are looked at between steps; a step that waits too long is cut
+        by the guard. A body the guard cut short is never kept.
 
         Returns:
             The body; longer than ``MAX_ROBOTS_BYTES`` only when the file is longer.
 
         Raises:
             RobotsUnavailableError: If the connection fails while the body is read, or the
-                monotonic clock passes ``deadline`` first.
+                guard's time runs out first.
+            RunCancelledError: If the run's flag is raised while the body is read.
         """
         body = bytearray()
         wanted = MAX_ROBOTS_BYTES + 1
         try:
             # Every step but the last adds at least one byte, so wanted + 1 steps suffice.
             for _ in range(wanted + 1):
-                if time.monotonic() > deadline:
-                    message = f"{address} took longer than {self._timeout_seconds} s in all"
-                    raise RobotsUnavailableError(message)
+                self._stop_if_interrupted(address, guard)
                 chunk = response.raw.read1(READ_CHUNK_BYTES, decode_content=True)
                 body.extend(chunk[: wanted - len(body)])
                 if not chunk or len(body) >= wanted:
                     break
-        except (TransportError, requests.RequestException, OSError) as error:
-            raise RobotsUnavailableError(f"could not read {address}: {error}") from error
+        except (TransportError, requests.RequestException, OSError, ValueError) as error:
+            raise self._failure(address, guard, error) from error
+        self._stop_if_interrupted(address, guard)
         return bytes(body)
+
+    def _stop_if_interrupted(self, address: str, guard: RequestGuard) -> None:
+        """Raise when the user stopped the run or the download's time is up.
+
+        Raises:
+            RunCancelledError: If the run's flag is raised.
+            RobotsUnavailableError: If the guard cut the download or its time is up.
+        """
+        interrupted = self._interruption(address, guard)
+        if interrupted is not None:
+            raise interrupted

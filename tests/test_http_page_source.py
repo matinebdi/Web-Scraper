@@ -19,7 +19,11 @@ from scrapelab.core.policy.robots_gate import RobotsGate
 from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
 from scrapelab.core.policy.url_policy import UrlPolicy
 from scrapelab.core.sources.http_page_source import HttpPageSource
+from scrapelab.core.sources.request_guard import WATCHER_THREAD_NAME
 from tests.support.sample_site import SampleSite
+from tests.support.sample_site_handler import UNREADABLE_REDIRECTS, UNUSABLE_CHARSETS
+from tests.support.trickle_mode import TrickleMode
+from tests.support.trickle_server import TrickleServer
 
 HOME_PATH: Final[str] = "/index.html"
 ROBOTS_PATH: Final[str] = "/robots.txt"
@@ -34,6 +38,24 @@ SHORT_TRICKLE_SECONDS: Final[float] = 0.3
 CANCEL_AFTER_SECONDS: Final[float] = 0.3
 PROMPT_END_SECONDS: Final[float] = 2.0
 LOOKS_BEFORE_CANCELLING: Final[int] = 1
+GUARD_TIMEOUT_SECONDS: Final[float] = 1.0
+GUARD_SLACK_SECONDS: Final[float] = 1.0
+STOP_AFTER_SECONDS: Final[float] = 0.3
+HANGUP_WAIT_SECONDS: Final[float] = 2.0
+CHARSET_TEXT: Final[str] = "<p>Café £5 €9</p>"
+REFUSED_MEANING: Final[str] = "the site refused the request, as many sites do for automated"
+STATUS_WORDING: Final[tuple[tuple[str, str], ...]] = (
+    ("/error/401", f"answered 401 Unauthorized: {REFUSED_MEANING}"),
+    ("/error/403", f"answered 403 Forbidden: {REFUSED_MEANING}"),
+    ("/missing", "answered 404 Not Found: the page does not exist"),
+    ("/error/410", "answered 410 Gone: the page does not exist any more"),
+    (
+        "/error/429",
+        "answered 429 Too Many Requests: the site says it is receiving too many "
+        "requests; try again later with a longer delay between pages",
+    ),
+    ("/error/503", "answered 503 Service Unavailable: the site has a problem of its own"),
+)
 
 
 class CancelledOnSecondLook(CancelFlag):
@@ -392,3 +414,133 @@ class TestHttpPageSource:
         robots = RobotsGate(session, policy, RobotsRuleFinder())
         flag = CancelFlag() if cancel is None else cancel
         return HttpPageSource(session, policy, robots, flag, timeout_seconds)
+
+
+class TestHttpPageSourceWording:
+    """How HttpPageSource words failures, and answers it cannot read (W2, M1)."""
+
+    @pytest.mark.parametrize(("path", "wording"), STATUS_WORDING)
+    def test_error_status_is_worded_with_its_meaning(
+        self, sample_site: SampleSite, http_session: requests.Session, path: str, wording: str
+    ) -> None:
+        """Each error status keeps its code and says in one plain sentence what it means."""
+        source = self._open_source(sample_site, http_session)
+        with pytest.raises(FetchError) as caught:
+            source.fetch(sample_site.url(path), 1)
+        assert str(caught.value).startswith(f"{sample_site.url(path)} {wording}")
+        assert sample_site.hits == (path,)
+
+    def test_unreachable_site_is_worded_plainly(self, http_session: requests.Session) -> None:
+        """A site that cannot be reached says so, without the library's technical text."""
+        gate = self._gate(http_session, UNREACHABLE_URL)
+        source = HttpPageSource(http_session, UrlPolicy(UNREACHABLE_URL), gate, CancelFlag())
+        source.open()
+        with pytest.raises(FetchError) as caught:
+            source.fetch(UNREACHABLE_URL, 1)
+        assert str(caught.value) == "could not connect to 0.0.0.0:9; the site is not reachable"
+
+    @pytest.mark.parametrize("path", sorted(UNREADABLE_REDIRECTS))
+    def test_unreadable_redirect_address_is_a_fetch_error(
+        self, sample_site: SampleSite, http_session: requests.Session, path: str
+    ) -> None:
+        """A Location that is not UTF-8 or not a valid address is a ``FetchError``."""
+        source = self._open_source(sample_site, http_session)
+        with pytest.raises(FetchError, match="could not be read"):
+            source.fetch(sample_site.url(path), 1)
+        assert sample_site.hits == (path,)
+
+    @pytest.mark.parametrize("name", sorted(UNUSABLE_CHARSETS))
+    def test_declared_codec_that_is_no_web_encoding_falls_back_to_utf8(
+        self, sample_site: SampleSite, http_session: requests.Session, name: str
+    ) -> None:
+        """A header naming a codec such as ``idna`` or ``base64`` is ignored for UTF-8."""
+        url = sample_site.url(f"/charset/declared/{name}")
+        page = self._open_source(sample_site, http_session).fetch(url, 1)
+        assert CHARSET_TEXT in page.html
+
+    def _open_source(self, site: SampleSite, session: requests.Session) -> HttpPageSource:
+        """Build and open a source for a run that starts on the sample site's home page."""
+        start = site.url(HOME_PATH)
+        source = HttpPageSource(session, UrlPolicy(start), self._gate(session, start), CancelFlag())
+        source.open()
+        return source
+
+    def _gate(self, session: requests.Session, start_url: str) -> RobotsGate:
+        """A robots gate for a run that starts at ``start_url``."""
+        return RobotsGate(session, UrlPolicy(start_url), RobotsRuleFinder(), CancelFlag())
+
+
+class TestHttpPageSourceGuard:
+    """The deadline and Stop cover the whole request, headers included (H2, L1)."""
+
+    @pytest.mark.parametrize("mode", list(TrickleMode))
+    def test_deadline_ends_every_slow_answer(
+        self, trickle_server: TrickleServer, http_session: requests.Session, mode: TrickleMode
+    ) -> None:
+        """Whatever the server trickles, the request ends soon after ``timeout_seconds``."""
+        trickle_server.set_mode(mode)
+        source = self._open_source(trickle_server, http_session, CancelFlag())
+        started = time.monotonic()
+        with pytest.raises(FetchError, match=f"longer than {GUARD_TIMEOUT_SECONDS} s in all"):
+            source.fetch(trickle_server.url(HOME_PATH), 1)
+        elapsed = time.monotonic() - started
+        assert GUARD_TIMEOUT_SECONDS * 0.9 <= elapsed < GUARD_TIMEOUT_SECONDS + GUARD_SLACK_SECONDS
+        self._assert_closed_and_unwatched(trickle_server)
+
+    @pytest.mark.parametrize("mode", list(TrickleMode))
+    def test_stop_ends_every_slow_answer(
+        self, trickle_server: TrickleServer, http_session: requests.Session, mode: TrickleMode
+    ) -> None:
+        """Stop during any phase of the answer ends the request as cancelled within a second."""
+        trickle_server.set_mode(mode)
+        cancel = CancelFlag()
+        source = self._open_source(trickle_server, http_session, cancel, REQUEST_TIMEOUT_SECONDS)
+        timer = threading.Timer(STOP_AFTER_SECONDS, cancel.cancel)
+        started = time.monotonic()
+        timer.start()
+        try:
+            with pytest.raises(RunCancelledError):
+                source.fetch(trickle_server.url(HOME_PATH), 1)
+        finally:
+            timer.cancel()
+        assert time.monotonic() - started < STOP_AFTER_SECONDS + GUARD_SLACK_SECONDS
+        self._assert_closed_and_unwatched(trickle_server)
+
+    def test_session_stays_usable_after_a_cut(
+        self,
+        trickle_server: TrickleServer,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+    ) -> None:
+        """The same session downloads a normal page after one of its requests was cut."""
+        trickle_server.set_mode(TrickleMode.SILENT)
+        source = self._open_source(trickle_server, http_session, CancelFlag())
+        with pytest.raises(FetchError):
+            source.fetch(trickle_server.url(HOME_PATH), 1)
+        start = sample_site.url(HOME_PATH)
+        policy = UrlPolicy(start)
+        robots = RobotsGate(http_session, policy, RobotsRuleFinder(), CancelFlag())
+        normal = HttpPageSource(http_session, policy, robots, CancelFlag())
+        normal.open()
+        assert "<h1>Sample Shop</h1>" in normal.fetch(start, 1).html
+
+    def _assert_closed_and_unwatched(self, server: TrickleServer) -> None:
+        """The client hung up on the server, and no guard thread is left running."""
+        assert server.wait_for_hangups(1, HANGUP_WAIT_SECONDS)
+        names = {thread.name for thread in threading.enumerate()}
+        assert WATCHER_THREAD_NAME not in names
+
+    def _open_source(
+        self,
+        server: TrickleServer,
+        session: requests.Session,
+        cancel: CancelFlag,
+        timeout_seconds: float = GUARD_TIMEOUT_SECONDS,
+    ) -> HttpPageSource:
+        """Build and open a source for a run on the trickle server."""
+        start = server.url(HOME_PATH)
+        policy = UrlPolicy(start)
+        robots = RobotsGate(session, policy, RobotsRuleFinder(), cancel)
+        source = HttpPageSource(session, policy, robots, cancel, timeout_seconds)
+        source.open()
+        return source

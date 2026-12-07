@@ -1,16 +1,21 @@
 import math
+import threading
 import time
 from typing import Final
 
 import pytest
 import requests
 
-from scrapelab.core.errors import RobotsUnavailableError, UrlNotAllowedError
+from scrapelab.core.crawl.cancel_flag import CancelFlag
+from scrapelab.core.errors import RobotsUnavailableError, RunCancelledError, UrlNotAllowedError
 from scrapelab.core.policy.robots_gate import RobotsGate
 from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
 from scrapelab.core.policy.url_policy import UrlPolicy
+from scrapelab.core.sources.request_guard import WATCHER_THREAD_NAME
 from tests.support.robots_mode import RobotsMode
 from tests.support.sample_site import SampleSite
+from tests.support.trickle_mode import TrickleMode
+from tests.support.trickle_server import TrickleServer
 
 ROBOTS_PATH: Final[str] = "/robots.txt"
 QUICK_DELAY_SECONDS: Final[float] = 0.2
@@ -19,6 +24,11 @@ MOVED_ROBOTS_PATH: Final[str] = "/robots-moved.txt"
 SHORT_TOTAL_SECONDS: Final[float] = 0.5
 TRICKLE_SECONDS: Final[float] = 3.0
 PROMPT_END_SECONDS: Final[float] = 2.0
+GUARD_TIMEOUT_SECONDS: Final[float] = 1.0
+GUARD_SLACK_SECONDS: Final[float] = 1.0
+STOP_AFTER_SECONDS: Final[float] = 0.3
+HANGUP_WAIT_SECONDS: Final[float] = 2.0
+LONG_TIMEOUT_SECONDS: Final[float] = 30.0
 
 
 class TestRobotsGate:
@@ -189,7 +199,9 @@ class TestRobotsGate:
         sample_site.set_robots_mode(RobotsMode.TRICKLE)
         sample_site.set_trickle_seconds(TRICKLE_SECONDS)
         policy = UrlPolicy(sample_site.url("/index.html"))
-        gate = RobotsGate(http_session, policy, RobotsRuleFinder(), SHORT_TOTAL_SECONDS)
+        gate = RobotsGate(
+            http_session, policy, RobotsRuleFinder(), timeout_seconds=SHORT_TOTAL_SECONDS
+        )
         started = time.monotonic()
         with pytest.raises(RobotsUnavailableError, match="longer than"):
             gate.check(sample_site.url("/index.html"))
@@ -210,9 +222,112 @@ class TestRobotsGate:
         self, http_session: requests.Session, timeout: float
     ) -> None:
         """A total time that is not a positive finite number is refused."""
+        policy = UrlPolicy("https://example.com/")
         with pytest.raises(ValueError, match="timeout_seconds"):
-            RobotsGate(http_session, UrlPolicy("https://example.com/"), RobotsRuleFinder(), timeout)
+            RobotsGate(http_session, policy, RobotsRuleFinder(), timeout_seconds=timeout)
 
     def _gate(self, site: SampleSite, session: requests.Session) -> RobotsGate:
         """Build a gate for a run that starts on the sample site's home page."""
         return RobotsGate(session, UrlPolicy(site.url("/index.html")), RobotsRuleFinder())
+
+
+class TestRobotsGateWording:
+    """How RobotsGate words an error status of robots.txt (W2)."""
+
+    @pytest.mark.parametrize(
+        ("mode", "wording"),
+        [
+            (RobotsMode.SERVER_ERROR, "503 Service Unavailable: the site has a problem of its own"),
+            (
+                RobotsMode.TOO_MANY_REQUESTS,
+                "429 Too Many Requests: the site says it is receiving too many requests",
+            ),
+        ],
+    )
+    def test_error_status_is_worded_with_its_meaning(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        mode: RobotsMode,
+        wording: str,
+    ) -> None:
+        """The status code stays in the message, followed by what it means."""
+        sample_site.set_robots_mode(mode)
+        gate = RobotsGate(
+            http_session, UrlPolicy(sample_site.url("/index.html")), RobotsRuleFinder()
+        )
+        with pytest.raises(RobotsUnavailableError) as caught:
+            gate.check(sample_site.url("/index.html"))
+        assert f"{sample_site.url(ROBOTS_PATH)} answered {wording}" in str(caught.value)
+
+    def test_unreachable_site_is_worded_plainly(self, http_session: requests.Session) -> None:
+        """A site that cannot be reached says so, without the library's technical text."""
+        gate = RobotsGate(http_session, UrlPolicy(UNREACHABLE_START_URL), RobotsRuleFinder())
+        with pytest.raises(RobotsUnavailableError) as caught:
+            gate.check(UNREACHABLE_START_URL)
+        assert "could not connect to 0.0.0.0:9; the site is not reachable" in str(caught.value)
+
+
+class TestRobotsGateGuard:
+    """The deadline and Stop cover the whole robots.txt request, headers included (H2)."""
+
+    @pytest.mark.parametrize("mode", list(TrickleMode))
+    def test_deadline_ends_every_slow_answer(
+        self, trickle_server: TrickleServer, http_session: requests.Session, mode: TrickleMode
+    ) -> None:
+        """Whatever the server trickles, robots.txt is unavailable soon after the deadline."""
+        trickle_server.set_mode(mode)
+        gate = self._gate(trickle_server, http_session, CancelFlag(), GUARD_TIMEOUT_SECONDS)
+        started = time.monotonic()
+        with pytest.raises(RobotsUnavailableError, match="longer than"):
+            gate.check(trickle_server.url("/index.html"))
+        elapsed = time.monotonic() - started
+        assert GUARD_TIMEOUT_SECONDS * 0.9 <= elapsed < GUARD_TIMEOUT_SECONDS + GUARD_SLACK_SECONDS
+        self._assert_closed_and_unwatched(trickle_server)
+
+    @pytest.mark.parametrize("mode", list(TrickleMode))
+    def test_stop_ends_every_slow_answer(
+        self, trickle_server: TrickleServer, http_session: requests.Session, mode: TrickleMode
+    ) -> None:
+        """Stop during any phase of the answer ends the check as cancelled within a second."""
+        trickle_server.set_mode(mode)
+        cancel = CancelFlag()
+        gate = self._gate(trickle_server, http_session, cancel, LONG_TIMEOUT_SECONDS)
+        timer = threading.Timer(STOP_AFTER_SECONDS, cancel.cancel)
+        started = time.monotonic()
+        timer.start()
+        try:
+            with pytest.raises(RunCancelledError):
+                gate.check(trickle_server.url("/index.html"))
+        finally:
+            timer.cancel()
+        assert time.monotonic() - started < STOP_AFTER_SECONDS + GUARD_SLACK_SECONDS
+        self._assert_closed_and_unwatched(trickle_server)
+
+    def test_raised_flag_downloads_nothing(
+        self, trickle_server: TrickleServer, http_session: requests.Session
+    ) -> None:
+        """A flag raised before the first check ends it at once, with nothing requested."""
+        cancel = CancelFlag()
+        cancel.cancel()
+        gate = self._gate(trickle_server, http_session, cancel, LONG_TIMEOUT_SECONDS)
+        with pytest.raises(RunCancelledError):
+            gate.check(trickle_server.url("/index.html"))
+        assert trickle_server.request_lines == ()
+
+    def _assert_closed_and_unwatched(self, server: TrickleServer) -> None:
+        """The client hung up on the server, and no guard thread is left running."""
+        assert server.wait_for_hangups(1, HANGUP_WAIT_SECONDS)
+        names = {thread.name for thread in threading.enumerate()}
+        assert WATCHER_THREAD_NAME not in names
+
+    def _gate(
+        self,
+        server: TrickleServer,
+        session: requests.Session,
+        cancel: CancelFlag,
+        timeout_seconds: float,
+    ) -> RobotsGate:
+        """A gate for a run on the trickle server."""
+        policy = UrlPolicy(server.url("/index.html"))
+        return RobotsGate(session, policy, RobotsRuleFinder(), cancel, timeout_seconds)
