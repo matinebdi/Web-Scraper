@@ -1,0 +1,323 @@
+from collections.abc import Mapping
+from string import Template
+from types import MappingProxyType
+from typing import Final
+
+from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtWidgets import QApplication
+
+from scrapelab.ui.app.theme import Theme
+
+DEFAULT_THEME: Final[Theme] = Theme.LIGHT
+STYLE_NAME: Final[str] = "Fusion"
+FONT_FAMILIES: Final[tuple[str, ...]] = ("IBM Plex Sans", "Segoe UI", "Helvetica Neue", "Arial")
+FONT_PIXEL_SIZE: Final[int] = 13
+
+COLOURS: Final[Mapping[Theme, Mapping[str, str]]] = MappingProxyType(
+    {
+        Theme.LIGHT: MappingProxyType(
+            {
+                "window": "#F1F4F3",
+                "surface": "#FFFFFF",
+                "field": "#FFFFFF",
+                "sunken": "#F8FAF9",
+                "header": "#E9EEEC",
+                "border": "#CFD7D4",
+                "text": "#17201E",
+                "muted": "#51605B",
+                "accent": "#0B6E63",
+                "accent_hover": "#095A51",
+                "accent_soft": "#D5ECE8",
+                "on_accent": "#FFFFFF",
+                "ok_bg": "#DFF1E5",
+                "ok_text": "#1B5E33",
+                "warn_bg": "#FBF0D6",
+                "warn_text": "#7A5200",
+                "bad_bg": "#FBE7E3",
+                "bad_text": "#9A2418",
+            }
+        ),
+        Theme.DARK: MappingProxyType(
+            {
+                "window": "#11181A",
+                "surface": "#192225",
+                "field": "#11181A",
+                "sunken": "#141C1E",
+                "header": "#202B2E",
+                "border": "#33423F",
+                "text": "#E6ECEA",
+                "muted": "#A3B4AF",
+                "accent": "#39BFAE",
+                "accent_hover": "#5CCFC0",
+                "accent_soft": "#1D3B37",
+                "on_accent": "#06201C",
+                "ok_bg": "#15301F",
+                "ok_text": "#86DBA1",
+                "warn_bg": "#352A10",
+                "warn_text": "#E9C46A",
+                "bad_bg": "#3A1A16",
+                "bad_text": "#F2A496",
+            }
+        ),
+    }
+)
+
+ACTIVE_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
+    {
+        QPalette.ColorRole.Window: "window",
+        QPalette.ColorRole.WindowText: "text",
+        QPalette.ColorRole.Base: "field",
+        QPalette.ColorRole.AlternateBase: "sunken",
+        QPalette.ColorRole.ToolTipBase: "surface",
+        QPalette.ColorRole.ToolTipText: "text",
+        QPalette.ColorRole.PlaceholderText: "muted",
+        QPalette.ColorRole.Text: "text",
+        QPalette.ColorRole.Button: "surface",
+        QPalette.ColorRole.ButtonText: "text",
+        QPalette.ColorRole.BrightText: "bad_text",
+        QPalette.ColorRole.Light: "surface",
+        QPalette.ColorRole.Midlight: "header",
+        QPalette.ColorRole.Mid: "border",
+        QPalette.ColorRole.Dark: "border",
+        QPalette.ColorRole.Shadow: "border",
+        QPalette.ColorRole.Highlight: "accent",
+        QPalette.ColorRole.HighlightedText: "on_accent",
+        QPalette.ColorRole.Link: "accent",
+        QPalette.ColorRole.LinkVisited: "accent",
+        QPalette.ColorRole.Accent: "accent",
+    }
+)
+
+DISABLED_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
+    {
+        QPalette.ColorRole.WindowText: "muted",
+        QPalette.ColorRole.Text: "muted",
+        QPalette.ColorRole.ButtonText: "muted",
+    }
+)
+
+MONO_FONT: Final[str] = '"IBM Plex Mono", Consolas, "Courier New", monospace'
+
+STYLE_TEMPLATE: Final[str] = """
+QWidget { font-family: "IBM Plex Sans", "Segoe UI", sans-serif; font-size: 13px; }
+QMainWindow, QDialog { background: $window; }
+QToolTip { background: $surface; color: $text; border: 1px solid $border; padding: 4px 6px; }
+
+QWidget[role="bar"] { background: $surface; border: none; border-bottom: 1px solid $border; }
+QWidget[role="sunken"] { background: $sunken; border: none; border-top: 1px solid $border; }
+QFrame[role="card"] { background: $surface; border: 1px solid $border; border-radius: 6px; }
+QFrame[role="thumb"] { background: $surface; border: 1px solid $border; border-radius: 6px; }
+QFrame[role="thumb"][current="true"] { border: 2px solid $accent; }
+QFrame[role="segmented"] { background: $window; border: 1px solid $border; border-radius: 8px; }
+
+QLabel { background: transparent; border: none; }
+QLabel[role="section"] { color: $muted; font-size: 11px; font-weight: 600; }
+QLabel[role="field-label"] { color: $muted; font-size: 12px; font-weight: 500; }
+QLabel[role="muted"] { color: $muted; font-size: 12px; }
+QLabel[role="strong"] { font-weight: 600; }
+QLabel[role="mono"] { color: $muted; font-family: $mono; font-size: 12px; }
+QLabel[role="hint"] { color: $muted; font-size: 13px; }
+QLabel[role="thumb-picture"] { background: $header; border-radius: 3px; }
+QLabel[role="chip"] {
+    min-height: 36px; max-height: 36px; padding: 0 12px; border-radius: 6px; font-weight: 600;
+}
+QLabel[role="pill"] { padding: 2px 9px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+QLabel[role="chip"][tone="ok"], QLabel[role="pill"][tone="ok"] {
+    background: $ok_bg; color: $ok_text;
+}
+QLabel[role="chip"][tone="warn"], QLabel[role="pill"][tone="warn"] {
+    background: $warn_bg; color: $warn_text;
+}
+QLabel[role="chip"][tone="bad"], QLabel[role="pill"][tone="bad"] {
+    background: $bad_bg; color: $bad_text;
+}
+QLabel[role="chip"][tone="neutral"] { background: $header; color: $muted; }
+QLabel[role="pill"][tone="neutral"] {
+    background: transparent; color: $muted; border: 1px solid $border; font-weight: 400;
+    padding: 1px 8px;
+}
+QLabel[role="status"] { color: $text; font-size: 12px; font-weight: 600; }
+QLabel[role="status"][tone="ok"] { color: $ok_text; }
+QLabel[role="status"][tone="warn"] { color: $warn_text; }
+QLabel[role="status"][tone="bad"] { color: $bad_text; }
+
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    min-height: 34px; padding: 0 10px; border: 1px solid $border; border-radius: 6px;
+    background: $field; color: $text;
+    selection-background-color: $accent; selection-color: $on_accent;
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: $accent; }
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: $muted; }
+QLineEdit[role="mono"] { font-family: $mono; }
+
+QPushButton {
+    min-height: 34px; padding: 0 14px; border: 1px solid $border; border-radius: 6px;
+    background: $surface; color: $text; font-weight: 500;
+}
+QPushButton:hover { border-color: $muted; }
+QPushButton:pressed { background: $header; }
+QPushButton:disabled { background: $window; color: $muted; border-color: $border; }
+QPushButton[role="primary"] {
+    padding: 0 18px; background: $accent; border-color: $accent; color: $on_accent;
+    font-weight: 600;
+}
+QPushButton[role="primary"]:hover { background: $accent_hover; border-color: $accent_hover; }
+QPushButton[role="primary"]:disabled {
+    background: $accent_soft; border-color: $accent_soft; color: $muted;
+}
+QPushButton[role="segment"] {
+    min-height: 28px; padding: 0 12px; border: none; border-radius: 5px;
+    background: transparent; color: $muted; font-weight: 500;
+}
+QPushButton[role="segment"]:hover { color: $text; }
+QPushButton[role="segment"]:checked { background: $accent; color: $on_accent; font-weight: 600; }
+
+QTableView {
+    background: $field; alternate-background-color: $sunken; color: $text;
+    border: 1px solid $border; border-radius: 6px; gridline-color: $border;
+    selection-background-color: $accent_soft; selection-color: $text;
+}
+QHeaderView { background: $header; border: none; }
+QHeaderView::section {
+    background: $header; color: $muted; font-size: 12px; font-weight: 600;
+    padding: 6px 12px; border: none; border-bottom: 1px solid $border;
+    border-right: 1px solid $border;
+}
+QTableCornerButton::section { background: $header; border: none; border-bottom: 1px solid $border; }
+
+QPlainTextEdit, QTextEdit {
+    background: $field; color: $text; border: 1px solid $border; border-radius: 6px;
+    selection-background-color: $accent_soft; selection-color: $text;
+}
+QPlainTextEdit[role="mono"], QTextEdit[role="mono"] { font-family: $mono; font-size: 12px; }
+QPlainTextEdit#logView { background: $sunken; border: none; font-family: $mono; font-size: 12px; }
+QWidget#logPanel {
+    qproperty-time_color: $muted; qproperty-info_color: $text;
+    qproperty-warning_color: $warn_text; qproperty-error_color: $bad_text;
+}
+
+QTabWidget::pane { background: $window; border: none; border-top: 1px solid $border; }
+QTabBar::tab {
+    min-height: 34px; padding: 0 12px; border: none; border-bottom: 2px solid transparent;
+    background: transparent; color: $muted; font-weight: 500;
+}
+QTabBar::tab:hover { color: $text; }
+QTabBar::tab:selected { color: $text; border-bottom-color: $accent; font-weight: 600; }
+
+QProgressBar {
+    min-height: 6px; max-height: 6px; border: none; border-radius: 3px; background: $header;
+}
+QProgressBar::chunk { border-radius: 3px; background: $accent; }
+
+QStatusBar { background: $surface; border-top: 1px solid $border; }
+QStatusBar::item { border: none; }
+QStatusBar QLabel { color: $muted; font-size: 12px; }
+"""
+
+
+class ThemeManager:
+    """Applies the light or dark palette and one application-wide style sheet.
+
+    Every colour of the window comes from ``COLOURS``, one table per theme, so widgets
+    hold no colour of their own. A widget asks for a look by its dynamic properties and
+    object names, which the style sheet matches; after changing a property on a widget
+    that is already polished, call ``widget.style().unpolish(widget)`` and
+    ``widget.style().polish(widget)`` so the new look shows.
+
+    Dynamic property ``role`` (a string) chooses the look:
+
+    - ``QPushButton`` with no role: secondary button (surface, border).
+    - ``QPushButton`` ``primary``: filled with the accent colour (Analyse, Run).
+    - ``QPushButton`` ``segment``: one checkable half of a segmented toggle, filled
+      with the accent colour while checked; put the buttons in a ``QFrame`` with role
+      ``segmented``.
+    - ``QWidget`` ``bar``: a surface band with a line below (header, address bar);
+      ``sunken``: the log band with a line above. Plain ``QWidget`` subclasses need
+      ``Qt.WidgetAttribute.WA_StyledBackground`` for these.
+    - ``QFrame`` ``card``: a bordered surface box with rounded corners; ``thumb``: one
+      preview thumbnail, whose ``current`` property (``true``/``false``) marks the
+      newest page with an accent border.
+    - ``QLabel`` ``section`` (small muted heading; write its text in capitals),
+      ``field-label`` (label above an input), ``muted``, ``strong``, ``mono`` (muted
+      monospace, for addresses and file names), ``hint`` (empty-state text) and
+      ``thumb-picture`` (the picture area of a thumbnail).
+    - ``QLabel`` ``chip`` (36 px badge beside inputs), ``pill`` (small rounded badge) and
+      ``status`` (the status bar's bold word) take a second property ``tone``: ``ok``
+      (green), ``warn`` (amber), ``bad`` (red) or ``neutral``.
+    - ``QLineEdit``, ``QPlainTextEdit`` and ``QTextEdit`` ``mono``: monospace text.
+
+    Object names the style sheet matches: ``logPanel`` (the log's colours are set
+    through its Qt properties ``time_color``, ``info_color``, ``warning_color`` and
+    ``error_color``) and ``logView`` (the log's text area). ``QTableView``,
+    ``QHeaderView``, ``QTabBar``, ``QProgressBar``, ``QStatusBar``, inputs and tooltips
+    are styled by type, with no property needed.
+
+    Colour keys in ``COLOURS``: ``window``, ``surface``, ``field``, ``sunken``,
+    ``header``, ``border``, ``text``, ``muted``, ``accent``, ``accent_hover``,
+    ``accent_soft``, ``on_accent``, ``ok_bg``, ``ok_text``, ``warn_bg``, ``warn_text``,
+    ``bad_bg``, ``bad_text``.
+    """
+
+    def __init__(self, app: QApplication, theme: Theme = DEFAULT_THEME) -> None:
+        """Switch the application to the Fusion style and apply the first theme.
+
+        Fusion is used because it draws every control from the palette, so the dark
+        theme looks dark on every platform.
+
+        Args:
+            app: The application whose palette and style sheet are set.
+            theme: The theme to apply at once.
+
+        Raises:
+            RuntimeError: If Qt cannot provide the Fusion style.
+        """
+        if app.setStyle(STYLE_NAME) is None:
+            raise RuntimeError(f"Qt has no {STYLE_NAME} style")
+        font = QFont(app.font())
+        font.setFamilies(list(FONT_FAMILIES))
+        font.setPixelSize(FONT_PIXEL_SIZE)
+        app.setFont(font)
+        self._app: Final[QApplication] = app
+        self._theme: Theme = theme
+        self.apply(theme)
+
+    @property
+    def theme(self) -> Theme:
+        """The theme now applied."""
+        return self._theme
+
+    def apply(self, theme: Theme) -> None:
+        """Switch the whole application to a theme.
+
+        Args:
+            theme: The theme to apply.
+        """
+        colours = COLOURS[theme]
+        self._app.setPalette(self._palette(colours))
+        self._app.setStyleSheet(self._style_sheet(colours))
+        self._theme = theme
+
+    def toggle(self) -> Theme:
+        """Switch to the other theme.
+
+        Returns:
+            The theme now applied.
+        """
+        other = Theme.DARK if self._theme is Theme.LIGHT else Theme.LIGHT
+        self.apply(other)
+        return other
+
+    @staticmethod
+    def _palette(colours: Mapping[str, str]) -> QPalette:
+        """Build the palette for one colour table."""
+        palette = QPalette()
+        for role, key in ACTIVE_ROLES.items():
+            palette.setColor(role, QColor(colours[key]))
+        for role, key in DISABLED_ROLES.items():
+            palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(colours[key]))
+        return palette
+
+    @staticmethod
+    def _style_sheet(colours: Mapping[str, str]) -> str:
+        """Fill the style sheet template with one colour table and the monospace fonts."""
+        return Template(STYLE_TEMPLATE).substitute(colours, mono=MONO_FONT)
