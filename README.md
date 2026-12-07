@@ -17,7 +17,7 @@ The project is a course exercise. It is built to be polite to the sites it visit
 
 ## Rules it keeps
 
-- **robots.txt is obeyed strictly.** Every address is checked before it is requested, including each step of a redirect. A disallowed address is refused, nothing is downloaded from it, and the rule that blocked it is shown. If robots.txt cannot be read, nothing is requested.
+- **robots.txt is obeyed strictly.** Every address the application requests is checked first, including each step of a redirect. A disallowed address is refused, nothing is downloaded from it, and the rule that blocked it is shown. If robots.txt cannot be read, nothing is requested. An address written with an encoded slash or a backslash is refused outright, because sites and browsers read those differently from robots.txt.
 - **One site per run.** The application reads pages only from the site of the start address: same host, same scheme and same port (the one change allowed is the usual upgrade from `http` to `https`). Links and redirects that lead anywhere else are refused.
 - **A pause between pages** of at least one second, and at most 50 pages per run.
 - **Every wait has a time limit**, and Stop works while a page is still loading.
@@ -25,7 +25,8 @@ The project is a course exercise. It is built to be polite to the sites it visit
 
 ### What the rules do not cover
 
-- **In Chrome mode, the browser loads what the page asks for.** Images, scripts and fonts hosted elsewhere are requested by Chrome, as in any browser. The application itself never reads, shows or keeps a page from another site: if the page leaves the site, the run stops there.
+- **In Chrome mode, the browser loads what the page asks for.** Images, scripts and fonts hosted elsewhere are requested by Chrome, as in any browser. Chrome also follows a redirect by itself, whether the server sends it or the page does, so the request to the new address has been made by the time the application can check it. The application then checks that address against the site boundary and robots.txt, and if either refuses it, the page is never read or kept and the run stops there. One picture of such a page may appear in the live preview.
+- **robots.txt is read the way the standard says.** A server that answers two different spellings of an address with the same page, for example upper and lower case, is not second-guessed.
 - **Host names are compared as written.** The application does not look up where a name points, so two names for the same server count as two sites.
 
 ## Requirements

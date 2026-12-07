@@ -181,7 +181,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/ui/panels/selector_fields_editor.py` | `SelectorFieldsEditor` | Lets the user edit the list of field names and selectors. Rows are as tall as the theme's text fields, and selector and attribute cells are shown and edited in the theme's monospace font. |
 | `scrapelab/ui/panels/setup_panel.py` | `SetupPanel` | Holds the left side of the workspace: what to extract, crawl options, Run and Stop. |
 | `scrapelab/ui/panels/preview_panel.py` | `PreviewPanel` | Shows the live preview: the newest picture of the hidden browser, a strip with the last picture of each of the last `MAX_PREVIEW_PAGES` pages, and the retrieved HTML. |
-| `scrapelab/ui/panels/results_panel.py` | `ResultsPanel` | Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons and the refusal message. |
+| `scrapelab/ui/panels/results_panel.py` | `ResultsPanel` | Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons, which work only when there is data and no run is going, and the refusal message with its two buttons, "View robots.txt" and "Enter another address". Dataset tables show no row numbers. |
 | `scrapelab/ui/panels/log_panel.py` | `LogPanel` | Shows the activity log, keeping the last `MAX_LOG_LINES` lines. |
 | `scrapelab/ui/panels/run_status_bar.py` | `RunStatusBar` | Shows the state of the run: status word, progress bar, row count. |
 | `scrapelab/ui/dialogs/recipe_dialog.py` | `RecipeDialog` | Lets the user pick a saved recipe to open or delete. |
@@ -890,8 +890,11 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `set_url(url: str) -> None`: fills the address field
   - `show_verdict(verdict: RobotsVerdict) -> None`: colours and words the robots.txt chip
   - `clear_verdict() -> None`: hides the chip
+  - `completed(address: str) -> str`: the address with `https://` put in front when it has no scheme; raises `ValueError`, with a sentence for the user, for a blank or overlong address or a scheme other than http and https (static method)
+  - `set_running(running: bool) -> None`: turns Analyse and the Enter key off while a run is going
+  - `focus_address() -> None`: puts the cursor in the address field with its text selected
 - **Public attributes:**
-  - `analyse_requested: Signal(str)`: the user asked to analyse this address
+  - `analyse_requested: Signal(str)`: the user asked to analyse this address, which may be blank; nothing is sent while a run is going
 
 ### `SelectorFieldsEditor`
 
@@ -910,7 +913,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `QWidget`
 - **File:** `scrapelab/ui/panels/setup_panel.py`
 - **Responsibility:** Holds the left side of the workspace: what to extract, crawl options, Run and Stop.
-- **Works with:** `SelectorFieldsEditor` (contains); `ScrapeJob` (builds and shows)
+- **Works with:** `SelectorFieldsEditor` (contains); `ScrapeJob` (builds and shows); `BoundedSpinBox`, `BoundedDoubleSpinBox` (takes the page limit and the delay with); `ElidedLabel` (describes each kind in)
 - **Public methods:**
   - `job(start_url: str) -> ScrapeJob`: the job the controls describe; raises `ValueError` with a message for the user
   - `set_job(job: ScrapeJob) -> None`: sets every control from a job
@@ -937,15 +940,53 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QWidget`
 - **File:** `scrapelab/ui/panels/results_panel.py`
-- **Responsibility:** Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons and the refusal message.
+- **Responsibility:** Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons, which work only when there is data and no run is going, and the refusal message with its two buttons, "View robots.txt" and "Enter another address". Dataset tables show no row numbers.
 - **Works with:** `DatasetTableModel` (fills tables with); `PreviewPanel` (contains); `Dataset` (shows); `RobotsVerdict` (explains)
 - **Public methods:**
   - `show_datasets(datasets: tuple[Dataset, ...]) -> None`: rebuilds the dataset tabs
   - `show_refusal(verdict: RobotsVerdict) -> None`: explains that robots.txt blocks the address and shows the rule
   - `datasets() -> tuple[Dataset, ...]`: what is currently shown, for export
+  - `set_running(running: bool) -> None`: turns the export buttons off while a run is going
+  - `open_robots_txt() -> None`: opens the robots.txt of the refused address in the user's web browser
+  - `open_in_browser(address: str) -> bool`: hands an http or https address to the web browser and says whether it did; a test overrides it to record the address instead
   - `clear() -> None`: empties the panel
 - **Public attributes:**
   - `export_requested: Signal(object)`: the `ExportFormat` the user chose
+  - `new_address_requested: Signal()`: the user pressed "Enter another address" on the refusal
+
+### `ElidedLabel`
+
+- **Kind:** concrete class
+- **Inherits from:** `QLabel`
+- **File:** `scrapelab/ui/panels/elided_label.py`
+- **Responsibility:** Shows one line of text shortened with "…" to the room there is, keeps the whole text in its tooltip, and never asks its window to grow.
+- **Public methods:**
+  - `set_full_text(text: str) -> None`: sets the text to show and to keep in the tooltip
+  - `sizeHint() -> QSize`: the size of the whole text
+  - `minimumSizeHint() -> QSize`: no width at all, so a long text cannot widen the window
+  - `resizeEvent(event: QResizeEvent) -> None`: shortens the text again for the new width
+- **Public attributes:**
+  - `full_text: str`: the whole text
+
+### `BoundedSpinBox`
+
+- **Kind:** concrete class
+- **Inherits from:** `QSpinBox`
+- **File:** `scrapelab/ui/panels/bounded_spin_box.py`
+- **Responsibility:** A whole-number field that turns a typed number outside its range into the nearest allowed one, where Qt would drop the keystroke.
+- **Public methods:**
+  - `validate(text: str, position: int) -> object`: lets a number outside the range be typed
+  - `fixup(text: str) -> str`: brings such a number to the nearest limit
+
+### `BoundedDoubleSpinBox`
+
+- **Kind:** concrete class
+- **Inherits from:** `QDoubleSpinBox`
+- **File:** `scrapelab/ui/panels/bounded_double_spin_box.py`
+- **Responsibility:** The same as `BoundedSpinBox`, for a decimal number.
+- **Public methods:**
+  - `validate(text: str, position: int) -> object`: lets a number outside the range be typed
+  - `fixup(text: str) -> str`: brings such a number to the nearest limit
 
 ### `LogPanel`
 
@@ -968,12 +1009,13 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QStatusBar`
 - **File:** `scrapelab/ui/panels/run_status_bar.py`
-- **Responsibility:** Shows the state of the run: status word, progress bar, row count.
-- **Works with:** `ScrapeResult` (summarises)
+- **Responsibility:** Shows the state of the run: status word, progress bar, row count, and a note that is shortened to the room there is.
+- **Works with:** `ScrapeResult` (summarises); `ElidedLabel` (shows the note in)
 - **Public methods:**
   - `show_progress(page_number: int, max_pages: int) -> None`: updates the bar and "Page n of m"
   - `show_rows(row_count: int) -> None`: updates the row count
   - `show_result(result: ScrapeResult) -> None`: shows how the run ended
+  - `show_starting() -> None`: says "Starting…" between Run being pressed and the first report
   - `show_idle() -> None`: resets to "Ready"
 
 ### `RecipeDialog`
@@ -1037,7 +1079,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Responsibility:** Lays out the workspace: header buttons, address bar, setup panel, results panel, activity log and status bar.
 - **Works with:** `UrlBar` (contains); `SetupPanel` (contains); `ResultsPanel` (contains); `LogPanel` (contains); `RunStatusBar` (contains)
 - **Public methods:**
-  - `set_recipe_name(name: str) -> None`: shows the open recipe's name in the header
+  - `set_recipe_name(name: str, edited: bool = False) -> None`: shows the open recipe's name in the header, followed by "(edited)" when the settings no longer match it
   - `closeEvent(event: QCloseEvent) -> None`: announces that the window is closing
 - **Public attributes:**
   - `open_recipe_requested: Signal()`: the user pressed Open recipe
@@ -1051,7 +1093,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QObject`
 - **File:** `scrapelab/ui/app/workspace_controller.py`
-- **Responsibility:** Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels.
+- **Responsibility:** Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data.
 - **Works with:** `MainWindow` (listens to); `UrlBar` (reads and updates); `SetupPanel` (reads and updates); `ResultsPanel` (updates); `PreviewPanel` (updates); `LogPanel` (updates); `RunStatusBar` (updates); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `UserDialogs` (asks the user through); `ExportService` (exports with); `RecipeStore` (saves with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
 - **Public methods:**
   - `analyse(url: str) -> None`: runs a one-page auto-detect job on the address
@@ -1062,7 +1104,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `save_recipe() -> None`: asks for a name and saves the current settings
   - `show_history() -> None`: shows the history dialog
   - `toggle_theme() -> None`: switches between light and dark
-  - `shutdown() -> None`: stops the run and waits for the thread before the window closes
+  - `shutdown() -> None`: hides the window at once, then stops the run and waits for the thread, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
 
 ### `DesktopApp`
 
