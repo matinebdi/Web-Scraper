@@ -1,0 +1,173 @@
+import time
+from collections.abc import Iterator
+from typing import Final
+
+import pytest
+from parsel import Selector
+from selenium.common.exceptions import WebDriverException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.remote.webdriver import WebDriver
+
+from scrapelab.core.limits import MAX_HIGHLIGHTED_ELEMENTS, MAX_SCREENSHOT_BYTES, MAX_SCROLL_STEPS
+from scrapelab.core.models import FrameStage, LogLevel
+from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
+from scrapelab.core.sources.frame_recorder import OUTLINE_STYLE, FrameRecorder
+from tests.support.fake_web_driver import PNG_SIGNATURE, FakeWebDriver
+from tests.support.recording_observer import RecordingObserver
+from tests.support.sample_site import SampleSite
+
+PAGE_URL: Final[str] = "http://127.0.0.1/page.html"
+CARD_SELECTOR: Final[str] = "article.card"
+LOAD_STEPS: Final[int] = 50
+LOAD_PAUSE_SECONDS: Final[float] = 0.1
+EXTRA_ELEMENTS: Final[int] = MAX_HIGHLIGHTED_ELEMENTS + 100
+ADD_ELEMENTS_SCRIPT: Final[str] = (
+    "for (let i = 0; i < arguments[0]; i++) {"
+    " const p = document.createElement('p'); p.className = 'extra'; p.textContent = i;"
+    " document.body.appendChild(p); }"
+)
+FIRST_CARD_STYLE: Final[str] = "color: rgb(200, 0, 0);"
+SET_STYLE_SCRIPT: Final[str] = (
+    "document.querySelector('article.card').setAttribute('style', arguments[0]);"
+)
+GET_STYLE_SCRIPT: Final[str] = (
+    "return document.querySelector('article.card').getAttribute('style');"
+)
+
+
+@pytest.fixture(scope="module")
+def chrome() -> Iterator[WebDriver]:
+    """Start one headless Chrome for every browser test in this file.
+
+    Yields:
+        The running browser; it is quit after the last test of the module.
+    """
+    driver = ChromeDriverFactory().create()
+    try:
+        yield driver
+    finally:
+        driver.quit()
+
+
+class TestFrameRecorderCapture:
+    """Checks ``capture`` against a browser stand-in, without Chrome."""
+
+    def test_picture_is_reported_at_once(self) -> None:
+        """One capture hands one frame, labelled as asked, to the observer."""
+        observer = RecordingObserver()
+        FrameRecorder(observer, ()).capture(FakeWebDriver(), PAGE_URL, 3, FrameStage.LOADING)
+        assert observer.events == ("frame",)
+        frame = observer.frames[0]
+        assert (frame.page_url, frame.page_number, frame.stage) == (PAGE_URL, 3, FrameStage.LOADING)
+        assert frame.png.startswith(PNG_SIGNATURE)
+        assert frame.matched_count == 0
+
+    def test_oversized_picture_is_skipped_with_a_warning(self) -> None:
+        """A picture over ``MAX_SCREENSHOT_BYTES`` is logged, not sent."""
+        observer = RecordingObserver()
+        driver = FakeWebDriver(screenshot=PNG_SIGNATURE + b"x" * MAX_SCREENSHOT_BYTES)
+        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING)
+        assert observer.frames == ()
+        warnings = observer.messages_at(LogLevel.WARNING)
+        assert len(warnings) == 1
+        assert str(MAX_SCREENSHOT_BYTES) in warnings[0]
+
+    def test_picture_at_the_limit_is_sent(self) -> None:
+        """A picture of exactly ``MAX_SCREENSHOT_BYTES`` is still sent."""
+        observer = RecordingObserver()
+        png = PNG_SIGNATURE + b"x" * (MAX_SCREENSHOT_BYTES - len(PNG_SIGNATURE))
+        driver = FakeWebDriver(screenshot=png)
+        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING)
+        assert len(observer.frames) == 1
+
+    def test_screenshot_failure_is_logged_and_not_raised(self) -> None:
+        """A browser that cannot take a picture costs a warning, not the run."""
+        observer = RecordingObserver()
+        driver = FakeWebDriver(screenshot_error=WebDriverException("tab crashed"))
+        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 2, FrameStage.LOADING)
+        assert observer.frames == ()
+        assert observer.messages_at(LogLevel.WARNING) == (
+            "No preview picture of page 2: tab crashed",
+        )
+
+    def test_page_number_below_one_is_refused(self) -> None:
+        """Pages are numbered from 1."""
+        recorder = FrameRecorder(RecordingObserver(), ())
+        with pytest.raises(ValueError, match="page_number"):
+            recorder.capture(FakeWebDriver(), PAGE_URL, 0, FrameStage.LOADING)
+
+    def test_blank_selector_is_refused(self) -> None:
+        """A blank highlight selector is a mistake in the job, caught at once."""
+        with pytest.raises(ValueError, match="blank"):
+            FrameRecorder(RecordingObserver(), (CARD_SELECTOR, "  "))
+
+
+@pytest.mark.browser
+class TestFrameRecorderScan:
+    """Checks ``scan`` in a real headless Chrome on the sample site."""
+
+    def test_scrolls_then_reports_one_matched_frame(
+        self, chrome: WebDriver, sample_site: SampleSite
+    ) -> None:
+        """Scrolling frames come first, then one ``MATCHED`` frame counting every card."""
+        url = self._load(chrome, sample_site.url("/js/index.html"))
+        observer = RecordingObserver()
+        FrameRecorder(observer, (CARD_SELECTOR,)).scan(chrome, url, 1)
+        stages = [frame.stage for frame in observer.frames]
+        assert 1 <= stages.count(FrameStage.SCROLLING) <= MAX_SCROLL_STEPS
+        assert stages == [FrameStage.SCROLLING] * (len(stages) - 1) + [FrameStage.MATCHED]
+        assert all(frame.png.startswith(PNG_SIGNATURE) for frame in observer.frames)
+        cards = chrome.find_elements(By.CSS_SELECTOR, CARD_SELECTOR)
+        assert len(cards) == 9
+        assert observer.frames[-1].matched_count == len(cards)
+
+    def test_outline_is_removed_after_the_picture(
+        self, chrome: WebDriver, sample_site: SampleSite
+    ) -> None:
+        """After a scan the page is back at the top and its HTML shows no outline."""
+        url = self._load(chrome, sample_site.url("/listing/page-1.html"))
+        chrome.execute_script(SET_STYLE_SCRIPT, FIRST_CARD_STYLE)
+        observer = RecordingObserver()
+        FrameRecorder(observer, (CARD_SELECTOR,)).scan(chrome, url, 1)
+        html = chrome.page_source
+        assert observer.frames[-1].matched_count == 4
+        assert chrome.execute_script(GET_STYLE_SCRIPT) == FIRST_CARD_STYLE
+        assert len(Selector(text=html).css("article.card[style]")) == 1
+        assert "outline" not in html
+        assert OUTLINE_STYLE not in html
+        assert chrome.execute_script("return window.scrollY;") == 0
+
+    def test_invalid_selector_is_skipped_with_a_warning(
+        self, chrome: WebDriver, sample_site: SampleSite
+    ) -> None:
+        """A selector Chrome rejects is logged; the valid ones are still outlined."""
+        url = self._load(chrome, sample_site.url("/listing/page-1.html"))
+        observer = RecordingObserver()
+        FrameRecorder(observer, ("article[", CARD_SELECTOR)).scan(chrome, url, 1)
+        assert observer.frames[-1].matched_count == 4
+        warnings = observer.messages_at(LogLevel.WARNING)
+        assert any("'article['" in message for message in warnings)
+
+    def test_outlines_at_most_the_declared_number(
+        self, chrome: WebDriver, sample_site: SampleSite
+    ) -> None:
+        """More matches than ``MAX_HIGHLIGHTED_ELEMENTS`` are outlined only up to the limit."""
+        url = self._load(chrome, sample_site.url("/listing/page-1.html"))
+        chrome.execute_script(ADD_ELEMENTS_SCRIPT, EXTRA_ELEMENTS)
+        observer = RecordingObserver()
+        FrameRecorder(observer, ("p.extra", CARD_SELECTOR)).scan(chrome, url, 1)
+        assert observer.frames[-1].matched_count == MAX_HIGHLIGHTED_ELEMENTS
+        assert "outline" not in chrome.page_source
+
+    def _load(self, chrome: WebDriver, url: str) -> str:
+        """Open a page and wait, a bounded number of short steps, until it is complete.
+
+        Raises:
+            TimeoutError: If the page is not complete after ``LOAD_STEPS`` steps.
+        """
+        chrome.get(url)
+        for _ in range(LOAD_STEPS):
+            if chrome.execute_script("return document.readyState;") == "complete":
+                return url
+            time.sleep(LOAD_PAUSE_SECONDS)
+        raise TimeoutError(f"{url} did not load")
