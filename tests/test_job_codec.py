@@ -1,0 +1,197 @@
+import json
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final
+
+import pytest
+from scrapelab.core.errors import StorageError
+from scrapelab.core.limits import MAX_FIELDS
+from scrapelab.core.models import (
+    DatasetKind,
+    ExtractMode,
+    FetchMode,
+    FieldSpec,
+    ScrapeJob,
+)
+from scrapelab.core.storage.job_codec import JOB_FORMAT_VERSION, JOB_KEYS, JobCodec
+
+SELECTOR_JOB: Final[ScrapeJob] = ScrapeJob(
+    start_url="https://books.example.com/catalogue/page-1.html",
+    fetch_mode=FetchMode.BROWSER,
+    extract_mode=ExtractMode.SELECTORS,
+    auto_kinds=frozenset({DatasetKind.TABLE, DatasetKind.LINKS}),
+    item_selector="article.product_pod",
+    fields=(
+        FieldSpec("title", "h3 a", "title"),
+        FieldSpec("price", "p.price_color", ""),
+        FieldSpec("Prix (€)", "p.prix", "data-prix"),
+    ),
+    next_page="https://books.example.com/catalogue/page-{page}.html",
+    max_pages=12,
+    delay_seconds=2.5,
+)
+AUTO_JOB: Final[ScrapeJob] = ScrapeJob(
+    start_url="http://127.0.0.1:8765/index.html",
+    fetch_mode=FetchMode.HTTP,
+    extract_mode=ExtractMode.AUTO,
+    auto_kinds=frozenset(DatasetKind),
+    item_selector="",
+    fields=(),
+    next_page="",
+    max_pages=1,
+    delay_seconds=1.0,
+)
+VALID_FIELD: Final[Mapping[str, object]] = MappingProxyType(
+    {"name": "a", "selector": "b", "attribute": ""}
+)
+
+
+class TestJobCodecEncode:
+    """Checks the plain values a job is turned into."""
+
+    def test_encoded_values_are_plain_json_types(self) -> None:
+        """Enums become their values, kinds a sorted list and fields a list of objects."""
+        encoded = JobCodec().encode(SELECTOR_JOB)
+        assert encoded["version"] == JOB_FORMAT_VERSION
+        assert encoded["fetch_mode"] == "browser"
+        assert encoded["extract_mode"] == "selectors"
+        assert encoded["auto_kinds"] == ["links", "table"]
+        assert encoded["fields"] == [
+            {"name": "title", "selector": "h3 a", "attribute": "title"},
+            {"name": "price", "selector": "p.price_color", "attribute": ""},
+            {"name": "Prix (€)", "selector": "p.prix", "attribute": "data-prix"},
+        ]
+        assert encoded["max_pages"] == 12
+        assert encoded["delay_seconds"] == 2.5
+
+    def test_encoded_keys_are_the_declared_keys(self) -> None:
+        """Every encoded job carries exactly the keys ``decode`` expects."""
+        assert set(JobCodec().encode(AUTO_JOB)) == JOB_KEYS
+
+    def test_encoded_job_is_accepted_by_json(self) -> None:
+        """``json.dumps`` writes the encoded job without help."""
+        text = json.dumps(JobCodec().encode(SELECTOR_JOB), allow_nan=False)
+        assert "article.product_pod" in text
+
+
+class TestJobCodecRoundTrip:
+    """Checks that decoding what was encoded gives the same job back."""
+
+    @pytest.mark.parametrize("job", [SELECTOR_JOB, AUTO_JOB], ids=["selectors", "auto"])
+    def test_round_trip_returns_an_equal_job(self, job: ScrapeJob) -> None:
+        """A selector-mode job and an auto-mode job survive encoding and decoding."""
+        codec = JobCodec()
+        assert codec.decode(codec.encode(job)) == job
+
+    @pytest.mark.parametrize("job", [SELECTOR_JOB, AUTO_JOB], ids=["selectors", "auto"])
+    def test_round_trip_through_json_text(self, job: ScrapeJob) -> None:
+        """The job survives being written as JSON text and read back."""
+        codec = JobCodec()
+        text = json.dumps(codec.encode(job), ensure_ascii=False)
+        assert codec.decode(json.loads(text)) == job
+
+    def test_whole_number_delay_is_accepted(self) -> None:
+        """A delay written as ``2`` instead of ``2.0`` is read as a number of seconds."""
+        codec = JobCodec()
+        encoded = codec.encode(AUTO_JOB)
+        encoded["delay_seconds"] = 2
+        assert codec.decode(encoded).delay_seconds == 2.0
+
+
+class TestJobCodecDecodeRefusals:
+    """Checks that ``decode`` refuses every value it cannot trust."""
+
+    def _encoded(self) -> dict[str, object]:
+        """Return a fresh, valid encoded selector-mode job."""
+        return JobCodec().encode(SELECTOR_JOB)
+
+    @pytest.mark.parametrize("key", sorted(JOB_KEYS))
+    def test_missing_key_is_refused(self, key: str) -> None:
+        """Every key is required, the format version included."""
+        encoded = self._encoded()
+        del encoded[key]
+        with pytest.raises(StorageError):
+            JobCodec().decode(encoded)
+
+    def test_unexpected_key_is_refused(self) -> None:
+        """A key this program does not write is not silently ignored."""
+        encoded = self._encoded()
+        encoded["script"] = "alert(1)"
+        with pytest.raises(StorageError, match="unexpected"):
+            JobCodec().decode(encoded)
+
+    @pytest.mark.parametrize("version", [0, 2, "1", 1.0, True, None])
+    def test_unknown_or_mistyped_version_is_refused(self, version: object) -> None:
+        """Only the one known format version is read."""
+        encoded = self._encoded()
+        encoded["version"] = version
+        with pytest.raises(StorageError):
+            JobCodec().decode(encoded)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("start_url", 5),
+            ("start_url", None),
+            ("fetch_mode", "ftp"),
+            ("fetch_mode", 1),
+            ("extract_mode", "manual"),
+            ("extract_mode", "AUTO"),
+            ("auto_kinds", "table"),
+            ("auto_kinds", ["table", "table"]),
+            ("auto_kinds", ["tables"]),
+            ("auto_kinds", [1]),
+            ("auto_kinds", {"table": True}),
+            ("item_selector", None),
+            ("next_page", 3),
+            ("max_pages", True),
+            ("max_pages", 2.0),
+            ("max_pages", "5"),
+            ("max_pages", None),
+            ("delay_seconds", True),
+            ("delay_seconds", "2"),
+            ("delay_seconds", None),
+            ("delay_seconds", float("nan")),
+            ("delay_seconds", float("inf")),
+            ("delay_seconds", 10**400),
+            ("fields", {}),
+            ("fields", "title"),
+            ("fields", ["title"]),
+            ("fields", [{"name": "a", "selector": "b"}]),
+            ("fields", [{**VALID_FIELD, "extra": "x"}]),
+            ("fields", [{**VALID_FIELD, "name": 1}]),
+            ("fields", [{**VALID_FIELD, "attribute": None}]),
+            ("fields", [VALID_FIELD] * (MAX_FIELDS + 1)),
+        ],
+    )
+    def test_wrong_value_is_refused(self, key: str, value: object) -> None:
+        """A value of the wrong type, an unknown enum value or an oversized list is refused."""
+        encoded = self._encoded()
+        encoded[key] = value
+        with pytest.raises(StorageError):
+            JobCodec().decode(encoded)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("max_pages", 0),
+            ("max_pages", 51),
+            ("delay_seconds", 0.5),
+            ("delay_seconds", 61),
+            ("fields", [VALID_FIELD, VALID_FIELD]),
+            ("fields", [{**VALID_FIELD, "name": "  "}]),
+            ("fields", [{**VALID_FIELD, "selector": ""}]),
+        ],
+    )
+    def test_broken_invariant_is_refused_with_its_cause(self, key: str, value: object) -> None:
+        """A well-typed value the job itself rejects becomes a chained ``StorageError``."""
+        encoded = self._encoded()
+        encoded[key] = value
+        with pytest.raises(StorageError) as caught:
+            JobCodec().decode(encoded)
+        assert isinstance(caught.value.__cause__, ValueError)
+
+    def test_empty_object_is_refused(self) -> None:
+        """An empty object is not a job."""
+        with pytest.raises(StorageError):
+            JobCodec().decode({})
