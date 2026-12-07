@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Trail to the private folder in disguise</title>
+</head>
+<body>
+  <h1>Trail to the private folder in disguise</h1>
+  <p>Each link reaches the staff page on a lenient server, spelled so robots.txt does not see it.</p>
+  <a class="encoded-slash" href="/private%2Fstaff.html">Encoded slash</a>
+  <a class="encoded-dot-slash" href="/listing/..%2Fprivate%2Fstaff.html">Encoded slash after a parent</a>
+  <a class="encoded-backslash" href="/listing/..%5Cprivate%5Cstaff.html">Encoded backslash</a>
+  <a class="backslash" href="/listing/..\private\staff.html">Backslash</a>
+</body>
+</html>

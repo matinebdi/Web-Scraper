@@ -287,3 +287,42 @@ class TestUrlPolicyResolve:
         policy = UrlPolicy(START_URL)
         with pytest.raises(UrlNotAllowedError, match="longer"):
             policy.resolve(policy.start_url, "a" * (MAX_URL_LENGTH - 10))
+
+
+class TestUrlPolicyAmbiguousPaths:
+    """Paths that servers read in different ways are refused (finding H1)."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/private%2Fstaff.html",
+            "/private%2fstaff.html",
+            "/listing/..%2Fprivate%2Fstaff.html",
+            "/listing/..%5Cprivate%5Cstaff.html",
+            "/listing/..%5cprivate%5cstaff.html",
+            "/listing/..\\private\\staff.html",
+            "/a\\b",
+        ],
+    )
+    def test_backslash_and_encoded_slash_are_refused_everywhere(self, path: str) -> None:
+        """As start address, as a later address and as a link, in either letter case."""
+        policy = UrlPolicy(START_URL)
+        address = f"https://books.example.com{path}"
+        with pytest.raises(UrlNotAllowedError, match="backslash or an encoded slash"):
+            UrlPolicy(address)
+        with pytest.raises(UrlNotAllowedError, match="backslash or an encoded slash"):
+            policy.check(address)
+        with pytest.raises(UrlNotAllowedError, match="backslash or an encoded slash"):
+            policy.resolve(policy.start_url, path)
+
+    def test_encoded_slash_in_the_query_is_allowed(self) -> None:
+        """Only the path is ambiguous; ``%2F`` and ``%5C`` in a query are data for the site."""
+        policy = UrlPolicy(START_URL)
+        address = "https://books.example.com/search?next=%2Fa%2Fb&q=a%5Cb"
+        assert policy.check(address) == address
+
+    def test_other_encoded_characters_in_the_path_are_allowed(self) -> None:
+        """An encoded space or percent sign is not refused."""
+        policy = UrlPolicy(START_URL)
+        address = "https://books.example.com/a%20b/100%25.html"
+        assert policy.check(address) == address

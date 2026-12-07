@@ -18,6 +18,36 @@ HOME_PATH: Final[str] = "/index.html"
 STAFF_PATH: Final[str] = "/private/staff.html"
 CHAIN_STEP_PATH: Final[str] = "/redirect/chain/step-2"
 LOOP_PATH: Final[str] = "/redirect/loop"
+ERROR_ROUTES: Final[Mapping[str, HTTPStatus]] = MappingProxyType(
+    {
+        f"/error/{status.value}": status
+        for status in (
+            HTTPStatus.UNAUTHORIZED,
+            HTTPStatus.FORBIDDEN,
+            HTTPStatus.GONE,
+            HTTPStatus.TOO_MANY_REQUESTS,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+        )
+    }
+)
+UNREADABLE_REDIRECTS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "/redirect/latin-1-location": "/priv\u00e9/../index.html",
+        "/redirect/broken-ipv6": "http://[::1",
+    }
+)
+UNUSABLE_CHARSETS: Final[frozenset[str]] = frozenset(
+    {"idna", "punycode", "utf-7", "unicode_escape", "base64"}
+)
+DECLARED_CHARSET_PREFIX: Final[str] = "/charset/declared/"
+DISGUISED_STAFF_REDIRECTS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "/redirect/encoded-slash": "/private%2Fstaff.html",
+        "/redirect/encoded-dot-slash": "/listing/..%2Fprivate%2Fstaff.html",
+        "/redirect/encoded-backslash": "/listing/..%5Cprivate%5Cstaff.html",
+        "/redirect/backslash": "/listing/..\\private\\staff.html",
+    }
+)
 HTML_TYPE: Final[str] = "text/html; charset=utf-8"
 TEXT_TYPE: Final[str] = "text/plain; charset=utf-8"
 BINARY_TYPE: Final[str] = "application/octet-stream"
@@ -69,6 +99,13 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
     - ``/redirect/private``: 302 to ``/private/staff.html``, which robots.txt disallows.
     - ``/redirect/dot-private``: 302 to ``/listing/%2e%2e/private/staff.html``, the
       staff page behind a percent-encoded ``..``.
+    - ``/redirect/encoded-slash``, ``/redirect/encoded-dot-slash``,
+      ``/redirect/encoded-backslash`` and ``/redirect/backslash``: 302 to the staff page
+      spelled with an encoded slash, an encoded slash after ``..``, an encoded backslash
+      after ``..``, or plain backslashes after ``..`` (``DISGUISED_STAFF_REDIRECTS``).
+      This site, like many lenient servers, serves the staff page for each of them.
+    - ``/redirect/latin-1-location``: 302 whose Location holds a byte that is not
+      UTF-8; ``/redirect/broken-ipv6``: 302 to ``http://[::1`` (``UNREADABLE_REDIRECTS``).
     - ``/redirect/other-port``: 302 to ``/index.html`` on the same host, one port higher.
     - ``/redirect/https``: 302 to ``https://127.0.0.1:<port>/index.html``.
     - ``/slow``: ``index.html`` after the configured wait.
@@ -78,7 +115,10 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
     - ``/charset/meta``: a page in windows-1252, declared only by ``<meta charset>``.
     - ``/charset/bom``: a UTF-8 page with a byte order mark whose header wrongly says
       ISO-8859-1.
-    - ``/error/503``: 503. ``/missing``: 404.
+    - ``/charset/declared/<name>``: a UTF-8 page whose header declares the character
+      set ``<name>``, one of ``UNUSABLE_CHARSETS`` (codecs that are not web encodings).
+    - ``/error/401``, ``/error/403``, ``/error/410``, ``/error/429`` and ``/error/503``:
+      that status (``ERROR_ROUTES``). ``/missing``: 404.
     - ``/big``: an HTML body of the configured size with a Content-Length header.
     - ``/big/unsized``: the same body without Content-Length; the connection close ends it.
     - ``/not-html``: a small ``application/octet-stream`` body.
@@ -129,8 +169,8 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
                     self._send_static(HOME_PATH, server)
             case "/trickle":
                 self._send_trickle(server, TRICKLE_PAGE_HEAD, TRICKLE_PAGE_PIECE, TRICKLE_PAGE_TAIL)
-            case "/error/503":
-                self._send_status_page(HTTPStatus.SERVICE_UNAVAILABLE)
+            case _ if path in ERROR_ROUTES:
+                self._send_status_page(ERROR_ROUTES[path])
             case "/missing":
                 self._send_status_page(HTTPStatus.NOT_FOUND)
             case "/big":
@@ -159,6 +199,10 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
                 self._send_redirect(STAFF_PATH)
             case "/redirect/dot-private":
                 self._send_redirect("/listing/%2e%2e/private/staff.html")
+            case _ if path in DISGUISED_STAFF_REDIRECTS:
+                self._send_redirect(DISGUISED_STAFF_REDIRECTS[path])
+            case _ if path in UNREADABLE_REDIRECTS:
+                self._send_redirect(UNREADABLE_REDIRECTS[path])
             case "/redirect/other-port":
                 self._send_redirect(server.url(HOME_PATH).replace(f":{port}/", f":{port + 1}/"))
             case "/redirect/https":
@@ -175,6 +219,10 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
             case "/charset/meta":
                 page = CHARSET_PAGE.format(meta=WINDOWS_1252_META, text=CHARSET_TEXT)
                 self._send_body(HTTPStatus.OK, page.encode("windows-1252"), "text/html")
+            case _ if path.removeprefix(DECLARED_CHARSET_PREFIX) in UNUSABLE_CHARSETS:
+                name = path.removeprefix(DECLARED_CHARSET_PREFIX)
+                body = CHARSET_PAGE.format(meta="", text=CHARSET_TEXT).encode("utf-8")
+                self._send_body(HTTPStatus.OK, body, f"text/html; charset={name}")
             case "/charset/bom":
                 page = CHARSET_PAGE.format(meta="", text=CHARSET_TEXT)
                 body = b"\xef\xbb\xbf" + page.encode("utf-8")

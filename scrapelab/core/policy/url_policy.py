@@ -22,6 +22,7 @@ DOT_SEGMENTS: Final[Mapping[str, str]] = MappingProxyType(
 )
 PARENT_SEGMENT: Final[str] = ".."
 PATH_SEPARATOR: Final[str] = "/"
+AMBIGUOUS_PATH_PARTS: Final[tuple[str, ...]] = ("\\", "%5c", "%2f")
 FIRST_PRINTABLE_CODE: Final[int] = 0x20
 DELETE_CODE: Final[int] = 0x7F
 SHOWN_URL_CHARS: Final[int] = 120
@@ -42,7 +43,10 @@ class UrlPolicy:
 
     ``check`` also resolves ``.`` and ``..`` path segments (RFC 3986, section 5.2.4),
     including their percent-encoded forms such as ``%2e%2e``, so the address robots.txt is
-    asked about is exactly the address that is requested.
+    asked about is exactly the address that is requested. A path holding a backslash, or
+    an encoded slash or backslash (``%2F``, ``%5C``, in either case), is refused: servers
+    and browsers read those as folder separators in different ways, and robots.txt does
+    not, so such a path could reach a folder robots.txt forbids.
 
     Attributes:
         start_url: The address the user typed, normalised.
@@ -92,11 +96,15 @@ class UrlPolicy:
         Raises:
             UrlNotAllowedError: If the scheme is not http or https, the address carries
                 credentials, is too long or malformed, has no host, points at another host,
-                or uses another scheme or port than the start address (other than the
-                upgrade from http on port 80 to https on port 443).
+                uses another scheme or port than the start address (other than the
+                upgrade from http on port 80 to https on port 443), or its path holds a
+                backslash, ``%2F`` or ``%5C``.
         """
         parts = self._split(url)
         host, netloc, port = self._address_of(parts, url)
+        if any(part in parts.path.lower() for part in AMBIGUOUS_PATH_PARTS):
+            message = f"{self._shown(url)} is refused: its path holds a backslash or an encoded"
+            raise UrlNotAllowedError(f"{message} slash, which sites read in different ways")
         if host != self._allowed_host:
             message = f"{self._shown(url)} is on {host!r}; this run may only visit"
             raise UrlNotAllowedError(f"{message} {self._allowed_host!r}")

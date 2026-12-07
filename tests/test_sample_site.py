@@ -10,6 +10,12 @@ from scrapelab.core.limits import MAX_RESPONSE_BYTES
 from scrapelab.core.policy.robots_gate import MAX_ROBOTS_BYTES
 from tests.support.robots_mode import RobotsMode
 from tests.support.sample_site import SampleSite
+from tests.support.sample_site_handler import (
+    DISGUISED_STAFF_REDIRECTS,
+    ERROR_ROUTES,
+    UNREADABLE_REDIRECTS,
+    UNUSABLE_CHARSETS,
+)
 
 REQUEST_TIMEOUT_SECONDS: Final[float] = 5.0
 TRICKLE_SECONDS: Final[float] = 0.6
@@ -18,6 +24,12 @@ LONGER_THAN_SHORT_SECONDS: Final[float] = 1.0
 QUICK_WAIT_SECONDS: Final[float] = 0.05
 SMALL_BODY_BYTES: Final[int] = 1_234
 HTML_TYPE: Final[str] = "text/html; charset=utf-8"
+ENCODED_LINK_CLASSES: Final[tuple[str, ...]] = (
+    "encoded-slash",
+    "encoded-dot-slash",
+    "encoded-backslash",
+    "backslash",
+)
 LISTING_PAGES: Final[tuple[str, ...]] = (
     "/listing/page-1.html",
     "/listing/page-2.html",
@@ -381,3 +393,75 @@ class TestSampleSite:
             assert link is not None
             hrefs.append(link["href"])
         assert hrefs == ["/private/staff.html", "/redirect/private"]
+
+    @pytest.mark.parametrize(
+        ("path", "location"),
+        [
+            *DISGUISED_STAFF_REDIRECTS.items(),
+            *UNREADABLE_REDIRECTS.items(),
+        ],
+    )
+    def test_disguised_and_unreadable_redirects(
+        self, sample_site: SampleSite, path: str, location: str
+    ) -> None:
+        """Each route answers 302 with its Location exactly as listed, read as ISO-8859-1.
+
+        ``http.client`` reads them, because ``requests`` fails on the unreadable ones.
+        """
+        status, headers, _ = self._raw_get(sample_site, path)
+        assert status == 302
+        assert headers["Location"] == location
+
+    @pytest.mark.parametrize("path", sorted(DISGUISED_STAFF_REDIRECTS.values()))
+    def test_lenient_site_serves_the_staff_page_for_disguised_paths(
+        self, sample_site: SampleSite, path: str
+    ) -> None:
+        """The site reads every disguised spelling as the staff page, as lenient servers do."""
+        status, _, body = self._raw_get(sample_site, path)
+        assert status == 200
+        assert b"<h1>Staff only</h1>" in body
+
+    @pytest.mark.parametrize(("path", "status"), sorted(ERROR_ROUTES.items()))
+    def test_error_routes_answer_their_status(
+        self, sample_site: SampleSite, path: str, status: int
+    ) -> None:
+        """Each ``/error/<code>`` route answers that status."""
+        response = requests.get(sample_site.url(path), timeout=REQUEST_TIMEOUT_SECONDS)
+        assert response.status_code == status
+
+    @pytest.mark.parametrize("name", sorted(UNUSABLE_CHARSETS))
+    def test_declared_charset_routes_send_utf8(self, sample_site: SampleSite, name: str) -> None:
+        """``/charset/declared/<name>`` declares ``<name>`` but holds UTF-8 bytes."""
+        url = sample_site.url(f"/charset/declared/{name}")
+        response = requests.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
+        assert response.headers["Content-Type"] == f"text/html; charset={name}"
+        assert "Café £5 €9".encode() in response.content
+
+    def test_encoded_trail_links_to_every_disguised_spelling(
+        self, sample_site: SampleSite
+    ) -> None:
+        """The encoded trail page has one link per disguised spelling of the staff page."""
+        response = requests.get(
+            sample_site.url("/trail/to-encoded.html"), timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        soup = BeautifulSoup(response.text, "lxml")
+        hrefs = {}
+        for name in ENCODED_LINK_CLASSES:
+            link = soup.select_one(f"a.{name}")
+            assert link is not None, name
+            hrefs[name] = link["href"]
+        assert set(hrefs.values()) == set(DISGUISED_STAFF_REDIRECTS.values())
+
+    def _raw_get(
+        self, sample_site: SampleSite, path: str
+    ) -> tuple[int, http.client.HTTPMessage, bytes]:
+        """Send one GET with ``http.client``, path as written; return status, headers, body."""
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", sample_site.port, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            connection.close()
