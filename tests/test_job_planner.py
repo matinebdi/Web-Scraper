@@ -245,6 +245,18 @@ class TestJobPlanner:
             plan.source.fetch(sample_site.url("/index.html"), 1)
         assert sample_site.hits == ()
 
+    def test_robots_gate_stops_on_the_run_flag(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A raised flag given to the planner stops the gate before robots.txt is requested."""
+        cancel = CancelFlag()
+        job = self._job(start_url=sample_site.url("/index.html"))
+        plan = self._planner(http_session).plan(job, RecordingObserver(), cancel)
+        cancel.cancel()
+        with pytest.raises(RunCancelledError):
+            plan.robots.check(sample_site.url("/index.html"))
+        assert sample_site.hits == ()
+
     def _load_once(self, source: PageSource) -> None:
         """Open a browser source, load the start page once and close it again."""
         assert isinstance(source, BrowserPageSource)

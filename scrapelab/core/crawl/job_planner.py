@@ -69,7 +69,8 @@ class JobPlanner:
 
     The page source gets the run's robots gate, so it can ask about every redirect or the
     address a browser page ended on, and the run's ``CancelFlag``, so Stop also ends a
-    download or a page load that is under way.
+    download or a page load that is under way. The robots gate gets the same flag, so
+    Stop also ends a robots.txt download that is under way.
     """
 
     def __init__(self, session: requests.Session, driver_factory: DriverFactory) -> None:
@@ -89,7 +90,7 @@ class JobPlanner:
         Args:
             job: What the user asked for.
             observer: Receives the preview pictures of a browser run.
-            cancel: The run's stop request, handed to the page source.
+            cancel: The run's stop request, handed to the robots gate and the page source.
 
         Returns:
             The run's robots gate, unopened page source, extractors and paginator.
@@ -102,7 +103,7 @@ class JobPlanner:
                 ``{page}`` pattern cannot number its pages.
         """
         policy = UrlPolicy(job.start_url)
-        robots = RobotsGate(self._session, policy, RobotsRuleFinder())
+        robots = RobotsGate(self._session, policy, RobotsRuleFinder(), cancel)
         extractors = self._extractors(job)
         paginator = self._paginator(job.next_page, policy)
         source = self._source(job, policy, robots, observer, cancel)

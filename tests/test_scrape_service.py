@@ -1,6 +1,9 @@
+import logging
+import posixpath
 import threading
 import time
 from typing import Final
+from urllib.parse import unquote
 
 import pytest
 import requests
@@ -11,17 +14,24 @@ from scrapelab.core.crawl.crawl_plan import CrawlPlan
 from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.errors import BrowserError
+from scrapelab.core.extractors.extractor import Extractor
 from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_PAGES, MIN_DELAY_SECONDS
 from scrapelab.core.models import (
     DatasetKind,
+    Dataset,
     ExtractMode,
+    FetchedPage,
     FetchMode,
     FieldSpec,
     LogLevel,
+    RobotsVerdict,
     RunStatus,
     ScrapeJob,
     ScrapeResult,
 )
+from scrapelab.core.policy.robots_gate import RobotsGate
+from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
+from scrapelab.core.policy.url_policy import UrlPolicy
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
 from scrapelab.core.sources.page_source import PageSource
 from tests.support.fake_driver_factory import FakeDriverFactory
@@ -29,6 +39,9 @@ from tests.support.fake_page_source import FakePageSource
 from tests.support.recording_observer import RecordingObserver
 from tests.support.robots_mode import RobotsMode
 from tests.support.sample_site import SampleSite
+from tests.support.sample_site_handler import DISGUISED_STAFF_REDIRECTS
+from tests.support.trickle_mode import TrickleMode
+from tests.support.trickle_server import TrickleServer
 
 ROBOTS_PATH: Final[str] = "/robots.txt"
 FIRST_LISTING_PATH: Final[str] = "/listing/page-1.html"
@@ -55,6 +68,17 @@ TRAIL_TO_PRIVATE: Final[str] = "/trail/to-private.html"
 TRAIL_TO_REDIRECT: Final[str] = "/trail/to-redirect.html"
 WIDE_TABLE_COLUMNS: Final[int] = MAX_COLUMNS_PER_DATASET // 2 + 1
 LONG_TRICKLE_SECONDS: Final[float] = 10.0
+PROMPT_CUT_SECONDS: Final[float] = CANCEL_AFTER_SECONDS + 1.0
+HANGUP_WAIT_SECONDS: Final[float] = 2.0
+SERVICE_LOGGER: Final[str] = "scrapelab.core.crawl.scrape_service"
+TRAIL_TO_ENCODED: Final[str] = "/trail/to-encoded.html"
+DISGUISED_FORMS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("/private%2Fstaff.html", "encoded-slash", "/redirect/encoded-slash"),
+    ("/listing/..%2Fprivate%2Fstaff.html", "encoded-dot-slash", "/redirect/encoded-dot-slash"),
+    ("/listing/..%5Cprivate%5Cstaff.html", "encoded-backslash", "/redirect/encoded-backslash"),
+    ("/listing/..\\private\\staff.html", "backslash", "/redirect/backslash"),
+)
+AMBIGUOUS_PATH_REFUSAL: Final[str] = "backslash or an encoded slash"
 
 
 class FakeSourcePlanner(JobPlanner):
@@ -87,6 +111,135 @@ class FakeSourcePlanner(JobPlanner):
         """
         real = super().plan(job, observer, cancel)
         return CrawlPlan(real.robots, self._given_source, real.extractors, real.paginator)
+
+
+class GivenExtractorsPlanner(JobPlanner):
+    """Plans like the real planner, then swaps in given pages and extractors."""
+
+    def __init__(
+        self, session: requests.Session, source: PageSource, extractors: tuple[Extractor, ...]
+    ) -> None:
+        """Create a planner that hands out one page source and one set of extractors.
+
+        Args:
+            session: HTTP session the real robots gate downloads robots.txt with.
+            source: The page source every plan uses.
+            extractors: The extractors every plan uses, in this order.
+        """
+        super().__init__(session, FakeDriverFactory(None))
+        self._given_source = source
+        self._given_extractors = extractors
+
+    def plan(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan:
+        """Build the real plan, then replace its page source and extractors.
+
+        Args:
+            job: What the test asks for.
+            observer: Receives the preview pictures of a browser run.
+            cancel: The run's stop request.
+
+        Returns:
+            The real plan with the given page source and extractors.
+        """
+        real = super().plan(job, observer, cancel)
+        return CrawlPlan(real.robots, self._given_source, self._given_extractors, real.paginator)
+
+
+class AllowingRobotsGate(RobotsGate):
+    """A robots gate that allows every address without downloading anything."""
+
+    def check(self, url: str) -> RobotsVerdict:
+        """Allow the address.
+
+        Args:
+            url: The address about to be requested.
+
+        Returns:
+            An allowing verdict for the address as given, with no rule.
+        """
+        return RobotsVerdict(url=url, allowed=True, robots_url="", rule="")
+
+
+class AllowingRobotsPlanner(JobPlanner):
+    """Plans like the real planner, then swaps in a gate that allows everything.
+
+    The page source stays real, so a test can reach the page request on a server that
+    never answers robots.txt either.
+    """
+
+    def __init__(self, session: requests.Session) -> None:
+        """Create a planner whose plans never download robots.txt.
+
+        Args:
+            session: HTTP session the pages are downloaded with.
+        """
+        super().__init__(session, ChromeDriverFactory())
+        self._gate_session = session
+
+    def plan(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan:
+        """Build the real plan, then replace its robots gate.
+
+        Args:
+            job: What the test asks for.
+            observer: Receives the preview pictures of a browser run.
+            cancel: The run's stop request.
+
+        Returns:
+            The real plan with an ``AllowingRobotsGate``.
+        """
+        real = super().plan(job, observer, cancel)
+        robots = AllowingRobotsGate(
+            self._gate_session, UrlPolicy(job.start_url), RobotsRuleFinder(), cancel
+        )
+        return CrawlPlan(robots, real.source, real.extractors, real.paginator)
+
+
+class StoppingExtractor(Extractor):
+    """Raises the run's flag while it extracts, as if Stop were pressed just then."""
+
+    def __init__(self, cancel: CancelFlag) -> None:
+        """Remember the flag to raise.
+
+        Args:
+            cancel: The run's stop request.
+        """
+        self._cancel = cancel
+
+    def extract(self, page: FetchedPage) -> tuple[Dataset, ...]:
+        """Raise the flag and give one small dataset.
+
+        Args:
+            page: The page being extracted.
+
+        Returns:
+            One dataset with one row.
+        """
+        self._cancel.cancel()
+        return (self._dataset(page, "Stopped", DatasetKind.HEADINGS, ("text",), [("x",)]),)
+
+
+class CountingExtractor(Extractor):
+    """Counts how often it is asked to extract, and finds nothing.
+
+    Attributes:
+        calls: How many times ``extract`` was called.
+    """
+
+    def __init__(self) -> None:
+        """Start with no calls."""
+        self.calls = 0
+
+    def extract(self, page: FetchedPage) -> tuple[Dataset, ...]:
+        """Count the call.
+
+        Args:
+            page: The page being extracted.
+
+        Returns:
+            No dataset.
+        """
+        self.calls += 1
+        return ()
 
 
 class ClosingFailsPageSource(FakePageSource):
@@ -245,13 +398,48 @@ class TestScrapeService:
     def test_browser_that_cannot_start_fails(
         self, sample_site: SampleSite, http_session: requests.Session
     ) -> None:
-        """A browser job on a machine without Chrome ends ``FAILED`` with nothing requested."""
+        """A browser job without Chrome ends ``FAILED``; only robots.txt was requested."""
         job = self._auto_job(sample_site.url("/index.html"), fetch_mode=FetchMode.BROWSER)
         service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
         result = service.run(job, RecordingObserver(), CancelFlag())
         assert result.status is RunStatus.FAILED
         assert "Chrome" in result.message
-        assert sample_site.hits == ()
+        assert sample_site.hits == (ROBOTS_PATH,)
+
+    def test_browser_job_refused_by_robots_never_starts_chrome(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """robots.txt is asked before the browser starts: a refused start is ``BLOCKED``."""
+        factory = FakeDriverFactory(None)
+        job = self._auto_job(sample_site.url(STAFF_PATH), fetch_mode=FetchMode.BROWSER)
+        result = ScrapeService(JobPlanner(http_session, factory)).run(
+            job, RecordingObserver(), CancelFlag()
+        )
+        assert result.status is RunStatus.BLOCKED
+        assert factory.create_count == 0
+        assert sample_site.hits == (ROBOTS_PATH,)
+
+    @pytest.mark.parametrize(
+        ("path", "robots_mode", "status"),
+        [
+            (STAFF_PATH, RobotsMode.FILE, RunStatus.BLOCKED),
+            ("/only.html", RobotsMode.SERVER_ERROR, RunStatus.FAILED),
+        ],
+    )
+    def test_source_is_not_opened_when_robots_refuses_or_fails(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        path: str,
+        robots_mode: RobotsMode,
+        status: RunStatus,
+    ) -> None:
+        """A refused or unreadable robots.txt ends the run before ``open()``, so no ``close()``."""
+        sample_site.set_robots_mode(robots_mode)
+        source = FakePageSource({})
+        result = self._run_fake(http_session, source, self._auto_job(sample_site.url(path)))
+        assert result.status is status
+        assert source.calls == ()
 
     def test_flag_raised_before_the_run_cancels_it_at_once(
         self, sample_site: SampleSite, http_session: requests.Session
@@ -318,15 +506,47 @@ class TestScrapeService:
         assert result.status is RunStatus.FAILED
         assert source.calls == ("open", f"fetch {url}", "close")
 
-    def test_programming_error_is_raised_and_close_still_runs(
+    @pytest.mark.usefixtures("expects_program_error")
+    def test_programming_error_ends_failed_keeps_data_and_is_logged(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An error that is not a ``ScraperError`` ends ``FAILED``, keeps page 1, is logged."""
+        first = sample_site.url("/a.html")
+        source = FakePageSource({first: LOOP_PAGE_A, sample_site.url("/b.html"): KeyError("bug")})
+        observer = RecordingObserver()
+        with caplog.at_level(logging.ERROR, logger=SERVICE_LOGGER):
+            result = self._run_fake(
+                http_session, source, self._auto_job(first, next_page="a.next"), observer
+            )
+        assert result.status is RunStatus.FAILED
+        assert result.pages_scraped == 1
+        assert "Headings" in {dataset.name for dataset in result.datasets}
+        assert "unexpected error in the program (KeyError)" in result.message
+        assert source.calls[-1] == "close"
+        crashes = [record for record in caplog.records if record.name == SERVICE_LOGGER]
+        assert len(crashes) == 1
+        assert crashes[0].exc_info is not None
+        assert crashes[0].exc_info[0] is KeyError
+        assert observer.entries[-1].level is LogLevel.ERROR
+
+    def test_flag_raised_between_extractors_cancels_the_page(
         self, sample_site: SampleSite, http_session: requests.Session
     ) -> None:
-        """An error that is not a ``ScraperError`` escapes the run, after ``close()``."""
+        """Stop during one extractor skips the next one and keeps nothing of the page."""
         url = sample_site.url("/only.html")
-        source = FakePageSource({url: KeyError("a bug")})
-        with pytest.raises(KeyError, match="a bug"):
-            self._run_fake(http_session, source, self._auto_job(url))
-        assert source.calls[-1] == "close"
+        cancel = CancelFlag()
+        counting = CountingExtractor()
+        planner = GivenExtractorsPlanner(
+            http_session, FakePageSource({url: SINGLE_PAGE}), (StoppingExtractor(cancel), counting)
+        )
+        result = ScrapeService(planner).run(self._auto_job(url), RecordingObserver(), cancel)
+        assert result.status is RunStatus.CANCELLED
+        assert result.pages_scraped == 0
+        assert result.datasets == ()
+        assert counting.calls == 0
 
     def test_failing_close_is_logged_not_raised(
         self, sample_site: SampleSite, http_session: requests.Session
@@ -464,6 +684,106 @@ class TestScrapeService:
         assert result.pages_scraped == 0
         assert sample_site.hits == (ROBOTS_PATH, "/trickle")
         assert observer.entries[-1].level is LogLevel.WARNING
+
+    @pytest.mark.parametrize("mode", [TrickleMode.HEADER_BYTES, TrickleMode.SILENT])
+    def test_stop_while_robots_is_awaited_cancels_promptly(
+        self, trickle_server: TrickleServer, http_session: requests.Session, mode: TrickleMode
+    ) -> None:
+        """Stop while robots.txt trickles or never comes ends ``CANCELLED`` within a second."""
+        trickle_server.set_mode(mode)
+        result, elapsed = self._run_stopped(
+            ScrapeService(JobPlanner(http_session, ChromeDriverFactory())),
+            self._auto_job(trickle_server.url("/index.html")),
+        )
+        assert result.status is RunStatus.CANCELLED
+        assert elapsed < PROMPT_CUT_SECONDS
+        assert trickle_server.request_lines == ("GET /robots.txt HTTP/1.1",)
+        assert trickle_server.wait_for_hangups(1, HANGUP_WAIT_SECONDS)
+
+    def test_stop_while_a_silent_page_is_awaited_cancels_promptly(
+        self, trickle_server: TrickleServer, http_session: requests.Session
+    ) -> None:
+        """Stop while the first page's server says nothing ends ``CANCELLED``, not ``FAILED``."""
+        trickle_server.set_mode(TrickleMode.SILENT)
+        result, elapsed = self._run_stopped(
+            ScrapeService(AllowingRobotsPlanner(http_session)),
+            self._auto_job(trickle_server.url("/index.html")),
+        )
+        assert result.status is RunStatus.CANCELLED
+        assert elapsed < PROMPT_CUT_SECONDS
+        assert trickle_server.request_lines == ("GET /index.html HTTP/1.1",)
+        assert trickle_server.wait_for_hangups(1, HANGUP_WAIT_SECONDS)
+
+    @pytest.mark.parametrize(("path", "link_class", "redirect"), DISGUISED_FORMS)
+    def test_disguised_staff_address_is_refused_as_start(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        path: str,
+        link_class: str,
+        redirect: str,
+    ) -> None:
+        """A start address spelled with an encoded slash or a backslash is refused unasked."""
+        result = self._run(http_session, self._auto_job(sample_site.url(path)), RecordingObserver())
+        assert result.status is RunStatus.FAILED
+        assert AMBIGUOUS_PATH_REFUSAL in result.message
+        assert sample_site.hits == ()
+
+    @pytest.mark.parametrize(("path", "link_class", "redirect"), DISGUISED_FORMS)
+    def test_disguised_staff_link_is_refused(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        path: str,
+        link_class: str,
+        redirect: str,
+    ) -> None:
+        """A next link to the staff page in disguise ends the run after page 1, unrequested."""
+        job = self._auto_job(sample_site.url(TRAIL_TO_ENCODED), next_page=f"a.{link_class}")
+        result = self._run(http_session, job, RecordingObserver())
+        assert result.status is RunStatus.FAILED
+        assert result.pages_scraped == 1
+        assert AMBIGUOUS_PATH_REFUSAL in result.message
+        assert sample_site.hits == (ROBOTS_PATH, TRAIL_TO_ENCODED)
+        assert not self._reached_staff(sample_site.hits)
+
+    @pytest.mark.parametrize(("path", "link_class", "redirect"), DISGUISED_FORMS)
+    def test_redirect_to_disguised_staff_address_is_refused(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        path: str,
+        link_class: str,
+        redirect: str,
+    ) -> None:
+        """A redirect to the staff page in disguise ends ``FAILED``; the target is never asked."""
+        assert DISGUISED_STAFF_REDIRECTS[redirect] == path
+        result = self._run(
+            http_session, self._auto_job(sample_site.url(redirect)), RecordingObserver()
+        )
+        assert result.status is RunStatus.FAILED
+        assert result.pages_scraped == 0
+        assert AMBIGUOUS_PATH_REFUSAL in result.message
+        assert sample_site.hits == (ROBOTS_PATH, redirect)
+        assert not self._reached_staff(sample_site.hits)
+
+    def _reached_staff(self, hits: tuple[str, ...]) -> bool:
+        """Whether any hit, decoded and with backslashes read as slashes, is the staff page."""
+        return any(
+            posixpath.normpath(unquote(hit).replace("\\", "/")) == STAFF_PATH for hit in hits
+        )
+
+    def _run_stopped(self, service: ScrapeService, job: ScrapeJob) -> tuple[ScrapeResult, float]:
+        """Run a job and press Stop after ``CANCEL_AFTER_SECONDS``; return it and its time."""
+        cancel = CancelFlag()
+        timer = threading.Timer(CANCEL_AFTER_SECONDS, cancel.cancel)
+        started = time.monotonic()
+        timer.start()
+        try:
+            result = service.run(job, RecordingObserver(), cancel)
+        finally:
+            timer.cancel()
+        return result, time.monotonic() - started
 
     def _wide_page(self, prefix: str, next_link: str) -> str:
         """A page with one table named ``wide`` of ``WIDE_TABLE_COLUMNS`` named columns."""

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Mapping
 from datetime import datetime
 from types import MappingProxyType
@@ -38,15 +39,19 @@ ENDING_LEVELS: Final[Mapping[RunStatus, LogLevel]] = MappingProxyType(
 )
 SENTENCE_ENDINGS: Final[tuple[str, ...]] = (".", "!", "?")
 RULE_LINE_SEPARATOR: Final[str] = "; "
+LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
 class ScrapeService:
     """Runs one job as a loop of at most ``max_pages`` pages.
 
     For each page: stop if the run was cancelled, report progress, ask robots.txt, fetch,
-    extract with every extractor, merge, report the page, then ask the paginator for the
-    next address and hold the politeness delay before it. The loop is bounded by
-    ``job.max_pages``, which ``ScrapeJob`` keeps at most ``MAX_PAGES``.
+    extract with every extractor (looking at the flag before each one), merge, report
+    the page, then ask the paginator for the next address and hold the politeness delay
+    before it. The loop is bounded by ``job.max_pages``, which ``ScrapeJob`` keeps at
+    most ``MAX_PAGES``. robots.txt is asked about the first address before the page
+    source is opened, so a refused or unreadable robots.txt never starts a browser; the
+    source is opened only when that answer allows the first page, and then always closed.
 
     How a run ends:
 
@@ -54,21 +59,32 @@ class ScrapeService:
       run; or a page after the first cannot be downloaded (``FetchError``), which is how a
       ``{page}`` pattern normally ends, and is logged as a warning.
     - ``PAGE_LIMIT``: ``max_pages`` pages were scraped and a next page exists.
-    - ``CANCELLED``: the flag was raised before a page or during the delay, or while a
-      page was being downloaded or loaded (``RunCancelledError`` from the page source).
+    - ``CANCELLED``: the flag was raised before a page, between two extractors or during
+      the delay, or while robots.txt or a page was being downloaded or loaded
+      (``RunCancelledError`` from the robots gate or the page source).
     - ``BLOCKED``: robots.txt refuses the next address, which is then never requested; or
       a redirect leads to an address robots.txt refuses (``RobotsDisallowedError`` from
       the page source), which is then never read. Either way the verdict goes to
       ``CrawlObserver.robots_checked``, on the first page as on any later one.
     - ``FAILED``: the job cannot be planned, the source cannot be opened, robots.txt cannot
       be read, or any other project error (``ScraperError``) happens on the first page; or
-      on a later page any project error other than those above and ``FetchError``.
+      on a later page any project error other than those above and ``FetchError``; or an
+      unexpected error that is not a ``ScraperError`` comes from robots.txt, the page
+      source, an extractor, the merge or the paginator.
 
-    Whatever the ending, the datasets merged so far are kept in the result, the source is
-    closed, and one log line at ``INFO``, ``WARNING`` or ``ERROR`` says how it ended. One
-    ``DatasetMerger`` is created per run, and the run's ``CancelFlag`` is handed to the
-    planner so the page source can notice Stop as well. Errors that are not
-    ``ScraperError`` are programming errors and are not caught.
+    Whatever the ending, the datasets merged so far are kept in the result, a source that
+    was opened is closed, and one log line at ``INFO``, ``WARNING`` or ``ERROR`` says how
+    it ended. One ``DatasetMerger`` is created per run, and the run's ``CancelFlag`` is
+    handed to the planner so the robots gate and the page source can notice Stop as well.
+
+    An error that is not a ``ScraperError`` is a programming error. It still ends the run
+    with ``FAILED`` and the data merged so far, so the user keeps what was scraped, and it
+    is written with its traceback to Python's ``logging`` (``LOGGER.exception``, logger
+    ``scrapelab.core.crawl.scrape_service``). That record is how tests keep such errors
+    visible: the test suite fails every test in which this logger records one, unless the
+    test declares that it expects it. An unexpected error while the source is closed is
+    recorded the same way and added to the activity log as a warning. Errors from
+    planning are not caught: planning raises before anything is scraped.
     """
 
     def __init__(self, planner: JobPlanner) -> None:
@@ -86,8 +102,8 @@ class ScrapeService:
             job: What the user asked for.
             observer: Receives the log lines, progress, robots verdicts, preview pictures
                 and scraped pages while the run goes on.
-            cancel: Ends the run before the next page, during the delay, or during a
-                download or page load, once raised.
+            cancel: Ends the run before the next page, between two extractors, during the
+                delay, or during a download or page load, once raised.
 
         Returns:
             How the run ended, with everything extracted until then. A failure is
@@ -123,20 +139,60 @@ class ScrapeService:
         cancel: CancelFlag,
         merger: DatasetMerger,
     ) -> tuple[RunStatus, str, int]:
-        """Open the source, crawl, and close the source whatever happens.
+        """Ask robots.txt about the first address, then open the source, crawl and close it.
+
+        Returns:
+            The ending status, the message for the user and the number of pages scraped.
+        """
+        if cancel.is_cancelled:
+            return RunStatus.CANCELLED, self._cancelled_message(0, merger), 0
+        observer.progress(1, job.max_pages)
+        try:
+            first = self._verdict(plan, job.start_url, observer)
+        except ScraperError as error:
+            return self._failure(error, 1, 0, observer, merger)
+        except Exception as error:  # noqa: BLE001 - the last line: keep the run's result
+            return self._crash(error, 1, 0, merger)
+        if not first.allowed:
+            return RunStatus.BLOCKED, self._blocked_message(first), 0
+        try:
+            return self._open_and_crawl(job, plan, observer, cancel, merger, first)
+        finally:
+            self._close(plan.source, observer)
+
+    def _open_and_crawl(
+        self,
+        job: ScrapeJob,
+        plan: CrawlPlan,
+        observer: CrawlObserver,
+        cancel: CancelFlag,
+        merger: DatasetMerger,
+        first: RobotsVerdict,
+    ) -> tuple[RunStatus, str, int]:
+        """Open the page source, then crawl; the caller closes the source.
 
         Returns:
             The ending status, the message for the user and the number of pages scraped.
         """
         try:
-            try:
-                plan.source.open()
-            except ScraperError as error:
-                message = self._sentence(f"The page source could not be started: {error}")
-                return RunStatus.FAILED, message, 0
-            return self._crawl(job, plan, observer, cancel, merger)
-        finally:
-            self._close(plan.source, observer)
+            plan.source.open()
+        except ScraperError as error:
+            message = self._sentence(f"The page source could not be started: {error}")
+            return RunStatus.FAILED, message, 0
+        except Exception as error:  # noqa: BLE001 - the last line: keep the run's result
+            return self._crash(error, 1, 0, merger)
+        return self._crawl(job, plan, observer, cancel, merger, first)
+
+    def _verdict(self, plan: CrawlPlan, url: str, observer: CrawlObserver) -> RobotsVerdict:
+        """Ask robots.txt about an address and report the answer.
+
+        Raises:
+            ScraperError: If robots.txt cannot be read, the run is stopped meanwhile, or
+                the policy refuses the address.
+        """
+        verdict = plan.robots.check(url)
+        observer.robots_checked(verdict)
+        return verdict
 
     def _crawl(
         self,
@@ -145,8 +201,12 @@ class ScrapeService:
         observer: CrawlObserver,
         cancel: CancelFlag,
         merger: DatasetMerger,
+        first: RobotsVerdict,
     ) -> tuple[RunStatus, str, int]:
         """Walk the pages, at most ``job.max_pages`` of them.
+
+        The first page was already put to robots.txt, which allowed ``first``; every
+        later page is asked about here.
 
         Returns:
             The ending status, the message for the user and the number of pages scraped.
@@ -155,19 +215,21 @@ class ScrapeService:
         visited: set[str] = set()
         for page_number in range(1, job.max_pages + 1):
             scraped = page_number - 1
-            if cancel.is_cancelled:
+            if page_number > 1 and cancel.is_cancelled:
                 return RunStatus.CANCELLED, self._cancelled_message(scraped, merger), scraped
-            observer.progress(page_number, job.max_pages)
             try:
-                verdict = plan.robots.check(url)
-                observer.robots_checked(verdict)
+                verdict = first
+                if page_number > 1:
+                    verdict = self._next_verdict(plan, url, page_number, job, observer)
                 if not verdict.allowed:
                     return RunStatus.BLOCKED, self._blocked_message(verdict), scraped
-                page = self._scrape(plan, verdict.url, page_number, observer, merger)
+                page = self._scrape(plan, verdict.url, page_number, observer, merger, cancel)
                 scraped = page_number
                 next_url = plan.paginator.next_url(page)
             except ScraperError as error:
                 return self._failure(error, page_number, scraped, observer, merger)
+            except Exception as error:  # noqa: BLE001 - the last line: keep the run's result
+                return self._crash(error, page_number, scraped, merger)
             visited.update((verdict.url, page.url))
             if next_url is None or next_url in visited:
                 return RunStatus.COMPLETED, self._completed_message(scraped, merger), scraped
@@ -180,6 +242,18 @@ class ScrapeService:
         )
         return RunStatus.PAGE_LIMIT, message, job.max_pages
 
+    def _next_verdict(
+        self, plan: CrawlPlan, url: str, page_number: int, job: ScrapeJob, observer: CrawlObserver
+    ) -> RobotsVerdict:
+        """Report the progress to a later page, then ask robots.txt about it.
+
+        Raises:
+            ScraperError: If robots.txt cannot be read, the run is stopped meanwhile, or
+                the policy refuses the address.
+        """
+        observer.progress(page_number, job.max_pages)
+        return self._verdict(plan, url, observer)
+
     def _scrape(
         self,
         plan: CrawlPlan,
@@ -187,16 +261,21 @@ class ScrapeService:
         page_number: int,
         observer: CrawlObserver,
         merger: DatasetMerger,
+        cancel: CancelFlag,
     ) -> FetchedPage:
         """Fetch one page, extract it with every extractor, merge and report it.
 
         Raises:
             ScraperError: If the page cannot be fetched or extracted, or the merged data
                 would pass a declared limit; nothing of the page is kept then.
+            RunCancelledError: If the run's flag is raised before an extractor runs;
+                nothing of the page is kept then.
         """
         page = plan.source.fetch(url, page_number)
         datasets: list[Dataset] = []
         for extractor in plan.extractors:
+            if cancel.is_cancelled:
+                raise RunCancelledError(f"the run was stopped while page {page_number} was read")
             datasets.extend(extractor.extract(page))
         found = tuple(datasets)
         merger.add(found)
@@ -241,12 +320,38 @@ class ScrapeService:
         text = f"The run stopped at page {page_number}: {error}"
         return RunStatus.FAILED, self._sentence(text), scraped
 
+    def _crash(
+        self, error: Exception, page_number: int, scraped: int, merger: DatasetMerger
+    ) -> tuple[RunStatus, str, int]:
+        """End the run after an error that is not a ``ScraperError``, keeping what was merged.
+
+        The error and its traceback are written with ``LOGGER.exception``, so a programming
+        error stays visible although the run ends normally.
+
+        Returns:
+            ``FAILED``, a message that names the kind of error, and the pages scraped.
+        """
+        LOGGER.exception("unexpected error on page %d of a run", page_number, exc_info=error)
+        text = (
+            f"The run stopped at page {page_number} because of an unexpected error in the "
+            f"program ({type(error).__name__}); {self._rows(merger.row_count)} were kept"
+        )
+        return RunStatus.FAILED, self._sentence(text), scraped
+
     def _close(self, source: PageSource, observer: CrawlObserver) -> None:
-        """Close the page source, logging a failure instead of raising it over the result."""
+        """Close the page source, logging a failure instead of raising it over the result.
+
+        An error that is not a ``ScraperError`` or ``OSError`` is also written with its
+        traceback by ``LOGGER.exception``.
+        """
         try:
             source.close()
         except (ScraperError, OSError) as error:
             message = self._sentence(f"The page source did not close cleanly: {error}")
+            self._log(observer, LogLevel.WARNING, message)
+        except Exception as error:  # noqa: BLE001 - the last line: keep the run's result
+            LOGGER.exception("unexpected error while the page source was closed")
+            message = self._sentence(f"The page source did not close cleanly: {error!r}")
             self._log(observer, LogLevel.WARNING, message)
 
     def _completed_message(self, scraped: int, merger: DatasetMerger) -> str:
