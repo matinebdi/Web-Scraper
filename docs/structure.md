@@ -94,7 +94,7 @@ project-final/                  the repository root
 │       ├── __init__.py
 │       ├── run/                the worker thread and its signals
 │       ├── panels/             the parts of the workspace window
-│       ├── dialogs/            recipe and history dialogs
+│       ├── dialogs/            recipe and history dialogs, and the questions asked of the user
 │       └── app/                window, controller, theme, start-up
 └── tests/
     ├── conftest.py             shared fixtures (from milestone M1)
@@ -178,11 +178,12 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/ui/panels/selector_fields_editor.py` | `SelectorFieldsEditor` | Lets the user edit the list of field names and selectors. |
 | `scrapelab/ui/panels/setup_panel.py` | `SetupPanel` | Holds the left side of the workspace: what to extract, crawl options, Run and Stop. |
 | `scrapelab/ui/panels/preview_panel.py` | `PreviewPanel` | Shows the live preview: the newest picture of the hidden browser, a strip with the last picture of each of the last `MAX_PREVIEW_PAGES` pages, and the retrieved HTML. |
-| `scrapelab/ui/panels/results_panel.py` | `ResultsPanel` | Holds the right side of the workspace: one tab per dataset, the live preview tab, the export buttons and the refusal message. |
+| `scrapelab/ui/panels/results_panel.py` | `ResultsPanel` | Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons and the refusal message. |
 | `scrapelab/ui/panels/log_panel.py` | `LogPanel` | Shows the activity log, keeping the last `MAX_LOG_LINES` lines. |
 | `scrapelab/ui/panels/run_status_bar.py` | `RunStatusBar` | Shows the state of the run: status word, progress bar, row count. |
 | `scrapelab/ui/dialogs/recipe_dialog.py` | `RecipeDialog` | Lets the user pick a saved recipe to open or delete. |
 | `scrapelab/ui/dialogs/history_dialog.py` | `HistoryDialog` | Lists past runs, newest first. |
+| `scrapelab/ui/dialogs/user_dialogs.py` | `UserDialogs` | Asks the user the questions the controller needs answered, so the controller never opens a dialog itself and can be tested with a stand-in. |
 | `scrapelab/ui/app/theme.py` | `Theme` | Names the window's colour theme. |
 | `scrapelab/ui/app/theme_manager.py` | `ThemeManager` | Applies the Fusion style, the application font, and the light or dark palette and style sheet to the application. Its docstring lists the `role` and `tone` properties widgets are styled by. |
 | `scrapelab/ui/app/main_window.py` | `MainWindow` | Lays out the workspace: header buttons, address bar, setup panel, results panel, activity log and status bar. |
@@ -915,7 +916,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QWidget`
 - **File:** `scrapelab/ui/panels/results_panel.py`
-- **Responsibility:** Holds the right side of the workspace: one tab per dataset, the live preview tab, the export buttons and the refusal message.
+- **Responsibility:** Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons and the refusal message.
 - **Works with:** `DatasetTableModel` (fills tables with); `PreviewPanel` (contains); `Dataset` (shows); `RobotsVerdict` (explains)
 - **Public methods:**
   - `show_datasets(datasets: tuple[Dataset, ...]) -> None`: rebuilds the dataset tabs
@@ -972,6 +973,20 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Responsibility:** Lists past runs, newest first.
 - **Works with:** `HistoryStore` (reads)
 
+### `UserDialogs`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/ui/dialogs/user_dialogs.py`
+- **Responsibility:** Asks the user the questions the controller needs answered, so the controller never opens a dialog itself and can be tested with a stand-in.
+- **Works with:** `RecipeDialog` (shows); `HistoryDialog` (shows); `RecipeStore` (passes on); `HistoryStore` (passes on); `ExportFormat` (names the file type by)
+- **Public methods:**
+  - `ask_export_path(export_format: ExportFormat, folder: Path) -> Path | None`: asks where to save an export, starting in the export folder; `None` when cancelled
+  - `ask_recipe_name(suggestion: str) -> str | None`: asks for a recipe name; `None` when cancelled
+  - `choose_recipe() -> Recipe | None`: shows the recipe dialog and returns the recipe to open
+  - `show_history() -> None`: shows the history dialog
+  - `show_message(title: str, text: str) -> None`: tells the user something went wrong, in plain words
+
 ### `Theme`
 
 - **Kind:** enum
@@ -1016,7 +1031,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `QObject`
 - **File:** `scrapelab/ui/app/workspace_controller.py`
 - **Responsibility:** Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels.
-- **Works with:** `MainWindow` (listens to); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `ExportService` (exports with); `RecipeStore` (saves and opens with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
+- **Works with:** `MainWindow` (listens to); `UrlBar` (reads and updates); `SetupPanel` (reads and updates); `ResultsPanel` (updates); `PreviewPanel` (updates); `LogPanel` (updates); `RunStatusBar` (updates); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `UserDialogs` (asks the user through); `ExportService` (exports with); `RecipeStore` (saves with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
 - **Public methods:**
   - `analyse(url: str) -> None`: runs a one-page auto-detect job on the address
   - `run() -> None`: runs the job the setup panel describes
@@ -1034,7 +1049,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** nothing
 - **File:** `scrapelab/ui/app/desktop_app.py`
 - **Responsibility:** Builds the Qt application, the window with its panels, the runner and the controller, then runs the event loop.
-- **Works with:** `MainWindow` (creates); `WorkspaceController` (creates); `ScrapeRunner` (creates); `ThemeManager` (creates); `ScrapeService` (passes on)
+- **Works with:** `MainWindow` (creates); `WorkspaceController` (creates); `ScrapeRunner` (creates); `ThemeManager` (creates); `UserDialogs` (creates); `ScrapeService` (passes on); `ExportService` (passes on); `RecipeStore` (passes on); `HistoryStore` (passes on)
 - **Public methods:**
   - `run() -> int`: shows the window and returns the process exit code
 
@@ -1048,8 +1063,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 6. Each `Extractor.extract()` turns the page into datasets, `DatasetMerger.add()` joins them to earlier pages, and `CrawlObserver.page_done()` reports the page.
 7. `Paginator.next_url()` gives the next address. The loop ends when it returns `None` or an address already scraped in this run, or when a page after the first cannot be downloaded (status `COMPLETED`), when `max_pages` is reached (status `PAGE_LIMIT`), or when `CancelFlag` was cancelled (status `CANCELLED`). Between pages `CancelFlag.wait()` holds the politeness delay.
 8. `PageSource.close()` always runs. `ScrapeService.run()` returns a `ScrapeResult`.
-9. `SignalObserver` turns every report into a signal on `RunSignals`; `WorkspaceController` passes them to `LogPanel`, `RunStatusBar`, `PreviewPanel` and `ResultsPanel`, and adds a `RunRecord` to `HistoryStore`.
-10. When the user presses an export button, `ExportService.export()` writes the datasets with the matching `Exporter` and returns the files created.
+9. `SignalObserver` turns every report into a signal on `RunSignals`; `WorkspaceController` passes them to `LogPanel`, `RunStatusBar`, `UrlBar`, `PreviewPanel` and `ResultsPanel`, and adds a `RunRecord` to `HistoryStore`.
+10. When the user presses an export button, `UserDialogs.ask_export_path()` asks where to save, and `ExportService.export()` writes the datasets with the matching `Exporter` and returns the files created.
 
 ## Declared limits
 
