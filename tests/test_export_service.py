@@ -164,3 +164,18 @@ class TestExportService:
         written = service.export((BOOKS,), ExportFormat.CSV, Path("books.csv"))
         assert written == (tmp_path.resolve() / "books.csv",)
         assert written[0].is_file()
+
+    def test_missing_folders_are_created_inside_root(self, tmp_path: Path) -> None:
+        """A target in folders that do not exist yet gets them, inside the export folder."""
+        service = ExportService(tmp_path, {ExportFormat.CSV: CsvExporter()})
+        written = service.export((BOOKS,), ExportFormat.CSV, Path("2026") / "12" / "books.csv")
+        assert written == (tmp_path.resolve() / "2026" / "12" / "books.csv",)
+        assert written[0].is_file()
+
+    def test_folder_that_cannot_be_created_is_worded_plainly(self, tmp_path: Path) -> None:
+        """A file where a folder is needed is reported in plain words, nothing written."""
+        (tmp_path / "taken").write_text("a file", encoding="utf-8")
+        service = ExportService(tmp_path, {ExportFormat.CSV: CsvExporter()})
+        with pytest.raises(ExportError, match="a file has that name") as caught:
+            service.export((BOOKS,), ExportFormat.CSV, Path("taken") / "books.csv")
+        assert "Errno" not in str(caught.value)

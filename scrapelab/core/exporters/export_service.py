@@ -4,6 +4,7 @@ from types import MappingProxyType
 from typing import Final
 
 from scrapelab.core.errors import ExportError
+from scrapelab.core.exporters.export_folder import ExportFolder
 from scrapelab.core.exporters.exporter import Exporter
 from scrapelab.core.limits import MAX_DATASETS, MAX_ROWS_PER_DATASET
 from scrapelab.core.models import Dataset, ExportFormat
@@ -15,7 +16,9 @@ class ExportService:
     The target is resolved first, following ``..`` and symbolic links, and must then lie
     strictly inside ``root``. A target on another drive, outside the folder through ``..``,
     or reached through a link that leads out of the folder is refused before any file is
-    touched.
+    touched. That rule is an ``ExportFolder`` for ``root``. Folders of the target that do
+    not exist yet, ``root`` included, are created inside ``root`` before the exporter
+    runs, so a new sub-folder can be chosen.
 
     Attributes:
         root: Folder every export must stay inside, resolved to an absolute path.
@@ -33,11 +36,7 @@ class ExportService:
         """
         if not exporters:
             raise ValueError("at least one exporter is needed")
-        try:
-            resolved = root.resolve()
-        except (OSError, RuntimeError) as error:
-            raise ValueError(f"export folder {root} cannot be resolved") from error
-        self._root: Final[Path] = resolved
+        self._folder: Final[ExportFolder] = ExportFolder(root)
         self._exporters: Final[Mapping[ExportFormat, Exporter]] = MappingProxyType(
             dict(exporters)
         )
@@ -45,7 +44,7 @@ class ExportService:
     @property
     def root(self) -> Path:
         """Folder every export must stay inside, resolved to an absolute path."""
-        return self._root
+        return self._folder.root
 
     def export(
         self, datasets: tuple[Dataset, ...], export_format: ExportFormat, target: Path
@@ -64,7 +63,7 @@ class ExportService:
         Raises:
             ExportError: If there is nothing to export, a declared limit is exceeded, no
                 exporter is registered for the format, the target is not a file path inside
-                ``root``, or the exporter fails.
+                ``root``, its folder cannot be created, or the exporter fails.
         """
         if not datasets:
             raise ExportError("there are no datasets to export")
@@ -72,7 +71,7 @@ class ExportService:
         exporter = self._exporters.get(export_format)
         if exporter is None:
             raise ExportError(f"no exporter is registered for {export_format.value}")
-        return exporter.export(datasets, self._inside_root(target))
+        return exporter.export(datasets, self._folder.prepare(target))
 
     def _check_limits(self, datasets: tuple[Dataset, ...]) -> None:
         """Refuse more datasets or rows than the declared limits allow.
@@ -87,18 +86,3 @@ class ExportService:
             if len(dataset.rows) > MAX_ROWS_PER_DATASET:
                 message = f"dataset {dataset.name!r} has more than {MAX_ROWS_PER_DATASET} rows"
                 raise ExportError(message)
-
-    def _inside_root(self, target: Path) -> Path:
-        """Resolve the target and confirm it names a path strictly inside ``root``.
-
-        Raises:
-            ExportError: If the target cannot be resolved, is ``root`` itself, or lies
-                outside it.
-        """
-        try:
-            resolved = (self._root / target).resolve()
-        except (OSError, RuntimeError, ValueError) as error:
-            raise ExportError(f"{target} is not a usable path") from error
-        if resolved == self._root or not resolved.is_relative_to(self._root):
-            raise ExportError(f"{target} is outside the export folder {self._root}")
-        return resolved

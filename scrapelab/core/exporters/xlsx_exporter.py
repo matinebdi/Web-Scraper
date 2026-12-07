@@ -67,7 +67,7 @@ class XlsxExporter(Exporter):
             data = self._workbook_bytes(datasets, names)
             target.write_bytes(data)
         except (OSError, ValueError, IllegalCharacterError) as error:
-            raise ExportError(f"could not write {target}: {error}") from error
+            raise self._write_failure(target, error) from error
         return (target,)
 
     def _check_cell_lengths(self, dataset: Dataset) -> None:

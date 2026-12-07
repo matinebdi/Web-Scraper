@@ -57,7 +57,7 @@ class SqliteExporter(Exporter):
                 for dataset, table in zip(datasets, tables, strict=True):
                     self._write_table(connection, table, dataset)
         except (sqlite3.Error, OSError) as error:
-            raise ExportError(f"could not write {target}: {error}") from error
+            raise self._write_failure(target, error) from error
         return (target,)
 
     def _write_table(self, connection: sqlite3.Connection, table: str, dataset: Dataset) -> None:

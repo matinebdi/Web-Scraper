@@ -48,7 +48,7 @@ class JsonExporter(Exporter):
             )
             target.write_bytes(data)
         except (OSError, UnicodeError) as error:
-            raise ExportError(f"could not write {target}: {error}") from error
+            raise self._write_failure(target, error) from error
         return (target,)
 
     def _records(self, dataset: Dataset) -> list[dict[str, str]]:

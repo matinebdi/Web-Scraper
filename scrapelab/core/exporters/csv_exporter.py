@@ -4,12 +4,16 @@ from pathlib import Path
 from typing import Final
 
 from scrapelab.core.errors import ExportError
+from scrapelab.core.exporters.export_folder import ExportFolder
 from scrapelab.core.exporters.exporter import Exporter
 from scrapelab.core.limits import MAX_DATASETS
 from scrapelab.core.models import Dataset
 
 CSV_ENCODING: Final[str] = "utf-8-sig"
-FORMULA_PREFIXES: Final[tuple[str, ...]] = ("=", "+", "-", "@", "\t", "\r")
+FORMULA_STARTS: Final[frozenset[str]] = frozenset(
+    {"=", "+", "-", "@", "\uff1d", "\uff0b", "\uff0d", "\uff20"}
+)
+CONTROL_STARTS: Final[tuple[str, ...]] = ("\t", "\r")
 FORMULA_ESCAPE: Final[str] = "'"
 NOT_FILE_SAFE: Final[re.Pattern[str]] = re.compile(r"[^\w-]+")
 FILE_NAME_PART_MAX_CHARS: Final[int] = 64
@@ -20,15 +24,22 @@ class CsvExporter(Exporter):
     """Writes one CSV file per dataset, escaping cells a spreadsheet would run as a formula.
 
     Files are UTF-8 with a byte order mark, so Excel reads accents and other scripts
-    correctly, and start with a header row of column names. A cell (header included) that
-    starts with ``=``, ``+``, ``-``, ``@``, a tab or a carriage return is written with a
-    single quote in front, so a spreadsheet shows it as text instead of running it.
+    correctly, and start with a header row of column names. Every cell is quoted, so a
+    spreadsheet that splits on another separator, such as ``;``, cannot split a cell into
+    two. A cell (header included) is written with a single quote in front, so a
+    spreadsheet shows it as text instead of running it, when it starts with a tab or a
+    carriage return, or when its first character after any leading whitespace is one of
+    the ``FORMULA_STARTS``: ``=``, ``+``, ``-``, ``@`` or their full-width forms
+    (U+FF1D, U+FF0B, U+FF0D, U+FF20).
 
     With one dataset the target file itself is written. With several, each goes to
     ``<stem>-<name><suffix>`` beside the target, where ``<name>`` is the dataset name with
     every run of characters other than letters, digits, ``_`` and ``-`` replaced by ``_``,
     cut to ``FILE_NAME_PART_MAX_CHARS`` characters, and followed by ``-2``, ``-3`` and so on
     when two names would otherwise give the same file (compared without regard to case).
+    Each of those files is resolved and must stay inside the target's folder (an
+    ``ExportFolder`` for it), so a link beside the target cannot send a file elsewhere.
+    The XLSX exporter needs no such escaping: it stores every cell as text.
     """
 
     def export(self, datasets: tuple[Dataset, ...], target: Path) -> tuple[Path, ...]:
@@ -42,8 +53,9 @@ class CsvExporter(Exporter):
             The files written, one per dataset, in the order of ``datasets``.
 
         Raises:
-            ExportError: If there is nothing to write, the target names no file, or a file
-                cannot be written. Files written before the failure are left in place.
+            ExportError: If there is nothing to write, the target names no file, a file
+                beside the target resolves outside the target's folder, or a file cannot
+                be written. Files written before the failure are left in place.
         """
         if not datasets:
             raise ExportError("there are no datasets to export")
@@ -52,16 +64,23 @@ class CsvExporter(Exporter):
         paths = self._paths_for(datasets, target)
         # Bounded: at most MAX_DATASETS datasets, each checked by ExportService.
         for dataset, path in zip(datasets, paths, strict=True):
-            assert path.parent == target.parent, "every file is written beside the target"
             self._write(dataset, path)
         return paths
 
     def _paths_for(self, datasets: tuple[Dataset, ...], target: Path) -> tuple[Path, ...]:
-        """Choose one file per dataset: the target itself, or unique names beside it."""
+        """Choose one file per dataset: the target itself, or unique names beside it.
+
+        Raises:
+            ExportError: If a file beside the target resolves outside the target's folder.
+        """
         if len(datasets) == 1:
             return (target,)
         parts = self._unique_parts(tuple(self._file_safe(dataset.name) for dataset in datasets))
-        return tuple(target.with_name(f"{target.stem}-{part}{target.suffix}") for part in parts)
+        folder = ExportFolder(target.parent)
+        return tuple(
+            folder.confine(target.with_name(f"{target.stem}-{part}{target.suffix}"))
+            for part in parts
+        )
 
     def _file_safe(self, name: str) -> str:
         """Turn a dataset name into a part of a file name that names no folder."""
@@ -101,15 +120,17 @@ class CsvExporter(Exporter):
         """
         try:
             with path.open("w", encoding=CSV_ENCODING, newline="") as handle:
-                writer = csv.writer(handle)
+                writer = csv.writer(handle, quoting=csv.QUOTE_ALL)
                 writer.writerow(self._escaped(dataset.columns))
                 # Bounded: Dataset rows are limited to MAX_ROWS_PER_DATASET upstream.
                 writer.writerows(self._escaped(row) for row in dataset.rows)
         except (OSError, UnicodeError, csv.Error) as error:
-            raise ExportError(f"could not write {path}: {error}") from error
+            raise self._write_failure(path, error) from error
 
     def _escaped(self, cells: tuple[str, ...]) -> tuple[str, ...]:
         """Prefix a single quote to every cell a spreadsheet would treat as a formula."""
-        return tuple(
-            FORMULA_ESCAPE + cell if cell.startswith(FORMULA_PREFIXES) else cell for cell in cells
-        )
+        return tuple(FORMULA_ESCAPE + cell if self._is_formula(cell) else cell for cell in cells)
+
+    def _is_formula(self, cell: str) -> bool:
+        """Whether a spreadsheet could read the cell as a formula or a control sequence."""
+        return cell.startswith(CONTROL_STARTS) or cell.lstrip()[:1] in FORMULA_STARTS

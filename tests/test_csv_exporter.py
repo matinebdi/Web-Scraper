@@ -34,6 +34,35 @@ FORMULAS: Final[Dataset] = Dataset(
         (PAGE, "a=b", ""),
     ),
 )
+HIDDEN_FORMULAS: Final[Dataset] = Dataset(
+    "Hidden",
+    DatasetKind.RECORDS,
+    ("page_url", "cell"),
+    (
+        (PAGE, " =1+2"),
+        (PAGE, "\n=1+2"),
+        (PAGE, "\u00a0=1"),
+        (PAGE, "\uff1d1+2"),
+        (PAGE, "\uff0b1"),
+        (PAGE, "\uff0d1"),
+        (PAGE, "\uff20SUM(A1)"),
+        (PAGE, "x;=1+2"),
+        (PAGE, "a,=1"),
+        (PAGE, "plain"),
+    ),
+)
+EXPECTED_HIDDEN: Final[tuple[str, ...]] = (
+    "' =1+2",
+    "'\n=1+2",
+    "'\u00a0=1",
+    "'\uff1d1+2",
+    "'\uff0b1",
+    "'\uff0d1",
+    "'\uff20SUM(A1)",
+    "x;=1+2",
+    "a,=1",
+    "plain",
+)
 EMPTY: Final[Dataset] = Dataset("Empty", DatasetKind.TABLE, ("page_url", "a", "b"), ())
 BOM: Final[bytes] = b"\xef\xbb\xbf"
 
@@ -135,6 +164,41 @@ class TestCsvExporter:
         """Exporting nothing is refused instead of silently writing no file."""
         with pytest.raises(ExportError):
             CsvExporter().export((), tmp_path / "out.csv")
+
+    def test_every_cell_is_quoted(self, tmp_path: Path) -> None:
+        """Every cell is in double quotes, so no separator inside a cell can split it."""
+        target = tmp_path / "out.csv"
+        CsvExporter().export((HIDDEN_FORMULAS,), target)
+        text = target.read_bytes().decode("utf-8-sig")
+        assert text.startswith('"page_url","cell"\r\n')
+        assert f'"{PAGE}","x;=1+2"\r\n' in text
+
+    def test_formula_behind_whitespace_or_in_full_width_is_escaped(self, tmp_path: Path) -> None:
+        """Leading whitespace and full-width ``= + - @`` cannot hide a formula; reads back."""
+        target = tmp_path / "hidden.csv"
+        CsvExporter().export((HIDDEN_FORMULAS,), target)
+        cells = tuple(row[1] for row in self._read(target)[1:])
+        assert cells == EXPECTED_HIDDEN
+
+    def test_write_failure_is_worded_plainly(self, tmp_path: Path) -> None:
+        """A failed write says why in plain words, without the system's error text."""
+        with pytest.raises(ExportError, match="could not write") as caught:
+            CsvExporter().export((BOOKS,), tmp_path)
+        assert "Errno" not in str(caught.value)
+        assert "WinError" not in str(caught.value)
+
+    def test_file_beside_the_target_that_links_out_is_refused(self, tmp_path: Path) -> None:
+        """A link named like one of the files beside the target cannot send it elsewhere."""
+        folder = tmp_path / "out"
+        folder.mkdir()
+        outside = tmp_path / "elsewhere.csv"
+        try:
+            (folder / "export-Links.csv").symlink_to(outside)
+        except OSError:
+            pytest.skip("this system does not let the test create a symbolic link")
+        with pytest.raises(ExportError, match="outside the export folder"):
+            CsvExporter().export((BOOKS, LINKS), folder / "export.csv")
+        assert not outside.exists()
 
     def _read(self, path: Path) -> list[list[str]]:
         """Read a CSV file the way a careful consumer would."""
