@@ -1,0 +1,522 @@
+import logging
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Final
+from urllib.parse import urlsplit
+
+from PySide6.QtCore import QObject, Qt
+
+from scrapelab.core.crawl.dataset_merger import DatasetMerger
+from scrapelab.core.errors import DataLimitError, ExportError, RunInProgressError, StorageError
+from scrapelab.core.exporters.export_service import ExportService
+from scrapelab.core.limits import DEFAULT_DELAY_SECONDS, RUNNER_STOP_TIMEOUT_SECONDS
+from scrapelab.core.models import (
+    Dataset,
+    DatasetKind,
+    ExportFormat,
+    ExtractMode,
+    FetchedPage,
+    FetchMode,
+    LogEntry,
+    LogLevel,
+    PreviewFrame,
+    Recipe,
+    RobotsVerdict,
+    RunRecord,
+    RunStatus,
+    ScrapeJob,
+    ScrapeResult,
+)
+from scrapelab.core.storage.history_store import HistoryStore
+from scrapelab.core.storage.recipe_store import RecipeStore
+from scrapelab.ui.app.main_window import MainWindow
+from scrapelab.ui.app.theme_manager import ThemeManager
+from scrapelab.ui.dialogs.user_dialogs import FORMAT_NAMES, UserDialogs
+from scrapelab.ui.panels.log_panel import LogPanel
+from scrapelab.ui.panels.preview_panel import PreviewPanel
+from scrapelab.ui.panels.results_panel import ResultsPanel
+from scrapelab.ui.panels.run_status_bar import RunStatusBar
+from scrapelab.ui.panels.setup_panel import SetupPanel
+from scrapelab.ui.panels.url_bar import UrlBar
+from scrapelab.ui.run.run_signals import RunSignals
+from scrapelab.ui.run.scrape_runner import ScrapeRunner
+
+LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
+MILLISECONDS_PER_SECOND: Final[int] = 1_000
+RUNNER_WAIT_MS: Final[int] = round(RUNNER_STOP_TIMEOUT_SECONDS * MILLISECONDS_PER_SECOND)
+STATUS_MESSAGE_MS: Final[int] = 8_000
+ANALYSE_PAGES: Final[int] = 1
+ANALYSE_KINDS: Final[frozenset[DatasetKind]] = frozenset(
+    kind for kind in DatasetKind if kind is not DatasetKind.RECORDS
+)
+SEPARATOR_TEXT: Final[str] = f"{'─' * 16}  New run  {'─' * 16}"
+MAX_RECIPE_NAME_CHARS: Final[int] = 64
+NOT_NAME_CHARACTERS: Final[re.Pattern[str]] = re.compile(r"\W+")
+NAME_EDGE_CHARACTERS: Final[str] = "-_ "
+DEFAULT_RECIPE_NAME: Final[str] = "my recipe"
+NO_ADDRESS_MESSAGE: Final[str] = "Type the address of a page first."
+NOT_STARTED_MESSAGE: Final[str] = "Nothing was started: {reason}"
+RUN_IN_PROGRESS_MESSAGE: Final[str] = (
+    "A run is still going. Press Stop, or wait for it to finish, before starting another."
+)
+STOP_MESSAGE: Final[str] = "Stopping: the run ends before its next page."
+UNEXPECTED_ERROR_LOG: Final[str] = "The run stopped with an unexpected error: {error}"
+UNEXPECTED_ERROR_RESULT: Final[str] = "The run stopped with an unexpected error."
+UNEXPECTED_ERROR_TITLE: Final[str] = "The run stopped"
+UNEXPECTED_ERROR_TEXT: Final[str] = (
+    "The run stopped because of an unexpected error in Web Scraper: {error}\n\n"
+    "What was collected until then is still shown. The details are in the activity log."
+)
+HISTORY_FAILED_MESSAGE: Final[str] = "The run could not be added to the history: {error}."
+NOTHING_TO_EXPORT_TITLE: Final[str] = "Nothing to export"
+NOTHING_TO_EXPORT_TEXT: Final[str] = (
+    "There are no results to export yet. Press Analyse or Run, then export the tables."
+)
+EXPORT_FAILED_TITLE: Final[str] = "Export not saved"
+EXPORT_FAILED_TEXT: Final[str] = "Nothing was saved, because {error}."
+EXPORT_OUTSIDE_TEXT: Final[str] = (
+    "Nothing was saved, because the place you chose is outside the export folder. "
+    "Exports are kept inside {root}; choose a file there or in one of its folders."
+)
+EXPORT_DONE_MESSAGE: Final[str] = "Exported as {kind} to {folder}: {names}."
+OPEN_FAILED_TITLE: Final[str] = "Recipe not opened"
+OPEN_FAILED_TEXT: Final[str] = "The recipe “{name}” cannot be shown: {error}."
+OPENED_MESSAGE: Final[str] = "Opened the recipe “{name}”."
+SAVE_FAILED_TITLE: Final[str] = "Recipe not saved"
+BAD_NAME_TEXT: Final[str] = (
+    "“{name}” cannot be used as a recipe name. Use 1 to 64 letters, digits, spaces, "
+    "hyphens or underscores, starting and ending with a letter, digit or underscore."
+)
+STORAGE_FAILED_TEXT: Final[str] = "The recipe could not be saved: {error}."
+SAVED_MESSAGE: Final[str] = "Saved the recipe “{name}” to {path}."
+SHUTDOWN_TIMEOUT_MESSAGE: Final[str] = (
+    "The run did not stop within {seconds:.0f} seconds of closing the window."
+)
+
+
+class WorkspaceController(QObject):
+    """Connects the window's requests to the runner, the stores and the exporters.
+
+    It also passes the run's signals back to the panels. Every signal of ``RunSignals``
+    is connected with ``Qt.ConnectionType.QueuedConnection``, so each handler runs on the
+    window's thread although the run emits from its worker thread.
+
+    Starting a run (Analyse or Run) hands the job to the runner first; only when the
+    runner accepted it are the results, the preview, the robots chip and the status bar
+    cleared and Run swapped for Stop. Settings that cannot make a job, and a start while
+    a run is going, start nothing and are told in the status bar and the activity log.
+    The activity log is kept across runs: every run after the first begins with a
+    separator line.
+
+    While a run goes on, each scraped page fills the preview's HTML view and is merged,
+    for display only, into the result tabs and the row count; if that merging reaches a
+    declared limit, the tables keep what they show until the run ends. When it ends, the
+    tabs show the run's own merged datasets. A run refused by robots.txt before anything
+    was collected shows the refusal with the verdict that blocked it; one refused on a
+    later page keeps its datasets on show, and the status bar says it was refused. Every
+    ended run is added to the history; a history that cannot be written becomes a warning
+    line in the log. An unexpected error ending the run is also shown in a message box.
+    """
+
+    def __init__(
+        self,
+        window: MainWindow,
+        url_bar: UrlBar,
+        setup: SetupPanel,
+        results: ResultsPanel,
+        preview: PreviewPanel,
+        log: LogPanel,
+        status: RunStatusBar,
+        runner: ScrapeRunner,
+        signals: RunSignals,
+        dialogs: UserDialogs,
+        exports: ExportService,
+        recipes: RecipeStore,
+        history: HistoryStore,
+        theme: ThemeManager,
+        parent: QObject | None = None,
+    ) -> None:
+        """Create the controller and connect it to the window, the panels and the run.
+
+        Args:
+            window: The main window, whose header buttons and closing are listened to.
+            url_bar: The address bar: read for Run, given each robots verdict.
+            setup: The setup panel: read for Run and Save recipe, filled by Open recipe.
+            results: The results panel: shows the datasets or the refusal.
+            preview: The live preview: shows each picture and each page's HTML.
+            log: The activity log.
+            status: The status bar.
+            runner: Runs each job on its worker thread.
+            signals: The signals the runner's observer emits on.
+            dialogs: Asks the user every question and shows every message box.
+            exports: Writes the shown datasets to files inside the export folder.
+            recipes: Saves recipes.
+            history: Records every ended run.
+            theme: Switches the application between light and dark.
+            parent: Qt parent object, usually the window, or ``None``.
+        """
+        super().__init__(parent)
+        self._window: Final[MainWindow] = window
+        self._url_bar: Final[UrlBar] = url_bar
+        self._setup: Final[SetupPanel] = setup
+        self._results: Final[ResultsPanel] = results
+        self._preview: Final[PreviewPanel] = preview
+        self._log_panel: Final[LogPanel] = log
+        self._status: Final[RunStatusBar] = status
+        self._runner: Final[ScrapeRunner] = runner
+        self._dialogs: Final[UserDialogs] = dialogs
+        self._exports: Final[ExportService] = exports
+        self._recipes: Final[RecipeStore] = recipes
+        self._history: Final[HistoryStore] = history
+        self._theme: Final[ThemeManager] = theme
+        self._job: ScrapeJob | None = None
+        self._started_at: datetime = self._now()
+        self._merger: DatasetMerger = DatasetMerger()
+        self._display_full: bool = False
+        self._pages_seen: int = 0
+        self._blocking_verdict: RobotsVerdict | None = None
+        self._runs_started: int = 0
+        self._recipe_name: str = ""
+        self._connect_requests()
+        self._connect_run(signals)
+
+    def analyse(self, url: str) -> None:
+        """Run a one-page, plain-HTTP job that auto-detects every kind of content.
+
+        Args:
+            url: The page's address; surrounding whitespace is removed. A blank address
+                starts nothing and is told to the user.
+        """
+        address = url.strip()
+        if not address:
+            self._refuse_start(NO_ADDRESS_MESSAGE)
+            return
+        job = ScrapeJob(
+            start_url=address,
+            fetch_mode=FetchMode.HTTP,
+            extract_mode=ExtractMode.AUTO,
+            auto_kinds=ANALYSE_KINDS,
+            item_selector="",
+            fields=(),
+            next_page="",
+            max_pages=ANALYSE_PAGES,
+            delay_seconds=DEFAULT_DELAY_SECONDS,
+        )
+        self._start(job)
+
+    def run(self) -> None:
+        """Run the job the setup panel describes, starting at the address bar's address.
+
+        Settings that cannot make a job start nothing; the reason is told to the user.
+        """
+        try:
+            job = self._setup.job(self._url_bar.url())
+        except ValueError as error:
+            self._refuse_start(str(error))
+            return
+        self._start(job)
+
+    def stop(self) -> None:
+        """Ask the current run to stop before its next page, and say so.
+
+        Nothing happens when no run is going.
+        """
+        if self._job is None:
+            return
+        self._runner.stop()
+        self._status.showMessage(STOP_MESSAGE, STATUS_MESSAGE_MS)
+        self._log(LogLevel.INFO, STOP_MESSAGE)
+
+    def export(self, export_format: ExportFormat) -> None:
+        """Ask where to save, then export the datasets the results panel shows.
+
+        With nothing shown, or when the export fails, the user is told why in a message
+        box; a cancelled question does nothing. The files written are named in the log.
+
+        Args:
+            export_format: The format of the export button the user pressed.
+        """
+        datasets = self._results.datasets()
+        if not datasets:
+            self._dialogs.show_message(NOTHING_TO_EXPORT_TITLE, NOTHING_TO_EXPORT_TEXT)
+            return
+        target = self._dialogs.ask_export_path(export_format, self._exports.root)
+        if target is None:
+            return
+        try:
+            files = self._exports.export(datasets, export_format, target)
+        except ExportError as error:
+            self._dialogs.show_message(EXPORT_FAILED_TITLE, self._export_failure(target, error))
+            return
+        self._log_export(export_format, files)
+
+    def open_recipe(self) -> None:
+        """Show the recipe dialog and load the chosen recipe into the panels.
+
+        The recipe's settings fill the setup panel, its address the address bar, and its
+        name appears in the header. A cancelled dialog changes nothing.
+        """
+        recipe = self._dialogs.choose_recipe()
+        if recipe is None:
+            return
+        try:
+            self._setup.set_job(recipe.job)
+            self._url_bar.set_url(recipe.job.start_url)
+        except ValueError as error:
+            text = OPEN_FAILED_TEXT.format(name=recipe.name, error=error)
+            self._dialogs.show_message(OPEN_FAILED_TITLE, text)
+            return
+        self._set_recipe_name(recipe.name)
+        self._log(LogLevel.INFO, OPENED_MESSAGE.format(name=recipe.name))
+
+    def save_recipe(self) -> None:
+        """Ask for a name and save the current settings and address as a recipe.
+
+        Settings that cannot make a job, a name that is not file-safe and a store that
+        cannot write are each told in a message box; a cancelled question does nothing.
+        """
+        try:
+            job = self._setup.job(self._url_bar.url())
+        except ValueError as error:
+            self._dialogs.show_message(SAVE_FAILED_TITLE, str(error))
+            return
+        suggestion = self._recipe_name or self._suggested_recipe_name(job.start_url)
+        name = self._dialogs.ask_recipe_name(suggestion)
+        if name is None:
+            return
+        try:
+            recipe = Recipe(name, job)
+        except ValueError:
+            self._dialogs.show_message(SAVE_FAILED_TITLE, BAD_NAME_TEXT.format(name=name))
+            return
+        try:
+            path = self._recipes.save(recipe)
+        except StorageError as error:
+            self._dialogs.show_message(SAVE_FAILED_TITLE, STORAGE_FAILED_TEXT.format(error=error))
+            return
+        self._set_recipe_name(recipe.name)
+        self._log(LogLevel.INFO, SAVED_MESSAGE.format(name=recipe.name, path=path))
+
+    def show_history(self) -> None:
+        """Show the history dialog."""
+        self._dialogs.show_history()
+
+    def toggle_theme(self) -> None:
+        """Switch the application between the light and the dark theme."""
+        self._theme.toggle()
+
+    def shutdown(self) -> None:
+        """Stop the run and wait for its thread before the window closes.
+
+        Waits at most ``RUNNER_STOP_TIMEOUT_SECONDS``; the thread is never terminated. A
+        thread still running after the wait is logged.
+        """
+        self._runner.stop()
+        if self._runner.wait(RUNNER_WAIT_MS):
+            return
+        message = SHUTDOWN_TIMEOUT_MESSAGE.format(seconds=RUNNER_STOP_TIMEOUT_SECONDS)
+        LOGGER.warning(message)
+        self._log(LogLevel.WARNING, message)
+
+    def _connect_requests(self) -> None:
+        """Connect the buttons of the panels and the window to the public methods."""
+        self._url_bar.analyse_requested.connect(self.analyse)
+        self._setup.run_requested.connect(self.run)
+        self._setup.stop_requested.connect(self.stop)
+        self._results.export_requested.connect(self.export)
+        self._window.open_recipe_requested.connect(self.open_recipe)
+        self._window.save_recipe_requested.connect(self.save_recipe)
+        self._window.history_requested.connect(self.show_history)
+        self._window.theme_toggle_requested.connect(self.toggle_theme)
+        self._window.closing.connect(self.shutdown)
+
+    def _connect_run(self, signals: RunSignals) -> None:
+        """Connect every run signal to its handler, queued onto the window's thread."""
+        queued = Qt.ConnectionType.QueuedConnection
+        signals.log_added.connect(self._on_log, queued)
+        signals.progress_changed.connect(self._on_progress, queued)
+        signals.robots_checked.connect(self._on_robots, queued)
+        signals.frame_captured.connect(self._on_frame, queued)
+        signals.page_scraped.connect(self._on_page, queued)
+        signals.run_completed.connect(self._on_completed, queued)
+        signals.run_failed.connect(self._on_failed, queued)
+
+    def _start(self, job: ScrapeJob) -> None:
+        """Hand a job to the runner, then reset the panels for the new run.
+
+        The panels are reset after the runner accepted the job, so a refused start leaves
+        the current run's display alone. The run's signals are queued, so none of them
+        is handled before this method returns.
+        """
+        try:
+            self._runner.start_job(job)
+        except RunInProgressError:
+            self._refuse_start(RUN_IN_PROGRESS_MESSAGE)
+            return
+        self._job = job
+        self._started_at = self._now()
+        self._merger = DatasetMerger()
+        self._display_full = False
+        self._pages_seen = 0
+        self._blocking_verdict = None
+        self._results.clear()
+        self._preview.clear()
+        self._url_bar.clear_verdict()
+        self._status.clearMessage()
+        self._status.show_idle()
+        self._setup.set_running(True)
+        if self._runs_started > 0:
+            self._log(LogLevel.INFO, SEPARATOR_TEXT)
+        self._runs_started += 1
+
+    def _refuse_start(self, reason: str) -> None:
+        """Tell the user, in the status bar and the log, why nothing was started."""
+        message = NOT_STARTED_MESSAGE.format(reason=reason)
+        self._status.showMessage(message, STATUS_MESSAGE_MS)
+        self._log(LogLevel.WARNING, message)
+
+    def _on_log(self, entry: LogEntry) -> None:
+        """Add a line the run reported to the activity log."""
+        self._log_panel.append(entry)
+
+    def _on_progress(self, page_number: int, max_pages: int) -> None:
+        """Show the page the run is working on."""
+        self._status.show_progress(page_number, max_pages)
+
+    def _on_robots(self, verdict: RobotsVerdict) -> None:
+        """Show a robots.txt verdict on the chip and remember a refusal for the run's end."""
+        self._url_bar.show_verdict(verdict)
+        if not verdict.allowed:
+            self._blocking_verdict = verdict
+
+    def _on_frame(self, frame: PreviewFrame) -> None:
+        """Show a new picture of the hidden browser."""
+        self._preview.show_frame(frame)
+
+    def _on_page(self, page: FetchedPage, datasets: tuple[Dataset, ...]) -> None:
+        """Show a scraped page's HTML and add its datasets to the tables shown so far.
+
+        Once the display's merging reaches a declared limit, the tables keep what they
+        show; the run's own result replaces them when it ends.
+        """
+        self._pages_seen += 1
+        self._preview.show_page(page)
+        if self._display_full:
+            return
+        try:
+            self._merger.add(datasets)
+        except DataLimitError:
+            self._display_full = True
+            return
+        self._results.show_datasets(self._merger.merged())
+        self._status.show_rows(self._merger.row_count)
+
+    def _on_completed(self, result: ScrapeResult) -> None:
+        """Show how the run ended, re-enable Run and add the run to the history.
+
+        A result for a job other than the current one (a run that ended while the next
+        was already starting) is ignored.
+        """
+        if result.job is not self._job:
+            return
+        self._job = None
+        self._status.clearMessage()
+        self._status.show_result(result)
+        verdict = self._blocking_verdict
+        blocked = result.status is RunStatus.BLOCKED and not result.datasets
+        if blocked and verdict is not None:
+            self._results.show_refusal(verdict)
+        else:
+            self._results.show_datasets(result.datasets)
+        self._setup.set_running(False)
+        self._record(result)
+
+    def _on_failed(self, error: str) -> None:
+        """Report a run that ended with an unexpected error and re-enable Run."""
+        job = self._job
+        self._job = None
+        self._log(LogLevel.ERROR, UNEXPECTED_ERROR_LOG.format(error=error))
+        self._status.clearMessage()
+        if job is not None:
+            self._status.show_result(self._failed_result(job))
+        self._setup.set_running(False)
+        text = UNEXPECTED_ERROR_TEXT.format(error=error)
+        self._dialogs.show_message(UNEXPECTED_ERROR_TITLE, text)
+
+    def _failed_result(self, job: ScrapeJob) -> ScrapeResult:
+        """The result the status bar shows for a run ended by an unexpected error."""
+        finished_at = self._now()
+        return ScrapeResult(
+            job=job,
+            status=RunStatus.FAILED,
+            datasets=self._merger.merged(),
+            pages_scraped=min(self._pages_seen, job.max_pages),
+            message=UNEXPECTED_ERROR_RESULT,
+            started_at=self._started_at,
+            finished_at=max(finished_at, self._started_at),
+        )
+
+    def _record(self, result: ScrapeResult) -> None:
+        """Add an ended run to the history, logging a warning when it cannot be written."""
+        duration = (result.finished_at - result.started_at).total_seconds()
+        record = RunRecord(
+            started_at=result.started_at,
+            start_url=result.job.start_url,
+            status=result.status,
+            pages_scraped=result.pages_scraped,
+            row_count=sum(len(dataset.rows) for dataset in result.datasets),
+            duration_seconds=duration,
+        )
+        try:
+            self._history.add(record)
+        except StorageError as error:
+            self._log(LogLevel.WARNING, HISTORY_FAILED_MESSAGE.format(error=error))
+
+    def _export_failure(self, target: Path, error: ExportError) -> str:
+        """Say in plain words why an export was not saved."""
+        if self._inside_export_folder(target):
+            return EXPORT_FAILED_TEXT.format(error=error)
+        return EXPORT_OUTSIDE_TEXT.format(root=self._exports.root)
+
+    def _inside_export_folder(self, target: Path) -> bool:
+        """Whether a target names a path strictly inside the export folder."""
+        root = self._exports.root
+        try:
+            resolved = (root / target).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return resolved != root and resolved.is_relative_to(root)
+
+    def _log_export(self, export_format: ExportFormat, files: tuple[Path, ...]) -> None:
+        """Name the files an export wrote in the activity log."""
+        assert files, "an exporter writes at least one file"
+        names = ", ".join(path.name for path in files)
+        kind = FORMAT_NAMES[export_format]
+        message = EXPORT_DONE_MESSAGE.format(kind=kind, folder=files[0].parent, names=names)
+        self._log(LogLevel.INFO, message)
+
+    def _set_recipe_name(self, name: str) -> None:
+        """Remember the open recipe's name and show it in the header."""
+        self._recipe_name = name
+        self._window.set_recipe_name(name)
+
+    @staticmethod
+    def _suggested_recipe_name(url: str) -> str:
+        """A file-safe recipe name made from an address's host, such as ``books-toscrape-com``."""
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        cleaned = NOT_NAME_CHARACTERS.sub("-", host).strip(NAME_EDGE_CHARACTERS)
+        shortened = cleaned[:MAX_RECIPE_NAME_CHARS].rstrip(NAME_EDGE_CHARACTERS)
+        return shortened or DEFAULT_RECIPE_NAME
+
+    def _log(self, level: LogLevel, message: str) -> None:
+        """Add a line of the controller's own to the activity log."""
+        self._log_panel.append(LogEntry(self._now(), level, message))
+
+    @staticmethod
+    def _now() -> datetime:
+        """The current local time, with its time zone."""
+        return datetime.now().astimezone()

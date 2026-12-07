@@ -1,0 +1,818 @@
+import time
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Final
+
+import pytest
+import requests
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtGui import QFont, QPalette
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QStackedWidget,
+    QTabBar,
+    QWidget,
+)
+from pytestqt.qtbot import QtBot
+
+from scrapelab.core.crawl.cancel_flag import CancelFlag
+from scrapelab.core.crawl.crawl_observer import CrawlObserver
+from scrapelab.core.crawl.job_planner import JobPlanner
+from scrapelab.core.crawl.scrape_service import ScrapeService
+from scrapelab.core.exporters.csv_exporter import CsvExporter
+from scrapelab.core.exporters.export_service import ExportService
+from scrapelab.core.exporters.json_exporter import JsonExporter
+from scrapelab.core.exporters.sqlite_exporter import SqliteExporter
+from scrapelab.core.exporters.xlsx_exporter import XlsxExporter
+from scrapelab.core.limits import MIN_DELAY_SECONDS
+from scrapelab.core.models import (
+    Dataset,
+    DatasetKind,
+    ExportFormat,
+    ExtractMode,
+    FetchMode,
+    FieldSpec,
+    Recipe,
+    RunStatus,
+    ScrapeJob,
+    ScrapeResult,
+)
+from scrapelab.core.storage.history_store import HistoryStore
+from scrapelab.core.storage.job_codec import JobCodec
+from scrapelab.core.storage.recipe_store import RecipeStore
+from scrapelab.ui.app.main_window import NO_RECIPE_TEXT, MainWindow
+from scrapelab.ui.app.theme import Theme
+from scrapelab.ui.app.theme_manager import ThemeManager
+from scrapelab.ui.app.workspace_controller import (
+    EXPORT_FAILED_TITLE,
+    NOTHING_TO_EXPORT_TITLE,
+    RUN_IN_PROGRESS_MESSAGE,
+    SAVE_FAILED_TITLE,
+    SEPARATOR_TEXT,
+    STOP_MESSAGE,
+    UNEXPECTED_ERROR_TITLE,
+    WorkspaceController,
+)
+from scrapelab.ui.dialogs.user_dialogs import UserDialogs
+from scrapelab.ui.panels.log_panel import LogPanel
+from scrapelab.ui.panels.preview_panel import PreviewPanel
+from scrapelab.ui.panels.results_panel import PREVIEW_TAB_TEXT, REFUSED_TAB_TEXT, ResultsPanel
+from scrapelab.ui.panels.run_status_bar import STATUS_WORDS, RunStatusBar
+from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
+from scrapelab.ui.panels.setup_panel import NO_ADDRESS_MESSAGE, NO_ITEM_MESSAGE, SetupPanel
+from scrapelab.ui.panels.url_bar import ALLOWED_TEXT, BLOCKED_TEXT, UrlBar
+from scrapelab.ui.run.run_signals import RunSignals
+from scrapelab.ui.run.scrape_runner import ScrapeRunner
+from scrapelab.ui.run.signal_observer import SignalObserver
+from tests.support.fake_driver_factory import FakeDriverFactory
+from tests.support.sample_site import SampleSite
+
+RUN_TIMEOUT_MS: Final[int] = 15_000
+PROMPT_STOP_TIMEOUT_MS: Final[int] = 4_000
+PROMPT_STOP_SECONDS: Final[float] = 4.0
+THREAD_EXIT_TIMEOUT_MS: Final[int] = 5_000
+LONG_DELAY_SECONDS: Final[float] = 30.0
+HOME_PATH: Final[str] = "/index.html"
+LISTING_PATH: Final[str] = "/listing/page-1.html"
+STAFF_PATH: Final[str] = "/private/staff.html"
+LISTING_PAGES: Final[int] = 3
+CARDS_PER_PAGE: Final[int] = 4
+BUG_TEXT: Final[str] = "a bug in the service"
+LISTING_FIELDS: Final[tuple[FieldSpec, ...]] = (
+    FieldSpec("title", "h2.title", ""),
+    FieldSpec("price", "span.price", ""),
+)
+SHOWN_DATASETS: Final[tuple[Dataset, ...]] = (
+    Dataset(
+        "Records",
+        DatasetKind.RECORDS,
+        ("page_url", "title"),
+        (("https://example.com/", "Oak Side Table"), ("https://example.com/", "Linen Cushion")),
+    ),
+    Dataset("Links", DatasetKind.LINKS, ("page_url", "text"), (("https://example.com/", "Next"),)),
+)
+
+
+class FailsOnceService(ScrapeService):
+    """A service whose first run fails with a programming error, like a bug escaping it."""
+
+    def __init__(self, planner: JobPlanner) -> None:
+        """Create a service that will fail once.
+
+        Args:
+            planner: Builds the objects each later run needs.
+        """
+        super().__init__(planner)
+        self._failures_left: int = 1
+
+    def run(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> ScrapeResult:
+        """Fail the first time, then run the job like the real service.
+
+        Args:
+            job: What the test asks for.
+            observer: Receives the reports of a real run.
+            cancel: Ends a real run early.
+
+        Returns:
+            The result of the real service, from the second call on.
+
+        Raises:
+            KeyError: On the first call.
+        """
+        if self._failures_left > 0:
+            self._failures_left -= 1
+            raise KeyError(BUG_TEXT)
+        return super().run(job, observer, cancel)
+
+
+class FakeUserDialogs(UserDialogs):
+    """Answers the controller's questions at once with prepared answers, and records them.
+
+    Attributes:
+        export_path: The answer to "where to save"; ``None`` answers as a cancel.
+        recipe_name: The answer to "which name"; ``None`` answers as a cancel.
+        recipe_to_open: Name of the saved recipe "chosen" in the recipe dialog, loaded
+            from the store; ``None`` answers as a cancel.
+        export_folders: Every folder an export question started in.
+        name_suggestions: Every name suggested to the user.
+        messages: Every message box shown, as title and text.
+        history_shown: How many times the history dialog was shown.
+    """
+
+    def __init__(self, parent: QWidget, recipes: RecipeStore, history: HistoryStore) -> None:
+        """Create a stand-in that has not been asked anything yet.
+
+        Args:
+            parent: The window, passed on to the real class.
+            recipes: The store a chosen recipe is loaded from.
+            history: The history store, passed on to the real class.
+        """
+        super().__init__(parent, recipes, history)
+        self._store: Final[RecipeStore] = recipes
+        self.export_path: Path | None = None
+        self.recipe_name: str | None = None
+        self.recipe_to_open: str | None = None
+        self.export_folders: list[Path] = []
+        self.name_suggestions: list[str] = []
+        self.messages: list[tuple[str, str]] = []
+        self.history_shown: int = 0
+
+    def ask_export_path(self, export_format: ExportFormat, folder: Path) -> Path | None:
+        """Record the folder, create it as the real dialog does, and give the prepared path.
+
+        Args:
+            export_format: The format asked about.
+            folder: The folder the question starts in.
+
+        Returns:
+            The prepared ``export_path``.
+        """
+        self.export_folders.append(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        return self.export_path
+
+    def ask_recipe_name(self, suggestion: str) -> str | None:
+        """Record the suggestion and give the prepared name.
+
+        Args:
+            suggestion: The name suggested to the user.
+
+        Returns:
+            The prepared ``recipe_name``.
+        """
+        self.name_suggestions.append(suggestion)
+        return self.recipe_name
+
+    def choose_recipe(self) -> Recipe | None:
+        """Load the prepared recipe from the store, as the real dialog would.
+
+        Returns:
+            The recipe named ``recipe_to_open``, or ``None`` when no name is prepared.
+        """
+        if self.recipe_to_open is None:
+            return None
+        return self._store.load(self.recipe_to_open)
+
+    def show_history(self) -> None:
+        """Count the request instead of showing the dialog."""
+        self.history_shown += 1
+
+    def show_message(self, title: str, text: str) -> None:
+        """Record the message instead of showing it.
+
+        Args:
+            title: The message box's title.
+            text: The message.
+        """
+        self.messages.append((title, text))
+
+
+class Workspace:
+    """The window, its panels, a real runner and the controller, wired as the app does.
+
+    Attributes:
+        url_bar: The address bar.
+        setup: The setup panel.
+        preview: The live preview.
+        results: The results panel.
+        log: The activity log.
+        status: The status bar.
+        window: The main window.
+        signals: The run's signals.
+        runner: The real runner.
+        dialogs: The stand-in asker.
+        exports: The export service, rooted in the test's folder.
+        recipes: The recipe store, in the test's folder.
+        history: The history store, in the test's folder.
+        theme: The theme manager.
+        controller: The controller under test.
+    """
+
+    def __init__(self, service: ScrapeService, folder: Path, app: QApplication) -> None:
+        """Build everything around one service, with every file under one folder.
+
+        Args:
+            service: Runs the jobs.
+            folder: Where exports, recipes and history are written.
+            app: The application the theme is applied to.
+        """
+        self.url_bar = UrlBar()
+        self.setup = SetupPanel(SelectorFieldsEditor())
+        self.preview = PreviewPanel()
+        self.results = ResultsPanel(self.preview)
+        self.log = LogPanel()
+        self.status = RunStatusBar()
+        self.window = MainWindow(self.url_bar, self.setup, self.results, self.log, self.status)
+        self.signals = RunSignals(self.window)
+        self.runner = ScrapeRunner(service, SignalObserver(self.signals), self.signals)
+        self.recipes = RecipeStore(folder / "recipes", JobCodec())
+        self.history = HistoryStore(folder / "history.json")
+        self.dialogs = FakeUserDialogs(self.window, self.recipes, self.history)
+        self.exports = ExportService(
+            folder / "exports",
+            {
+                ExportFormat.CSV: CsvExporter(),
+                ExportFormat.JSON: JsonExporter(),
+                ExportFormat.XLSX: XlsxExporter(),
+                ExportFormat.SQLITE: SqliteExporter(),
+            },
+        )
+        self.theme = ThemeManager(app)
+        self.controller = WorkspaceController(
+            self.window,
+            self.url_bar,
+            self.setup,
+            self.results,
+            self.preview,
+            self.log,
+            self.status,
+            self.runner,
+            self.signals,
+            self.dialogs,
+            self.exports,
+            self.recipes,
+            self.history,
+            self.theme,
+            self.window,
+        )
+
+    def is_idle(self) -> bool:
+        """Tell whether no run is going and Run is enabled again.
+
+        Returns:
+            True once the run has ended and been shown.
+        """
+        return self._button("runButton").isEnabled() and not self.runner.isRunning()
+
+    def has_results(self) -> bool:
+        """Tell whether the results panel shows at least one dataset.
+
+        Returns:
+            True once a dataset tab is shown.
+        """
+        return bool(self.results.datasets())
+
+    def log_text(self) -> str:
+        """Read the activity log.
+
+        Returns:
+            Every line the log shows, joined by line breaks.
+        """
+        view = self.window.findChild(QPlainTextEdit, "logView")
+        assert isinstance(view, QPlainTextEdit), "the log has a text view"
+        return view.toPlainText()
+
+    def status_word(self) -> str:
+        """Read the status bar's word.
+
+        Returns:
+            The word, such as Ready or Finished.
+        """
+        return self._label("statusWord").text()
+
+    def chip_text(self) -> str:
+        """Read the robots.txt chip.
+
+        Returns:
+            The chip's text; empty while it is hidden.
+        """
+        chip = self._label("robotsChip")
+        return "" if chip.isHidden() else chip.text()
+
+    def tab_texts(self) -> list[str]:
+        """Read the results tabs.
+
+        Returns:
+            The texts of the tabs, left to right.
+        """
+        tabs = self.window.findChild(QTabBar, "resultTabs")
+        assert isinstance(tabs, QTabBar), "the results panel has a tab bar"
+        return [tabs.tabText(index) for index in range(tabs.count())]
+
+    def shown_page(self) -> QWidget | None:
+        """Find the page the results panel shows below its tabs.
+
+        Returns:
+            The current page, or None when there is none.
+        """
+        pages = self.window.findChild(QStackedWidget, "resultPages")
+        assert isinstance(pages, QStackedWidget), "the results panel has stacked pages"
+        return pages.currentWidget()
+
+    def click(self, name: str) -> None:
+        """Click the push button with this object name, as the user would.
+
+        Args:
+            name: The button's object name.
+        """
+        QTest.mouseClick(self._button(name), Qt.MouseButton.LeftButton)
+
+    def close(self) -> None:
+        """Stop the run, close the window and delete every widget at once."""
+        self.controller.shutdown()
+        assert self.runner.wait(THREAD_EXIT_TIMEOUT_MS), "the runner thread did not end"
+        self.window.close()
+        self.window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def _button(self, name: str) -> QPushButton:
+        """The window's push button with this object name."""
+        found = self.window.findChild(QPushButton, name)
+        assert isinstance(found, QPushButton), f"no button named {name}"
+        return found
+
+    def _label(self, name: str) -> QLabel:
+        """The window's label with this object name."""
+        found = self.window.findChild(QLabel, name)
+        assert isinstance(found, QLabel), f"no label named {name}"
+        return found
+
+
+@pytest.fixture
+def http_session() -> Iterator[requests.Session]:
+    """Hand a test a real HTTP session and close it afterwards.
+
+    Yields:
+        A new ``requests.Session``.
+    """
+    with requests.Session() as session:
+        yield session
+
+
+@pytest.fixture
+def app_look(qapp: QApplication) -> Iterator[QApplication]:
+    """Restore the application's style, palette, font and style sheet after a test.
+
+    Args:
+        qapp: The test session's application.
+
+    Yields:
+        The application, whose look the test may change.
+    """
+    style_name = qapp.style().name()
+    palette = QPalette(qapp.palette())
+    font = QFont(qapp.font())
+    yield qapp
+    qapp.setStyleSheet("")
+    qapp.setPalette(palette)
+    qapp.setFont(font)
+    qapp.setStyle(style_name)
+
+
+@pytest.fixture
+def workspace(
+    http_session: requests.Session, tmp_path: Path, app_look: QApplication, qtbot: QtBot
+) -> Iterator[Workspace]:
+    """Hand a test a wired workspace with a real service, and tear it all down afterwards.
+
+    Args:
+        http_session: Session the real service downloads with.
+        tmp_path: The test's own folder for exports, recipes and history.
+        app_look: The application, whose look is restored afterwards.
+        qtbot: pytest-qt's helper; asking for it makes sure the application exists.
+
+    Yields:
+        The workspace, idle.
+    """
+    service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
+    built = Workspace(service, tmp_path, app_look)
+    yield built
+    built.close()
+
+
+@pytest.fixture
+def failing_workspace(
+    http_session: requests.Session, tmp_path: Path, app_look: QApplication, qtbot: QtBot
+) -> Iterator[Workspace]:
+    """Hand a test a workspace whose first run fails with a programming error.
+
+    Args:
+        http_session: Session the service downloads with from its second run on.
+        tmp_path: The test's own folder for exports, recipes and history.
+        app_look: The application, whose look is restored afterwards.
+        qtbot: pytest-qt's helper; asking for it makes sure the application exists.
+
+    Yields:
+        The workspace, idle.
+    """
+    service = FailsOnceService(JobPlanner(http_session, FakeDriverFactory(None)))
+    built = Workspace(service, tmp_path, app_look)
+    yield built
+    built.close()
+
+
+class SiteJobs:
+    """Jobs for the sample site's pages."""
+
+    @staticmethod
+    def listing(sample_site: SampleSite, delay_seconds: float) -> ScrapeJob:
+        """A selector job over the three listing pages, following the ``a.next`` link.
+
+        Args:
+            sample_site: The running test site.
+            delay_seconds: Pause between pages.
+
+        Returns:
+            The job, allowed five pages.
+        """
+        return ScrapeJob(
+            start_url=sample_site.url(LISTING_PATH),
+            fetch_mode=FetchMode.HTTP,
+            extract_mode=ExtractMode.SELECTORS,
+            auto_kinds=frozenset(),
+            item_selector="article.card",
+            fields=LISTING_FIELDS,
+            next_page="a.next",
+            max_pages=5,
+            delay_seconds=delay_seconds,
+        )
+
+    @staticmethod
+    def links_only(url: str) -> ScrapeJob:
+        """A one-page auto-detect job for the links of a page.
+
+        Args:
+            url: The page's address.
+
+        Returns:
+            The job.
+        """
+        return ScrapeJob(
+            start_url=url,
+            fetch_mode=FetchMode.HTTP,
+            extract_mode=ExtractMode.AUTO,
+            auto_kinds=frozenset({DatasetKind.LINKS}),
+            item_selector="",
+            fields=(),
+            next_page="",
+            max_pages=1,
+            delay_seconds=MIN_DELAY_SECONDS,
+        )
+
+
+class TestRuns:
+    """Analyse and Run against the sample site, from the start to the history."""
+
+    def test_analyse_fills_tabs_chip_and_history(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Analyse auto-detects one page: tabs per kind, a green chip, one history line."""
+        url = sample_site.url(HOME_PATH)
+        workspace.url_bar.set_url(url)
+        workspace.controller.analyse(url)
+        assert not workspace.is_idle()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        names = [dataset.name for dataset in workspace.results.datasets()]
+        assert "Links" in names
+        assert "Headings" in names
+        tabs = workspace.tab_texts()
+        assert tabs[0] == PREVIEW_TAB_TEXT
+        assert len(tabs) == len(names) + 1
+        assert workspace.chip_text() == ALLOWED_TEXT
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.COMPLETED]
+        records = workspace.history.records()
+        assert len(records) == 1
+        assert records[0].status is RunStatus.COMPLETED
+        assert records[0].start_url == url
+        assert records[0].pages_scraped == 1
+        rows = sum(len(dataset.rows) for dataset in workspace.results.datasets())
+        assert records[0].row_count == rows
+
+    def test_run_over_three_pages_updates_tabs_page_by_page(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A selector run shows page 1's records while it goes on and ends with all 12."""
+        job = SiteJobs.listing(sample_site, MIN_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.click("runButton")
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        first = workspace.results.datasets()
+        assert not workspace.is_idle()
+        assert [len(dataset.rows) for dataset in first] == [CARDS_PER_PAGE]
+        assert workspace.tab_texts()[1] == f"Records ({CARDS_PER_PAGE})"
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        final = workspace.results.datasets()
+        assert len(final) == 1
+        titles = [row[1] for row in final[0].rows]
+        assert len(titles) == LISTING_PAGES * CARDS_PER_PAGE
+        assert len(set(titles)) == len(titles)
+        record = workspace.history.records()[0]
+        assert record.status is RunStatus.COMPLETED
+        assert record.pages_scraped == LISTING_PAGES
+        assert record.row_count == LISTING_PAGES * CARDS_PER_PAGE
+
+    def test_disallowed_address_shows_the_refusal(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A page robots.txt forbids is never requested; the refusal view explains why."""
+        url = sample_site.url(STAFF_PATH)
+        workspace.url_bar.set_url(url)
+        workspace.click("analyseButton")
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert sample_site.hits == ("/robots.txt",)
+        assert workspace.results.datasets() == ()
+        assert workspace.tab_texts() == [PREVIEW_TAB_TEXT, REFUSED_TAB_TEXT]
+        page = workspace.shown_page()
+        assert page is not None
+        assert page.objectName() == "refusalView"
+        rule = page.findChild(QPlainTextEdit, "refusalRule")
+        assert isinstance(rule, QPlainTextEdit)
+        assert "Disallow: /private/" in rule.toPlainText()
+        assert workspace.chip_text() == BLOCKED_TEXT
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.BLOCKED]
+        assert workspace.history.records()[0].status is RunStatus.BLOCKED
+
+    def test_log_is_kept_across_runs_with_a_separator(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A second run adds a separator line below the first run's lines."""
+        url = sample_site.url(STAFF_PATH)
+        for _ in range(2):
+            workspace.controller.analyse(url)
+            qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        text = workspace.log_text()
+        assert text.count(SEPARATOR_TEXT) == 1
+        assert text.count(f"Starting at {url}") == 2
+        assert text.index("Starting at") < text.index(SEPARATOR_TEXT)
+        assert len(workspace.history.records()) == 2
+
+
+class TestStartAndStop:
+    """Refused starts, Stop, and closing the window during a run."""
+
+    def test_bad_settings_start_nothing_and_tell_the_user(
+        self, workspace: Workspace, sample_site: SampleSite
+    ) -> None:
+        """A blank address or a missing item selector starts nothing and says why."""
+        workspace.controller.run()
+        assert NO_ADDRESS_MESSAGE in workspace.status.currentMessage()
+        workspace.controller.analyse("   ")
+        job = SiteJobs.listing(sample_site, MIN_DELAY_SECONDS)
+        workspace.setup.set_job(replace(job, item_selector=""))
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        assert NO_ITEM_MESSAGE in workspace.status.currentMessage()
+        log = workspace.log_text()
+        assert log.count(NO_ADDRESS_MESSAGE) == 2
+        assert NO_ITEM_MESSAGE in log
+        assert workspace.is_idle()
+        assert sample_site.hits == ()
+        assert workspace.dialogs.messages == []
+        assert workspace.history.records() == ()
+
+    def test_start_during_a_run_is_refused(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Analyse while a run waits out its delay is refused; the run's tables stay."""
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        assert workspace.status.currentMessage().endswith(RUN_IN_PROGRESS_MESSAGE)
+        assert RUN_IN_PROGRESS_MESSAGE in workspace.log_text()
+        assert workspace.results.datasets()[0].name == "Records"
+        assert HOME_PATH not in sample_site.hits
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+
+    def test_stop_during_the_delay_cancels_and_reenables_run(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Stop cuts a 30 s delay short: status Stopped, Run enabled, page 1 kept."""
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        started = time.monotonic()
+        workspace.click("stopButton")
+        assert STOP_MESSAGE in workspace.log_text()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert time.monotonic() - started < PROMPT_STOP_SECONDS
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.CANCELLED]
+        assert [len(dataset.rows) for dataset in workspace.results.datasets()] == [CARDS_PER_PAGE]
+        assert workspace.history.records()[0].status is RunStatus.CANCELLED
+
+    def test_closing_the_window_stops_the_run(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Closing during a run's delay stops it and leaves no thread running."""
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        started = time.monotonic()
+        assert workspace.window.close()
+        assert not workspace.runner.isRunning()
+        assert time.monotonic() - started < PROMPT_STOP_SECONDS
+
+    def test_shutdown_without_a_run_returns_at_once(self, workspace: Workspace) -> None:
+        """Shutting down an idle workspace neither blocks nor logs anything."""
+        workspace.controller.shutdown()
+        assert not workspace.runner.isRunning()
+        assert workspace.log_text() == ""
+
+    def test_unexpected_error_is_reported(
+        self, failing_workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A bug ending the run: error line, Failed status, message box, Run enabled."""
+        failing_workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(failing_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        titles = [title for title, _ in failing_workspace.dialogs.messages]
+        assert titles == [UNEXPECTED_ERROR_TITLE]
+        assert BUG_TEXT in failing_workspace.dialogs.messages[0][1]
+        assert "KeyError" in failing_workspace.log_text()
+        assert failing_workspace.status_word() == STATUS_WORDS[RunStatus.FAILED]
+        failing_workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(failing_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert failing_workspace.status_word() == STATUS_WORDS[RunStatus.COMPLETED]
+
+
+class TestExport:
+    """Export through the stand-in asker into the test's export folder."""
+
+    @pytest.mark.parametrize("export_format", list(ExportFormat))
+    def test_each_format_writes_inside_the_export_folder(
+        self, workspace: Workspace, export_format: ExportFormat
+    ) -> None:
+        """Every format writes its files under the export root and names them in the log."""
+        root = workspace.exports.root
+        workspace.results.show_datasets(SHOWN_DATASETS)
+        workspace.dialogs.export_path = root / f"books.{export_format.value}"
+        workspace.controller.export(export_format)
+        written = sorted(path for path in root.rglob("*") if path.is_file())
+        assert written
+        assert all(path.is_relative_to(root) for path in written)
+        assert workspace.dialogs.export_folders == [root]
+        assert workspace.dialogs.messages == []
+        log = workspace.log_text()
+        assert all(path.name in log for path in written)
+
+    def test_export_button_exports(self, workspace: Workspace) -> None:
+        """Pressing CSV asks where to save and writes one file per dataset."""
+        root = workspace.exports.root
+        workspace.results.show_datasets(SHOWN_DATASETS)
+        workspace.dialogs.export_path = root / "books.csv"
+        workspace.click("exportCsvButton")
+        assert sorted(path.name for path in root.iterdir()) == [
+            "books-Links.csv",
+            "books-Records.csv",
+        ]
+
+    def test_target_outside_the_export_folder_is_refused(
+        self, workspace: Workspace, tmp_path: Path
+    ) -> None:
+        """A file chosen outside the export folder is not written; the user is told where."""
+        outside = tmp_path / "outside.csv"
+        workspace.results.show_datasets(SHOWN_DATASETS)
+        workspace.dialogs.export_path = outside
+        workspace.controller.export(ExportFormat.CSV)
+        assert not outside.exists()
+        assert len(workspace.dialogs.messages) == 1
+        title, text = workspace.dialogs.messages[0]
+        assert title == EXPORT_FAILED_TITLE
+        assert str(workspace.exports.root) in text
+
+    def test_nothing_to_export_tells_the_user(self, workspace: Workspace) -> None:
+        """With no tables shown, the user is told and nothing is asked."""
+        workspace.controller.export(ExportFormat.JSON)
+        assert [title for title, _ in workspace.dialogs.messages] == [NOTHING_TO_EXPORT_TITLE]
+        assert workspace.dialogs.export_folders == []
+
+    def test_cancelled_question_writes_nothing(self, workspace: Workspace) -> None:
+        """Cancelling the save dialog writes no file and shows no message."""
+        workspace.results.show_datasets(SHOWN_DATASETS)
+        workspace.controller.export(ExportFormat.XLSX)
+        assert list(workspace.exports.root.iterdir()) == []
+        assert workspace.dialogs.messages == []
+
+
+class TestRecipesAndHeader:
+    """Save and open recipes, the history button and the theme button."""
+
+    def test_save_then_open_round_trips(
+        self, workspace: Workspace, sample_site: SampleSite
+    ) -> None:
+        """A saved recipe opened later restores the settings, the address and the name."""
+        job = SiteJobs.listing(sample_site, MIN_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.dialogs.recipe_name = "listing pages"
+        workspace.click("saveRecipeButton")
+        assert workspace.recipes.names() == ("listing pages",)
+        assert workspace.dialogs.name_suggestions == ["127-0-0-1"]
+        assert self._header(workspace) == "listing pages"
+        workspace.setup.set_job(SiteJobs.links_only(sample_site.url(HOME_PATH)))
+        workspace.url_bar.set_url(sample_site.url(HOME_PATH))
+        workspace.window.set_recipe_name("")
+        workspace.dialogs.recipe_to_open = "listing pages"
+        workspace.click("openRecipeButton")
+        assert workspace.setup.job(workspace.url_bar.url()) == job
+        assert workspace.url_bar.url() == job.start_url
+        assert self._header(workspace) == "listing pages"
+        assert "Opened the recipe" in workspace.log_text()
+        workspace.controller.save_recipe()
+        assert workspace.dialogs.name_suggestions[-1] == "listing pages"
+
+    def test_bad_recipe_name_is_refused(
+        self, workspace: Workspace, sample_site: SampleSite
+    ) -> None:
+        """A name that is not file-safe saves nothing and says why; a cancel says nothing."""
+        workspace.url_bar.set_url(sample_site.url(HOME_PATH))
+        workspace.dialogs.recipe_name = "bad/name"
+        workspace.controller.save_recipe()
+        assert [title for title, _ in workspace.dialogs.messages] == [SAVE_FAILED_TITLE]
+        assert "bad/name" in workspace.dialogs.messages[0][1]
+        workspace.dialogs.recipe_name = None
+        workspace.controller.save_recipe()
+        assert len(workspace.dialogs.messages) == 1
+        assert workspace.recipes.names() == ()
+        assert self._header(workspace) == NO_RECIPE_TEXT
+
+    def test_bad_settings_are_not_saved(self, workspace: Workspace) -> None:
+        """Without an address there is no job to save; the user is told and not asked."""
+        workspace.dialogs.recipe_name = "never"
+        workspace.controller.save_recipe()
+        assert workspace.dialogs.messages == [(SAVE_FAILED_TITLE, NO_ADDRESS_MESSAGE)]
+        assert workspace.dialogs.name_suggestions == []
+
+    def test_cancelled_open_changes_nothing(self, workspace: Workspace) -> None:
+        """Cancelling the recipe dialog leaves the panels and the header alone."""
+        workspace.url_bar.set_url("https://example.com/")
+        workspace.click("openRecipeButton")
+        assert workspace.url_bar.url() == "https://example.com/"
+        assert self._header(workspace) == NO_RECIPE_TEXT
+
+    def test_history_button_shows_the_history(self, workspace: Workspace) -> None:
+        """Pressing History asks the dialogs to show it."""
+        workspace.click("historyButton")
+        assert workspace.dialogs.history_shown == 1
+
+    def test_theme_toggles(self, workspace: Workspace) -> None:
+        """The theme switches to dark and, through the header button, back to light."""
+        assert self._theme(workspace) is Theme.LIGHT
+        workspace.controller.toggle_theme()
+        assert self._theme(workspace) is Theme.DARK
+        workspace.click("themeButton")
+        assert self._theme(workspace) is Theme.LIGHT
+
+    @staticmethod
+    def _theme(workspace: Workspace) -> Theme:
+        """The theme the workspace's theme manager has applied."""
+        return workspace.theme.theme
+
+    @staticmethod
+    def _header(workspace: Workspace) -> str:
+        """The recipe name the header shows."""
+        label = workspace.window.findChild(QLabel, "recipeName")
+        assert isinstance(label, QLabel)
+        return label.text()

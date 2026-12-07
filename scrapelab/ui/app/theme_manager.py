@@ -35,6 +35,8 @@ COLOURS: Final[Mapping[Theme, Mapping[str, str]]] = MappingProxyType(
                 "warn_text": "#7A5200",
                 "bad_bg": "#FBE7E3",
                 "bad_text": "#9A2418",
+                "spin_button": "#E9EEEC",
+                "spin_button_hover": "#CFD7D4",
             }
         ),
         Theme.DARK: MappingProxyType(
@@ -57,6 +59,8 @@ COLOURS: Final[Mapping[Theme, Mapping[str, str]]] = MappingProxyType(
                 "warn_text": "#E9C46A",
                 "bad_bg": "#3A1A16",
                 "bad_text": "#F2A496",
+                "spin_button": "#8A9C97",
+                "spin_button_hover": "#A3B4AF",
             }
         ),
     }
@@ -97,6 +101,10 @@ DISABLED_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
 )
 
 MONO_FONT: Final[str] = '"IBM Plex Mono", Consolas, "Courier New", monospace'
+# Qt's own arrow pictures, built into QtWidgets; they are near-black, so the spin buttons
+# behind them keep a light colour in both themes.
+ARROW_UP_IMAGE: Final[str] = ":/qt-project.org/styles/commonstyle/images/arrow-up-16.png"
+ARROW_DOWN_IMAGE: Final[str] = ":/qt-project.org/styles/commonstyle/images/arrow-down-16.png"
 
 STYLE_TEMPLATE: Final[str] = """
 QWidget { font-family: "IBM Plex Sans", "Segoe UI", sans-serif; font-size: 13px; }
@@ -105,6 +113,8 @@ QToolTip { background: $surface; color: $text; border: 1px solid $border; paddin
 
 QWidget[role="bar"] { background: $surface; border: none; border-bottom: 1px solid $border; }
 QWidget[role="sunken"] { background: $sunken; border: none; border-top: 1px solid $border; }
+QWidget[role="side"] { background: $surface; border: none; border-right: 1px solid $border; }
+QSplitter::handle { background: transparent; }
 QFrame[role="card"] { background: $surface; border: 1px solid $border; border-radius: 6px; }
 QFrame[role="thumb"] { background: $surface; border: 1px solid $border; border-radius: 6px; }
 QFrame[role="thumb"][current="true"] { border: 2px solid $accent; }
@@ -115,6 +125,9 @@ QLabel[role="section"] { color: $muted; font-size: 11px; font-weight: 600; }
 QLabel[role="field-label"] { color: $muted; font-size: 12px; font-weight: 500; }
 QLabel[role="muted"] { color: $muted; font-size: 12px; }
 QLabel[role="strong"] { font-weight: 600; }
+QLabel[role="heading"] { font-size: 20px; font-weight: 600; }
+QLabel[role="app-title"] { font-size: 14px; font-weight: 600; }
+QLabel[role="logo"] { color: $accent; font-size: 18px; font-weight: 600; }
 QLabel[role="mono"] { color: $muted; font-family: $mono; font-size: 12px; }
 QLabel[role="hint"] { color: $muted; font-size: 13px; }
 QLabel[role="thumb-picture"] { background: $header; border-radius: 3px; }
@@ -149,6 +162,41 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: $accent; }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: $muted; }
 QLineEdit[role="mono"] { font-family: $mono; }
+QSpinBox, QDoubleSpinBox { padding-right: 30px; }
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: padding; width: 24px; background: $spin_button;
+    border: none; border-left: 1px solid $border;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-position: top right; border-bottom: 1px solid $border;
+    border-top-right-radius: 5px;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-position: bottom right; border-bottom-right-radius: 5px;
+}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background: $spin_button_hover;
+}
+QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled,
+QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled { background: $sunken; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url($arrow_up); width: 9px; height: 9px;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url($arrow_down); width: 9px; height: 9px;
+}
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled,
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled { image: none; }
+
+QListWidget {
+    background: $field; color: $text; border: 1px solid $border; border-radius: 6px;
+    padding: 4px; outline: none;
+}
+QListWidget::item { min-height: 28px; padding: 0 8px; border: none; border-radius: 4px; }
+QListWidget::item:hover { background: $sunken; }
+QListWidget::item:selected { background: $accent_soft; color: $text; font-weight: 600; }
 
 QPushButton {
     min-height: 34px; padding: 0 14px; border: 1px solid $border; border-radius: 6px;
@@ -171,6 +219,9 @@ QPushButton[role="segment"] {
 }
 QPushButton[role="segment"]:hover { color: $text; }
 QPushButton[role="segment"]:checked { background: $accent; color: $on_accent; font-weight: 600; }
+QPushButton[role="icon"] {
+    min-width: 34px; max-width: 34px; padding: 0; font-size: 16px; font-weight: 400;
+}
 
 QTableView {
     background: $field; alternate-background-color: $sunken; color: $text;
@@ -209,6 +260,14 @@ QProgressBar {
 }
 QProgressBar::chunk { border-radius: 3px; background: $accent; }
 
+QScrollBar:vertical { width: 10px; margin: 0; border: none; background: transparent; }
+QScrollBar:horizontal { height: 10px; margin: 0; border: none; background: transparent; }
+QScrollBar::handle:vertical { min-height: 32px; margin: 2px; border-radius: 3px; background: $border; }
+QScrollBar::handle:horizontal { min-width: 32px; margin: 2px; border-radius: 3px; background: $border; }
+QScrollBar::handle:hover { background: $muted; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+
 QStatusBar { background: $surface; border-top: 1px solid $border; }
 QStatusBar::item { border: none; }
 QStatusBar QLabel { color: $muted; font-size: 12px; }
@@ -231,14 +290,19 @@ class ThemeManager:
     - ``QPushButton`` ``segment``: one checkable half of a segmented toggle, filled
       with the accent colour while checked; put the buttons in a ``QFrame`` with role
       ``segmented``.
+    - ``QPushButton`` ``icon``: a square secondary button holding one symbol instead of
+      a word (the header's theme toggle); give it a tooltip that names what it does.
     - ``QWidget`` ``bar``: a surface band with a line below (header, address bar);
-      ``sunken``: the log band with a line above. Plain ``QWidget`` subclasses need
-      ``Qt.WidgetAttribute.WA_StyledBackground`` for these.
+      ``sunken``: the log band with a line above; ``side``: a surface column with a
+      line on its right (the setup panel beside the results). Plain ``QWidget``
+      subclasses need ``Qt.WidgetAttribute.WA_StyledBackground`` for these.
     - ``QFrame`` ``card``: a bordered surface box with rounded corners; ``thumb``: one
       preview thumbnail, whose ``current`` property (``true``/``false``) marks the
       newest page with an accent border.
     - ``QLabel`` ``section`` (small muted heading; write its text in capitals),
-      ``field-label`` (label above an input), ``muted``, ``strong``, ``mono`` (muted
+      ``field-label`` (label above an input), ``muted``, ``strong``, ``heading`` (a
+      large title, such as the refusal's), ``app-title`` (the application's name in the
+      header), ``logo`` (the header's symbol, in the accent colour), ``mono`` (muted
       monospace, for addresses and file names), ``hint`` (empty-state text) and
       ``thumb-picture`` (the picture area of a thumbnail).
     - ``QLabel`` ``chip`` (36 px badge beside inputs), ``pill`` (small rounded badge) and
@@ -249,13 +313,18 @@ class ThemeManager:
     Object names the style sheet matches: ``logPanel`` (the log's colours are set
     through its Qt properties ``time_color``, ``info_color``, ``warning_color`` and
     ``error_color``) and ``logView`` (the log's text area). ``QTableView``,
-    ``QHeaderView``, ``QTabBar``, ``QProgressBar``, ``QStatusBar``, inputs and tooltips
-    are styled by type, with no property needed.
+    ``QHeaderView``, ``QTabBar``, ``QProgressBar``, ``QStatusBar``, ``QListWidget``
+    (rounded rows, the selected one tinted with the soft accent), ``QSplitter`` (its
+    handle is transparent, so the panels' own lines show), ``QScrollBar`` (a slim
+    rounded handle without arrow buttons), inputs and tooltips are styled by type, with
+    no property needed. Spin boxes get a stacked pair of arrow buttons inside their right
+    edge, which hide their arrows while disabled.
 
     Colour keys in ``COLOURS``: ``window``, ``surface``, ``field``, ``sunken``,
     ``header``, ``border``, ``text``, ``muted``, ``accent``, ``accent_hover``,
     ``accent_soft``, ``on_accent``, ``ok_bg``, ``ok_text``, ``warn_bg``, ``warn_text``,
-    ``bad_bg``, ``bad_text``.
+    ``bad_bg``, ``bad_text``, ``spin_button`` and ``spin_button_hover`` (the spin boxes'
+    arrow buttons, light in both themes because Qt's arrow pictures are near-black).
     """
 
     def __init__(self, app: QApplication, theme: Theme = DEFAULT_THEME) -> None:
@@ -319,5 +388,7 @@ class ThemeManager:
 
     @staticmethod
     def _style_sheet(colours: Mapping[str, str]) -> str:
-        """Fill the style sheet template with one colour table and the monospace fonts."""
-        return Template(STYLE_TEMPLATE).substitute(colours, mono=MONO_FONT)
+        """Fill the style sheet template with one colour table, the fonts and the arrows."""
+        return Template(STYLE_TEMPLATE).substitute(
+            colours, mono=MONO_FONT, arrow_up=ARROW_UP_IMAGE, arrow_down=ARROW_DOWN_IMAGE
+        )

@@ -125,7 +125,7 @@ class SetupPanel(QWidget):
         """
         super().__init__(parent)
         self.setObjectName("setupPanel")
-        self.setProperty("role", "bar")
+        self.setProperty("role", "side")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumWidth(MIN_WIDTH)
         self._fields_editor: Final[SelectorFieldsEditor] = fields_editor
@@ -330,9 +330,6 @@ class SetupPanel(QWidget):
         next_layout = next_page.layout()
         assert next_layout is not None, "_labelled always sets a layout"
         next_layout.addWidget(hint)
-        # The theme leaves no room for the arrow buttons; keys and the wheel still step.
-        self._pages_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-        self._delay_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self._pages_spin.setObjectName("maxPagesSpin")
         self._pages_spin.setRange(1, MAX_PAGES)
         self._pages_spin.setValue(DEFAULT_MAX_PAGES)

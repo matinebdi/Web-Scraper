@@ -1,0 +1,140 @@
+from typing import Final
+
+from PySide6.QtWidgets import QApplication
+
+from scrapelab.core.crawl.scrape_service import ScrapeService
+from scrapelab.core.exporters.export_service import ExportService
+from scrapelab.core.storage.history_store import HistoryStore
+from scrapelab.core.storage.recipe_store import RecipeStore
+from scrapelab.ui.app.main_window import MainWindow
+from scrapelab.ui.app.theme_manager import ThemeManager
+from scrapelab.ui.app.workspace_controller import WorkspaceController
+from scrapelab.ui.dialogs.user_dialogs import UserDialogs
+from scrapelab.ui.panels.log_panel import LogPanel
+from scrapelab.ui.panels.preview_panel import PreviewPanel
+from scrapelab.ui.panels.results_panel import ResultsPanel
+from scrapelab.ui.panels.run_status_bar import RunStatusBar
+from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
+from scrapelab.ui.panels.setup_panel import SetupPanel
+from scrapelab.ui.panels.url_bar import UrlBar
+from scrapelab.ui.run.run_signals import RunSignals
+from scrapelab.ui.run.scrape_runner import ScrapeRunner
+from scrapelab.ui.run.signal_observer import SignalObserver
+
+APPLICATION_NAME: Final[str] = "Web Scraper"
+QT_ARGUMENTS: Final[tuple[str, ...]] = ("scrapelab",)
+
+
+class DesktopApp:
+    """Builds the Qt application, the window with its panels, the runner and the controller.
+
+    ``run`` then shows the window and runs the event loop until the window is closed.
+    Building is kept apart from the event loop, so a test can build the whole window on
+    the application it already has and inspect it without blocking. The window owns
+    every object it needs for its lifetime: the panels, the run signals, the runner and
+    the controller are its Qt children, and the controller keeps the theme manager and
+    the dialogs.
+    """
+
+    def __init__(
+        self,
+        service: ScrapeService,
+        exports: ExportService,
+        recipes: RecipeStore,
+        history: HistoryStore,
+    ) -> None:
+        """Create the desktop front end; nothing is built until ``run``.
+
+        Args:
+            service: Runs each job, on the runner's worker thread.
+            exports: Writes the results to files inside the export folder.
+            recipes: Saves and loads recipes.
+            history: Records every ended run.
+        """
+        self._service: Final[ScrapeService] = service
+        self._exports: Final[ExportService] = exports
+        self._recipes: Final[RecipeStore] = recipes
+        self._history: Final[HistoryStore] = history
+
+    def run(self) -> int:
+        """Show the window and run the event loop until the window is closed.
+
+        When the loop ends, any run still going is stopped and its thread waited for.
+
+        Returns:
+            The process exit code the event loop ends with, 0 after a normal close.
+
+        Raises:
+            RuntimeError: If a Qt application of another kind than ``QApplication``
+                already exists, or Qt has no Fusion style.
+        """
+        app = self._application()
+        window, controller = self._build(app)
+        window.show()
+        code = app.exec()
+        # Closing the window already stopped the run; this also covers a loop that ended
+        # another way, so the runner's thread never outlives the window that owns it.
+        controller.shutdown()
+        return code
+
+    @staticmethod
+    def _application() -> QApplication:
+        """The running ``QApplication``, created on first use and reused afterwards.
+
+        Raises:
+            RuntimeError: If a Qt application of another kind already exists.
+        """
+        existing = QApplication.instance()
+        if existing is None:
+            app = QApplication(list(QT_ARGUMENTS))
+            app.setApplicationName(APPLICATION_NAME)
+            app.setApplicationDisplayName(APPLICATION_NAME)
+            return app
+        if not isinstance(existing, QApplication):
+            raise RuntimeError("a Qt application without widgets is already running")
+        return existing
+
+    def _build(self, app: QApplication) -> tuple[MainWindow, WorkspaceController]:
+        """Build the theme, the panels, the window, the runner and the controller.
+
+        Nothing is shown and the event loop is not entered.
+
+        Args:
+            app: The application the theme is applied to.
+
+        Returns:
+            The window, not shown yet, and the controller connecting it, a child of
+            the window.
+
+        Raises:
+            RuntimeError: If Qt has no Fusion style.
+        """
+        theme = ThemeManager(app)
+        url_bar = UrlBar()
+        setup = SetupPanel(SelectorFieldsEditor())
+        preview = PreviewPanel()
+        results = ResultsPanel(preview)
+        log = LogPanel()
+        status = RunStatusBar()
+        window = MainWindow(url_bar, setup, results, log, status)
+        signals = RunSignals(window)
+        runner = ScrapeRunner(self._service, SignalObserver(signals), signals, window)
+        dialogs = UserDialogs(window, self._recipes, self._history)
+        controller = WorkspaceController(
+            window,
+            url_bar,
+            setup,
+            results,
+            preview,
+            log,
+            status,
+            runner,
+            signals,
+            dialogs,
+            self._exports,
+            self._recipes,
+            self._history,
+            theme,
+            window,
+        )
+        return window, controller

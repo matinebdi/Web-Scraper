@@ -20,15 +20,12 @@ from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.job_codec import JobCodec
 from scrapelab.core.storage.recipe_store import RecipeStore
+from scrapelab.ui.app.desktop_app import DesktopApp
 
 DATA_FOLDER: Final[Path] = Path.home() / "scrapelab"
 RECIPES_FOLDER: Final[Path] = DATA_FOLDER / "recipes"
 HISTORY_FILE: Final[Path] = DATA_FOLDER / "history.json"
 EXPORTS_FOLDER: Final[Path] = DATA_FOLDER / "exports"
-EXIT_WINDOW_MISSING: Final[int] = 1
-WINDOW_MISSING_MESSAGE: Final[str] = (
-    "The desktop window is not built yet; run with --headless URL to scrape one page."
-)
 
 
 def main() -> int:
@@ -40,8 +37,8 @@ def main() -> int:
 
     Returns:
         Process exit status: with ``--headless URL`` the code of ``ConsoleApp.run`` (0 only
-        when the run completed); otherwise the desktop window's code, or
-        ``EXIT_WINDOW_MISSING`` while the window is not built.
+        when the run completed); otherwise the exit code of the desktop window's event
+        loop, 0 after the window was closed normally.
     """
     parser = argparse.ArgumentParser(
         prog="scrapelab", description="Scrape a web page politely, with a window or headless."
@@ -68,10 +65,7 @@ def main() -> int:
         history = HistoryStore(HISTORY_FILE)
         if arguments.headless is not None:
             return ConsoleApp(service, ConsoleObserver()).run(arguments.headless)
-        # The desktop branch replaces the next two lines:
-        # return DesktopApp(service, exports, recipes, history).run()
-        print(WINDOW_MISSING_MESSAGE, file=sys.stderr)
-        return EXIT_WINDOW_MISSING
+        return DesktopApp(service, exports, recipes, history).run()
 
 
 if __name__ == "__main__":

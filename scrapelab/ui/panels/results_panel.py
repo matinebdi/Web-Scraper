@@ -272,7 +272,7 @@ class ResultsPanel(QWidget):
         column.setContentsMargins(CARD_PADDING, CARD_PADDING, CARD_PADDING, CARD_PADDING)
         column.setSpacing(CARD_SPACING)
         column.addWidget(chip, 0, Qt.AlignmentFlag.AlignLeft)
-        column.addWidget(self._refusal_label(card, REFUSAL_TITLE, "refusalTitle", "strong"))
+        column.addWidget(self._refusal_label(card, REFUSAL_TITLE, "refusalTitle", "heading"))
         column.addWidget(self._refusal_label(card, REFUSAL_EXPLANATION, "refusalExplanation", "hint"))
         column.addLayout(self._build_refusal_address(card))
         column.addLayout(self._build_refusal_rule(card))
