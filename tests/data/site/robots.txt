@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /private/open.html
+Disallow: /private/
+
+User-agent: archivebot
+Disallow: /listing/

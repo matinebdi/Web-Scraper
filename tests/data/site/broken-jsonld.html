@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Broken structured data</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    name: "Unquoted key",
+    "offers": {"price": "10.00",},
+  </script>
+</head>
+<body>
+  <h1>Broken structured data</h1>
+  <p>The JSON-LD block in the head of this page is not valid JSON.</p>
+</body>
+</html>

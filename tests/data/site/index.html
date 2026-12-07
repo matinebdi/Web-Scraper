@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sample Shop - Home</title>
+  <meta name="description" content="A small offline shop used to test the scrapelab scraper.">
+  <meta name="keywords" content="lamps, tables, cushions">
+  <meta property="og:title" content="Sample Shop">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://shop.example.com/">
+  <meta property="og:image" content="/images/logo.svg">
+  <link rel="canonical" href="/index.html">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    "name": "Brass Desk Lamp",
+    "sku": "LAMP-001",
+    "image": ["/images/lamp.svg", "/images/banner.svg"],
+    "brand": {
+      "@type": "Brand",
+      "name": "Lumen & Co"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "49.90",
+      "priceCurrency": "EUR",
+      "availability": "https://schema.org/InStock"
+    },
+    "review": [
+      {
+        "@type": "Review",
+        "author": {"@type": "Person", "name": "Ana"},
+        "reviewRating": {"@type": "Rating", "ratingValue": 5}
+      },
+      {
+        "@type": "Review",
+        "author": {"@type": "Person", "name": "Ben"},
+        "reviewRating": {"@type": "Rating", "ratingValue": 4}
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header>
+    <img src="/images/logo.svg" alt="Sample Shop logo">
+    <h1>Sample Shop</h1>
+    <nav>
+      <a href="listing/page-1.html">Browse the catalogue</a>
+      <a href="./tables.html">Shipping tables</a>
+      <a href="/js/index.html">Live offers</a>
+      <a href="/private/open.html">Open notice</a>
+      <a href="/private/staff.html">Staff only</a>
+      <a href="/empty.html">Empty page</a>
+      <a href="#about">About us</a>
+    </nav>
+  </header>
+  <main>
+    <h2>Featured</h2>
+    <h3>Lamps</h3>
+    <img src="images/lamp.svg" alt="Brass desk lamp">
+    <p>Our brass desk lamp costs €49.90 and ships from the Café Corner warehouse.</p>
+    <img src="/images/banner.svg">
+    <h2 id="about">About</h2>
+    <h3>Contact</h3>
+    <p>
+      Write to <a href="mailto:shop@example.com">shop@example.com</a>
+      or visit <a href="https://example.com/">our partner site</a>.
+    </p>
+  </main>
+</body>
+</html>

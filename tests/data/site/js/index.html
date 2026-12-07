@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Live offers</title>
+  <style>
+    .spacer { height: 2400px; }
+  </style>
+</head>
+<body>
+  <h1>Live offers</h1>
+  <section id="offers" class="cards"></section>
+  <div class="spacer">Scroll down for more offers.</div>
+  <section id="more-offers" class="cards"></section>
+  <div id="sentinel">End of the page.</div>
+  <script>
+    function addCards(container, prefix, count) {
+      for (var number = 1; number <= count; number += 1) {
+        var card = document.createElement("article");
+        card.className = "card";
+        var title = document.createElement("h2");
+        title.className = "title";
+        title.textContent = prefix + " " + number;
+        var price = document.createElement("span");
+        price.className = "price";
+        price.textContent = "€" + (10 * number) + ".00";
+        card.appendChild(title);
+        card.appendChild(price);
+        container.appendChild(card);
+      }
+    }
+
+    window.setTimeout(function () {
+      addCards(document.getElementById("offers"), "Timed offer", 6);
+    }, 400);
+
+    var observer = new IntersectionObserver(function (entries) {
+      if (entries.some(function (entry) { return entry.isIntersecting; })) {
+        observer.disconnect();
+        addCards(document.getElementById("more-offers"), "Scrolled offer", 3);
+      }
+    });
+    observer.observe(document.getElementById("sentinel"));
+  </script>
+</body>
+</html>
