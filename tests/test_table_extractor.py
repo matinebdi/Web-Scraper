@@ -3,7 +3,7 @@ from typing import Final
 import pytest
 from scrapelab.core.errors import DataLimitError
 from scrapelab.core.extractors.table_extractor import TableExtractor
-from scrapelab.core.limits import MAX_DATASETS
+from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_DATASETS
 from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind
 
 from tests.support.site_pages import SitePages
@@ -67,6 +67,47 @@ class TestTableExtractor:
         )
         table = TableExtractor().extract(PAGES.inline(html))[0]
         assert table.columns == (PAGE_URL_COLUMN, "Name", "Column 2", "Name 2", "page_url 2")
+
+    def test_header_repeating_one_name_is_numbered_in_order(self) -> None:
+        """A name repeated many times becomes ``Name``, ``Name 2``, ... without a gap."""
+        count = MAX_COLUMNS_PER_DATASET - 1
+        header = "<th>Name</th>" * count
+        cells = "<td>x</td>" * count
+        html = f"<table><thead><tr>{header}</tr></thead><tr>{cells}</tr></table>"
+        table = TableExtractor().extract(PAGES.inline(html))[0]
+        expected = ("Name", *(f"Name {number}" for number in range(2, count + 1)))
+        assert table.columns == (PAGE_URL_COLUMN, *expected)
+
+    def test_numbering_skips_names_the_header_already_has(self) -> None:
+        """A written ``Name 2`` is kept, so the second plain ``Name`` becomes ``Name 3``."""
+        html = (
+            "<table><thead><tr><th>Name 2</th><th>Name</th><th>Name</th><th>Name</th></tr>"
+            "</thead><tr><td>a</td><td>b</td><td>c</td><td>d</td></tr></table>"
+        )
+        table = TableExtractor().extract(PAGES.inline(html))[0]
+        assert table.columns == (PAGE_URL_COLUMN, "Name 2", "Name", "Name 3", "Name 4")
+
+    def test_many_tables_of_one_name_are_numbered_in_order(self) -> None:
+        """Tables sharing a caption are numbered like columns, up to the dataset limit."""
+        table = "<table><caption>Rates</caption><tr><td>x</td></tr></table>"
+        page = PAGES.inline(table * MAX_DATASETS)
+        names = [dataset.name for dataset in TableExtractor().extract(page)]
+        assert names == ["Rates", *(f"Rates {number}" for number in range(2, MAX_DATASETS + 1))]
+
+    def test_column_limit_is_reached_with_page_url(self) -> None:
+        """``MAX_COLUMNS_PER_DATASET - 1`` table columns plus ``page_url`` fit exactly."""
+        cells = "<td>x</td>" * (MAX_COLUMNS_PER_DATASET - 1)
+        table = TableExtractor().extract(PAGES.inline(f"<table><tr>{cells}</tr></table>"))[0]
+        assert len(table.columns) == MAX_COLUMNS_PER_DATASET
+
+    @pytest.mark.parametrize("with_header", [True, False])
+    def test_table_wider_than_the_column_limit_raises(self, with_header: bool) -> None:
+        """One column more than fits is refused with ``DataLimitError``, header or not."""
+        width = MAX_COLUMNS_PER_DATASET
+        header = f"<tr>{'<th>h</th>' * width}</tr>" if with_header else ""
+        html = f"<table>{header}<tr>{'<td>x</td>' * width}</tr></table>"
+        with pytest.raises(DataLimitError, match=str(MAX_COLUMNS_PER_DATASET)):
+            TableExtractor().extract(PAGES.inline(html))
 
     def test_long_rows_are_cut_to_the_header_width(self) -> None:
         """Cells past the last header cell are dropped."""

@@ -1,6 +1,5 @@
 import threading
 import time
-from collections.abc import Iterator
 from typing import Final
 
 import pytest
@@ -12,7 +11,7 @@ from scrapelab.core.crawl.crawl_plan import CrawlPlan
 from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.errors import BrowserError
-from scrapelab.core.limits import MAX_PAGES, MIN_DELAY_SECONDS
+from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_PAGES, MIN_DELAY_SECONDS
 from scrapelab.core.models import (
     DatasetKind,
     ExtractMode,
@@ -51,17 +50,11 @@ PROMPT_STOP_SECONDS: Final[float] = 5.0
 LOOP_PAGE_A: Final[str] = '<html><body><h1>A</h1><a class="next" href="b.html">B</a></body></html>'
 LOOP_PAGE_B: Final[str] = '<html><body><h1>B</h1><a class="next" href="a.html">A</a></body></html>'
 SINGLE_PAGE: Final[str] = "<html><body><h1>Only page</h1></body></html>"
-
-
-@pytest.fixture
-def http_session() -> Iterator[requests.Session]:
-    """Hand a test a real HTTP session and close it afterwards.
-
-    Yields:
-        A new ``requests.Session``.
-    """
-    with requests.Session() as session:
-        yield session
+STAFF_PATH: Final[str] = "/private/staff.html"
+TRAIL_TO_PRIVATE: Final[str] = "/trail/to-private.html"
+TRAIL_TO_REDIRECT: Final[str] = "/trail/to-redirect.html"
+WIDE_TABLE_COLUMNS: Final[int] = MAX_COLUMNS_PER_DATASET // 2 + 1
+LONG_TRICKLE_SECONDS: Final[float] = 10.0
 
 
 class FakeSourcePlanner(JobPlanner):
@@ -81,17 +74,18 @@ class FakeSourcePlanner(JobPlanner):
         super().__init__(session, FakeDriverFactory(None))
         self._given_source = source
 
-    def plan(self, job: ScrapeJob, observer: CrawlObserver) -> CrawlPlan:
+    def plan(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan:
         """Build the real plan, then replace its page source.
 
         Args:
             job: What the test asks for.
             observer: Receives the preview pictures of a browser run.
+            cancel: The run's stop request.
 
         Returns:
             The real plan with the given page source.
         """
-        real = super().plan(job, observer)
+        real = super().plan(job, observer, cancel)
         return CrawlPlan(real.robots, self._given_source, real.extractors, real.paginator)
 
 
@@ -357,6 +351,130 @@ class TestScrapeService:
         assert result.status is RunStatus.COMPLETED
         assert result.pages_scraped == 2
         assert len(source.fetched_urls) == 2
+
+    def test_disallowed_later_page_is_blocked_and_keeps_earlier_data(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """Page 2 in the forbidden folder ends ``BLOCKED`` after page 1; page 2 is never asked."""
+        observer = RecordingObserver()
+        job = self._auto_job(sample_site.url(TRAIL_TO_PRIVATE), next_page="a.next")
+        result = self._run(http_session, job, observer)
+        assert result.status is RunStatus.BLOCKED
+        assert result.pages_scraped == 1
+        assert "Headings" in {dataset.name for dataset in result.datasets}
+        assert [verdict.allowed for verdict in observer.verdicts] == [True, False]
+        assert observer.verdicts[-1].url == sample_site.url(STAFF_PATH)
+        assert sample_site.hits == (ROBOTS_PATH, TRAIL_TO_PRIVATE)
+        assert observer.entries[-1].level is LogLevel.WARNING
+
+    def test_later_page_redirecting_into_a_disallowed_path_is_blocked(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """Page 2 is allowed but redirects into ``/private/``: ``BLOCKED``, staff page unasked."""
+        observer = RecordingObserver()
+        job = self._auto_job(sample_site.url(TRAIL_TO_REDIRECT), next_page="a.next")
+        result = self._run(http_session, job, observer)
+        assert result.status is RunStatus.BLOCKED
+        assert result.pages_scraped == 1
+        assert "Headings" in {dataset.name for dataset in result.datasets}
+        assert [verdict.allowed for verdict in observer.verdicts] == [True, True, False]
+        assert observer.verdicts[-1].url == sample_site.url(STAFF_PATH)
+        assert observer.verdicts[-1].rule == "User-agent: *\nDisallow: /private/"
+        assert "redirects to" in result.message
+        assert sample_site.hits == (ROBOTS_PATH, TRAIL_TO_REDIRECT, "/redirect/private")
+        assert STAFF_PATH not in sample_site.hits
+
+    def test_first_page_redirecting_into_a_disallowed_path_is_blocked(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A start address that redirects into ``/private/`` ends ``BLOCKED`` with nothing read."""
+        observer = RecordingObserver()
+        job = self._auto_job(sample_site.url("/redirect/private"))
+        result = self._run(http_session, job, observer)
+        assert result.status is RunStatus.BLOCKED
+        assert result.pages_scraped == 0
+        assert result.datasets == ()
+        assert not observer.verdicts[-1].allowed
+        assert sample_site.hits == (ROBOTS_PATH, "/redirect/private")
+
+    @pytest.mark.parametrize(
+        "path", ["/listing/../private/staff.html", "/listing/%2e%2e/private/staff.html"]
+    )
+    def test_dot_segments_into_the_disallowed_folder_are_blocked_unrequested(
+        self, sample_site: SampleSite, http_session: requests.Session, path: str
+    ) -> None:
+        """An address that reaches ``/private/`` through ``..`` is checked as what it reaches."""
+        observer = RecordingObserver()
+        result = self._run(http_session, self._auto_job(sample_site.url(path)), observer)
+        assert result.status is RunStatus.BLOCKED
+        assert observer.verdicts[0].url == sample_site.url(STAFF_PATH)
+        assert sample_site.hits == (ROBOTS_PATH,)
+
+    def test_redirect_to_another_port_fails_unrequested(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A first page that redirects to the same host on another port fails before the hop."""
+        observer = RecordingObserver()
+        url = sample_site.url("/redirect/other-port")
+        result = self._run(http_session, self._auto_job(url), observer)
+        assert result.status is RunStatus.FAILED
+        assert "this run may only use" in result.message
+        assert sample_site.hits == (ROBOTS_PATH, "/redirect/other-port")
+
+    def test_merge_past_the_column_limit_fails_and_keeps_earlier_pages(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A page whose table would widen the merged table past the limit ends ``FAILED``."""
+        first = sample_site.url("/wide-1.html")
+        second = sample_site.url("/wide-2.html")
+        source = FakePageSource(
+            {first: self._wide_page("a", "wide-2.html"), second: self._wide_page("b", "")}
+        )
+        observer = RecordingObserver()
+        job = self._auto_job(first, next_page="a.next")
+        result = self._run_fake(http_session, source, job, observer)
+        assert result.status is RunStatus.FAILED
+        assert result.pages_scraped == 1
+        assert str(MAX_COLUMNS_PER_DATASET) in result.message
+        wide = [dataset for dataset in result.datasets if dataset.name == "wide"]
+        assert len(wide) == 1
+        assert len(wide[0].columns) == WIDE_TABLE_COLUMNS + 1
+        assert len(wide[0].rows) == 1
+        assert source.fetched_urls == (first, second)
+        assert observer.entries[-1].level is LogLevel.ERROR
+
+    def test_stop_during_a_slow_download_cancels_promptly(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A stop while a page trickles in ends the run ``CANCELLED`` long before the body ends."""
+        sample_site.set_trickle_seconds(LONG_TRICKLE_SECONDS)
+        cancel = CancelFlag()
+        timer = threading.Timer(CANCEL_AFTER_SECONDS, cancel.cancel)
+        observer = RecordingObserver()
+        started = time.monotonic()
+        timer.start()
+        try:
+            result = self._run(
+                http_session, self._auto_job(sample_site.url("/trickle")), observer, cancel
+            )
+        finally:
+            timer.cancel()
+        assert time.monotonic() - started < PROMPT_STOP_SECONDS
+        assert result.status is RunStatus.CANCELLED
+        assert result.pages_scraped == 0
+        assert sample_site.hits == (ROBOTS_PATH, "/trickle")
+        assert observer.entries[-1].level is LogLevel.WARNING
+
+    def _wide_page(self, prefix: str, next_link: str) -> str:
+        """A page with one table named ``wide`` of ``WIDE_TABLE_COLUMNS`` named columns."""
+        names = range(WIDE_TABLE_COLUMNS)
+        header = "".join(f"<th>{prefix}{index}</th>" for index in names)
+        cells = "".join(f"<td>{index}</td>" for index in names)
+        link = f'<a class="next" href="{next_link}">Next</a>' if next_link else ""
+        return (
+            f'<html><body><table id="wide"><tr>{header}</tr><tr>{cells}</tr></table>'
+            f"{link}</body></html>"
+        )
 
     def _run(
         self,

@@ -4,7 +4,7 @@ import pytest
 from scrapelab.core.crawl.dataset_merger import DatasetMerger
 from scrapelab.core.errors import DataLimitError
 from scrapelab.core.extractors.selector_extractor import SelectorExtractor
-from scrapelab.core.limits import MAX_DATASETS, MAX_ROWS_PER_DATASET
+from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_DATASETS, MAX_ROWS_PER_DATASET
 from scrapelab.core.models import PAGE_URL_COLUMN, Dataset, DatasetKind, FieldSpec
 
 from tests.support.site_pages import SitePages
@@ -26,6 +26,12 @@ class TestDatasetMerger:
         """A ``Links`` dataset with ``count`` rows found on one page."""
         rows = tuple((page_url, f"t{index}", f"u{index}") for index in range(count))
         return Dataset("Links", DatasetKind.LINKS, (PAGE_URL_COLUMN, "text", "url"), rows)
+
+    def _wide(self, prefix: str, width: int) -> Dataset:
+        """A one-row table dataset named ``Wide`` with ``width`` columns named by ``prefix``."""
+        columns = tuple(f"{prefix}{index}" for index in range(width))
+        row = (PAGE_ONE, *("x" for _ in columns))
+        return Dataset("Wide", DatasetKind.TABLE, (PAGE_URL_COLUMN, *columns), (row,))
 
     def _table(self, name: str, rows: int = 1) -> Dataset:
         """A one-column table dataset."""
@@ -91,8 +97,33 @@ class TestDatasetMerger:
         assert len(merger.merged()) == MAX_DATASETS
         assert merger.row_count == MAX_DATASETS
 
+    def test_columns_united_past_the_limit_raise_and_keep_earlier_data(self) -> None:
+        """Two pages whose columns together pass ``MAX_COLUMNS_PER_DATASET`` add nothing more."""
+        half = MAX_COLUMNS_PER_DATASET // 2
+        merger = DatasetMerger()
+        merger.add((self._wide("a", half),))
+        with pytest.raises(DataLimitError, match=str(MAX_COLUMNS_PER_DATASET)):
+            merger.add((self._table("Fine"), self._wide("b", half)))
+        (wide,) = merger.merged()
+        assert len(wide.columns) == half + 1
+        assert merger.row_count == 1
+
+    def test_columns_united_up_to_the_limit_are_accepted(self) -> None:
+        """Exactly ``MAX_COLUMNS_PER_DATASET`` united columns, ``page_url`` included, fit."""
+        half = (MAX_COLUMNS_PER_DATASET - 1) // 2
+        rest = MAX_COLUMNS_PER_DATASET - 1 - half
+        merger = DatasetMerger()
+        merger.add((self._wide("a", half),))
+        merger.add((self._wide("b", rest),))
+        (wide,) = merger.merged()
+        assert len(wide.columns) == MAX_COLUMNS_PER_DATASET
+
     def test_same_name_of_another_kind_is_refused(self) -> None:
-        """A name keeps the kind it was first seen with."""
+        """A name keeps the kind it was first seen with; a clash is a ``ValueError``.
+
+        It is not a ``ScraperError``: the extractors keep their names apart, so a clash
+        is a programming error and must not end a run quietly as ``FAILED``.
+        """
         merger = DatasetMerger()
         merger.add((self._table("Links"),))
         with pytest.raises(ValueError, match="TABLE"):

@@ -4,6 +4,7 @@ from typing import Final
 
 import requests
 
+from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.crawl_observer import CrawlObserver
 from scrapelab.core.crawl.crawl_plan import CrawlPlan
 from scrapelab.core.errors import ExtractionError
@@ -65,6 +66,10 @@ class JobPlanner:
     The next page is found by a ``NoPaginator`` when ``next_page`` is empty, by a
     ``UrlPatternPaginator`` when it contains ``{page}``, and by a ``NextLinkPaginator``
     otherwise.
+
+    The page source gets the run's robots gate, so it can ask about every redirect or the
+    address a browser page ended on, and the run's ``CancelFlag``, so Stop also ends a
+    download or a page load that is under way.
     """
 
     def __init__(self, session: requests.Session, driver_factory: DriverFactory) -> None:
@@ -78,12 +83,13 @@ class JobPlanner:
         self._session: Final[requests.Session] = session
         self._driver_factory: Final[DriverFactory] = driver_factory
 
-    def plan(self, job: ScrapeJob, observer: CrawlObserver) -> CrawlPlan:
+    def plan(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan:
         """Build the objects for one run of a job; nothing is requested yet.
 
         Args:
             job: What the user asked for.
             observer: Receives the preview pictures of a browser run.
+            cancel: The run's stop request, handed to the page source.
 
         Returns:
             The run's robots gate, unopened page source, extractors and paginator.
@@ -99,7 +105,7 @@ class JobPlanner:
         robots = RobotsGate(self._session, policy, RobotsRuleFinder())
         extractors = self._extractors(job)
         paginator = self._paginator(job.next_page, policy)
-        source = self._source(job, policy, observer)
+        source = self._source(job, policy, robots, observer, cancel)
         return CrawlPlan(robots=robots, source=source, extractors=extractors, paginator=paginator)
 
     def _extractors(self, job: ScrapeJob) -> tuple[Extractor, ...]:
@@ -141,9 +147,16 @@ class JobPlanner:
             message = f"the next-page pattern {pattern!r} cannot be used: {error}"
             raise ExtractionError(message) from error
 
-    def _source(self, job: ScrapeJob, policy: UrlPolicy, observer: CrawlObserver) -> PageSource:
+    def _source(
+        self,
+        job: ScrapeJob,
+        policy: UrlPolicy,
+        robots: RobotsGate,
+        observer: CrawlObserver,
+        cancel: CancelFlag,
+    ) -> PageSource:
         """Create the page source for the job's fetch mode, not opened yet."""
         if job.fetch_mode is FetchMode.HTTP:
-            return HttpPageSource(self._session, policy)
+            return HttpPageSource(self._session, policy, robots, cancel)
         recorder = FrameRecorder(observer, self._highlight_selectors(job))
-        return BrowserPageSource(self._driver_factory, policy, recorder)
+        return BrowserPageSource(self._driver_factory, policy, robots, recorder, cancel)

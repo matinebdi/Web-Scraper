@@ -6,7 +6,12 @@ from typing import Final
 
 import requests
 
-from scrapelab.core.crawl.console_app import ConsoleApp
+from scrapelab.core.crawl.console_app import (
+    CONSOLE_PAGES,
+    EXIT_BAD_INPUT,
+    NO_NEXT_PAGE,
+    ConsoleApp,
+)
 from scrapelab.core.crawl.console_observer import ConsoleObserver
 from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
@@ -35,18 +40,48 @@ def main() -> int:
     exports live under ``DATA_FOLDER`` in the user's home folder; nothing is written there
     until a recipe, a run record or an export is saved.
 
+    ``--max-pages N`` and ``--next SELECTOR_OR_PATTERN`` shape a console run: how many
+    pages it may scrape, and how the next page is found (a value containing ``{page}`` is
+    an address pattern, anything else a CSS selector of the next-page link). Both need
+    ``--headless``.
+
     Returns:
         Process exit status: with ``--headless URL`` the code of ``ConsoleApp.run`` (0 only
-        when the run completed); otherwise the exit code of the desktop window's event
-        loop, 0 after the window was closed normally.
+        when the run completed); ``EXIT_BAD_INPUT`` (2) when ``--max-pages`` is not a
+        whole number or ``--max-pages`` or ``--next`` is given without ``--headless``, as
+        for any other command line argparse cannot read; otherwise the exit code of the
+        desktop window's event loop, 0 after the window was closed normally.
     """
     parser = argparse.ArgumentParser(
         prog="scrapelab", description="Scrape a web page politely, with a window or headless."
     )
     parser.add_argument(
-        "--headless", metavar="URL", help="scrape one page in the console instead of the window"
+        "--headless", metavar="URL", help="scrape in the console instead of the window"
+    )
+    parser.add_argument(
+        "--max-pages",
+        metavar="N",
+        help=f"with --headless: most pages to scrape (default {CONSOLE_PAGES})",
+    )
+    parser.add_argument(
+        "--next",
+        metavar="SELECTOR_OR_PATTERN",
+        help="with --headless: CSS selector of the next-page link, or an address with {page}",
     )
     arguments = parser.parse_args()
+    shaping = arguments.max_pages is not None or arguments.next is not None
+    if arguments.headless is None and shaping:
+        print("error: --max-pages and --next need --headless URL", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    max_pages = CONSOLE_PAGES
+    if arguments.max_pages is not None:
+        try:
+            max_pages = int(arguments.max_pages)
+        except ValueError:
+            message = f"error: --max-pages needs a whole number, got {arguments.max_pages!r}"
+            print(message, file=sys.stderr)
+            return EXIT_BAD_INPUT
+    next_page = NO_NEXT_PAGE if arguments.next is None else arguments.next
     if isinstance(sys.stdout, io.TextIOWrapper):
         # Page text can hold characters the console's code page cannot show.
         sys.stdout.reconfigure(errors="replace")
@@ -64,7 +99,8 @@ def main() -> int:
         recipes = RecipeStore(RECIPES_FOLDER, JobCodec())
         history = HistoryStore(HISTORY_FILE)
         if arguments.headless is not None:
-            return ConsoleApp(service, ConsoleObserver()).run(arguments.headless)
+            console = ConsoleApp(service, ConsoleObserver())
+            return console.run(arguments.headless, max_pages, next_page)
         return DesktopApp(service, exports, recipes, history).run()
 
 

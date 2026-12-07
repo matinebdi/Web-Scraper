@@ -189,17 +189,6 @@ class RunRecorder(QObject):
 
 
 @pytest.fixture
-def http_session() -> Iterator[requests.Session]:
-    """Hand a test a real HTTP session and close it afterwards.
-
-    Yields:
-        A new ``requests.Session``.
-    """
-    with requests.Session() as session:
-        yield session
-
-
-@pytest.fixture
 def signals(qtbot: QtBot) -> RunSignals:
     """Hand a test a new set of run signals.
 

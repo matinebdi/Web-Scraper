@@ -1,39 +1,32 @@
 import io
-from collections.abc import Iterator
 from typing import Final
 
 import pytest
 import requests
 
 from scrapelab.core.crawl.console_app import (
+    CONSOLE_PAGES,
     EXIT_BAD_INPUT,
     EXIT_BLOCKED,
     EXIT_COMPLETED,
     EXIT_FAILED,
+    EXIT_PAGE_LIMIT,
+    NO_NEXT_PAGE,
     ConsoleApp,
 )
 from scrapelab.core.crawl.console_observer import ConsoleObserver
 from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
+from scrapelab.core.limits import MAX_PAGES
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
 from tests.support.sample_site import SampleSite
 
 ROBOTS_PATH: Final[str] = "/robots.txt"
-
-
-@pytest.fixture
-def http_session() -> Iterator[requests.Session]:
-    """Hand a test a real HTTP session and close it afterwards.
-
-    Yields:
-        A new ``requests.Session``.
-    """
-    with requests.Session() as session:
-        yield session
+FIRST_LISTING_PATH: Final[str] = "/listing/page-1.html"
 
 
 class TestConsoleApp:
-    """Behaviour of ConsoleApp: a one-page run printed for the console."""
+    """Behaviour of ConsoleApp: a run printed for the console, one page unless asked."""
 
     def test_home_page_prints_verdict_page_and_datasets(
         self, sample_site: SampleSite, http_session: requests.Session
@@ -88,7 +81,69 @@ class TestConsoleApp:
         assert code == EXIT_BAD_INPUT
         assert output == "Cannot scrape '   ': the address is empty\n"
 
-    def _run(self, session: requests.Session, url: str) -> tuple[int, str]:
+    def test_defaults_scrape_one_page_without_a_next_page(self) -> None:
+        """Unless asked otherwise a console run is one page with no next-page setting."""
+        assert CONSOLE_PAGES == 1
+        assert NO_NEXT_PAGE == ""
+
+    def test_next_link_runs_several_pages(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """Two pages by next link stop at the page limit, with code 5 and both pages printed."""
+        url = sample_site.url(FIRST_LISTING_PATH)
+        code, output = self._run(http_session, url, 2, "a.next")
+        assert code == EXIT_PAGE_LIMIT
+        assert f"Page 1 scraped: {url}" in output
+        assert "Page 2 scraped: " in output
+        assert "Result: PAGE_LIMIT - " in output
+        assert sample_site.hits == (ROBOTS_PATH, FIRST_LISTING_PATH, "/listing/page-2.html")
+
+    @pytest.mark.parametrize("max_pages", [0, -1, MAX_PAGES + 1])
+    def test_page_count_out_of_range_is_bad_input(
+        self, sample_site: SampleSite, http_session: requests.Session, max_pages: int
+    ) -> None:
+        """A page count outside 1 to ``MAX_PAGES`` is refused before anything is requested."""
+        code, output = self._run(http_session, sample_site.url(FIRST_LISTING_PATH), max_pages)
+        assert code == EXIT_BAD_INPUT
+        assert "page count" in output
+        assert sample_site.hits == ()
+
+    @pytest.mark.parametrize(
+        ("next_page", "reason"),
+        [
+            ("   ", "blank"),
+            ("a.next[[", "not valid CSS"),
+            ("https://other.example.org/page-{page}.html", "may only visit"),
+            ("SITE/listing/page-1.html#{page}", "does not change the address"),
+            ("SITE/listing/page-{page}-{page}.html", "exactly once"),
+        ],
+    )
+    def test_unusable_next_page_is_bad_input(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        next_page: str,
+        reason: str,
+    ) -> None:
+        """A next-page value the run could not use is refused before anything is requested.
+
+        ``SITE`` in a value stands for the sample site's root address.
+        """
+        url = sample_site.url(FIRST_LISTING_PATH)
+        site_root = sample_site.url("/").removesuffix("/")
+        code, output = self._run(http_session, url, 2, next_page.replace("SITE", site_root))
+        assert code == EXIT_BAD_INPUT
+        assert reason in output
+        assert "Traceback" not in output
+        assert sample_site.hits == ()
+
+    def _run(
+        self,
+        session: requests.Session,
+        url: str,
+        max_pages: int = CONSOLE_PAGES,
+        next_page: str = NO_NEXT_PAGE,
+    ) -> tuple[int, str]:
         """Run the console app on one address and collect what it printed.
 
         Returns:
@@ -97,4 +152,4 @@ class TestConsoleApp:
         stream = io.StringIO()
         service = ScrapeService(JobPlanner(session, ChromeDriverFactory()))
         app = ConsoleApp(service, ConsoleObserver(stream), stream)
-        return app.run(url), stream.getvalue()
+        return app.run(url, max_pages, next_page), stream.getvalue()

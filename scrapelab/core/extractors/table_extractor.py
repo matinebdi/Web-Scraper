@@ -10,7 +10,7 @@ from scrapelab.core.extractors.json_ld_extractor import JSON_LD_DATASET_NAME
 from scrapelab.core.extractors.link_extractor import LINKS_DATASET_NAME
 from scrapelab.core.extractors.metadata_extractor import METADATA_DATASET_NAME
 from scrapelab.core.extractors.selector_extractor import RECORDS_DATASET_NAME
-from scrapelab.core.limits import MAX_DATASETS
+from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_DATASETS
 from scrapelab.core.models import PAGE_URL_COLUMN, Dataset, DatasetKind, FetchedPage
 
 RESERVED_DATASET_NAMES: Final[frozenset[str]] = frozenset(
@@ -36,6 +36,7 @@ TABLE_DEPTH_XPATH: Final[str] = "count(ancestor-or-self::table)"
 OWN_TEXT_XPATH: Final[str] = ".//text()[count(ancestor::table) = $depth]"
 UNNAMED_TABLE: Final[str] = "Table {number}"
 UNNAMED_COLUMN: Final[str] = "Column {number}"
+FIRST_SUFFIX: Final[int] = 2
 
 
 class TableExtractor(Extractor):
@@ -50,7 +51,13 @@ class TableExtractor(Extractor):
     cells; without one the columns are ``Column 1`` to ``Column n``, n being the widest
     row. A blank header cell becomes ``Column i``, and repeated names (``page_url``
     included) get a number. Every row is padded with empty cells or cut to the header's
-    width; rows without cells are dropped, and so is a table with no data row.
+    width; rows without cells are dropped, and so is a table with no data row. A table
+    whose dataset would have more than ``MAX_COLUMNS_PER_DATASET`` columns, ``page_url``
+    included, is refused with ``DataLimitError``.
+
+    Making names unique takes time in proportion to the number of names: each repeated
+    name remembers the next number to try, so a header that repeats one name many times
+    is not searched again from `` 2`` for every copy.
 
     A table inside a cell of another table is its own dataset; its text is left out of
     the outer cell, and its rows never become rows of the outer table. ``colspan`` and
@@ -70,18 +77,19 @@ class TableExtractor(Extractor):
         Raises:
             ExtractionError: If the page cannot be parsed.
             DataLimitError: If the page has more than ``MAX_DATASETS`` tables with data,
-                or a table has more than ``MAX_ROWS_PER_DATASET`` rows.
+                or a table has more than ``MAX_ROWS_PER_DATASET`` rows or would give a
+                dataset of more than ``MAX_COLUMNS_PER_DATASET`` columns.
         """
         datasets: list[Dataset] = []
         used_names: set[str] = set(RESERVED_DATASET_NAMES)
+        next_suffixes: dict[str, int] = {}
         for number, table in enumerate(self._parse(page).xpath(TABLE_XPATH), start=1):
             header, body = self._split_rows(table)
             if not body:
                 continue
             if len(datasets) >= MAX_DATASETS:
                 raise DataLimitError(f"{page.url} has more than {MAX_DATASETS} tables")
-            name = self._unique(self._table_name(table, number), used_names)
-            used_names.add(name)
+            name = self._unique(self._table_name(table, number), used_names, next_suffixes)
             datasets.append(self._table_dataset(page, name, header, body))
         return tuple(datasets)
 
@@ -121,9 +129,13 @@ class TableExtractor(Extractor):
         """Build the dataset of one table, fitting every row to the header's width.
 
         Raises:
-            DataLimitError: If the table has more than ``MAX_ROWS_PER_DATASET`` rows.
+            DataLimitError: If the table has more than ``MAX_ROWS_PER_DATASET`` rows, or
+                its dataset would have more than ``MAX_COLUMNS_PER_DATASET`` columns.
         """
         width = len(header) if header else max(len(row) for row in body)
+        if width + 1 > MAX_COLUMNS_PER_DATASET:
+            message = f"table {name!r} on {page.url} has {width} columns; with page_url"
+            raise DataLimitError(f"{message} that is more than {MAX_COLUMNS_PER_DATASET}")
         columns = self._column_names(header or [], width)
         rows: list[tuple[str, ...]] = []
         for cells in body:
@@ -134,20 +146,29 @@ class TableExtractor(Extractor):
     def _column_names(self, header: list[str], width: int) -> tuple[str, ...]:
         """Unique, non-blank column names for ``width`` columns, ``page_url`` excluded."""
         used: set[str] = {PAGE_URL_COLUMN}
+        next_suffixes: dict[str, int] = {}
         names: list[str] = []
         for index in range(width):
             given = header[index] if index < len(header) else ""
-            name = self._unique(given or UNNAMED_COLUMN.format(number=index + 1), used)
-            used.add(name)
-            names.append(name)
+            base = given or UNNAMED_COLUMN.format(number=index + 1)
+            names.append(self._unique(base, used, next_suffixes))
         return tuple(names)
 
-    def _unique(self, base: str, used: set[str]) -> str:
-        """``base`` itself when it is free, else ``base 2``, ``base 3``, ... whichever is free."""
+    def _unique(self, base: str, used: set[str], next_suffixes: dict[str, int]) -> str:
+        """Claim ``base`` when it is free, else the first free ``base 2``, ``base 3``, ...
+
+        The chosen name is added to ``used``. ``next_suffixes`` remembers, per base, the
+        number after the last one handed out, so a base repeated n times costs about n
+        look-ups in all instead of n squared.
+        """
         if base not in used:
+            used.add(base)
             return base
-        for suffix in range(2, len(used) + 3):
+        first = next_suffixes.get(base, FIRST_SUFFIX)
+        for suffix in range(first, first + len(used) + 1):
             candidate = f"{base} {suffix}"
             if candidate not in used:
+                used.add(candidate)
+                next_suffixes[base] = suffix + 1
                 return candidate
         raise AssertionError(f"no free name for {base!r} among {len(used)} names")

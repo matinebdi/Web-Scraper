@@ -8,7 +8,13 @@ from scrapelab.core.crawl.crawl_observer import CrawlObserver
 from scrapelab.core.crawl.crawl_plan import CrawlPlan
 from scrapelab.core.crawl.dataset_merger import DatasetMerger
 from scrapelab.core.crawl.job_planner import JobPlanner
-from scrapelab.core.errors import FetchError, RobotsUnavailableError, ScraperError
+from scrapelab.core.errors import (
+    FetchError,
+    RobotsDisallowedError,
+    RobotsUnavailableError,
+    RunCancelledError,
+    ScraperError,
+)
 from scrapelab.core.models import (
     Dataset,
     FetchedPage,
@@ -48,15 +54,21 @@ class ScrapeService:
       run; or a page after the first cannot be downloaded (``FetchError``), which is how a
       ``{page}`` pattern normally ends, and is logged as a warning.
     - ``PAGE_LIMIT``: ``max_pages`` pages were scraped and a next page exists.
-    - ``CANCELLED``: the flag was raised before a page or during the delay.
-    - ``BLOCKED``: robots.txt refuses the next address, which is then never requested.
+    - ``CANCELLED``: the flag was raised before a page or during the delay, or while a
+      page was being downloaded or loaded (``RunCancelledError`` from the page source).
+    - ``BLOCKED``: robots.txt refuses the next address, which is then never requested; or
+      a redirect leads to an address robots.txt refuses (``RobotsDisallowedError`` from
+      the page source), which is then never read. Either way the verdict goes to
+      ``CrawlObserver.robots_checked``, on the first page as on any later one.
     - ``FAILED``: the job cannot be planned, the source cannot be opened, robots.txt cannot
-      be read, or any project error (``ScraperError``) happens on the first page; or on a
-      later page any project error other than ``FetchError``.
+      be read, or any other project error (``ScraperError``) happens on the first page; or
+      on a later page any project error other than those above and ``FetchError``.
 
     Whatever the ending, the datasets merged so far are kept in the result, the source is
-    closed, and one log line at ``INFO``, ``WARNING`` or ``ERROR`` says how it ended.
-    Errors that are not ``ScraperError`` are programming errors and are not caught.
+    closed, and one log line at ``INFO``, ``WARNING`` or ``ERROR`` says how it ended. One
+    ``DatasetMerger`` is created per run, and the run's ``CancelFlag`` is handed to the
+    planner so the page source can notice Stop as well. Errors that are not
+    ``ScraperError`` are programming errors and are not caught.
     """
 
     def __init__(self, planner: JobPlanner) -> None:
@@ -74,7 +86,8 @@ class ScrapeService:
             job: What the user asked for.
             observer: Receives the log lines, progress, robots verdicts, preview pictures
                 and scraped pages while the run goes on.
-            cancel: Ends the run before the next page, or during the delay, once raised.
+            cancel: Ends the run before the next page, during the delay, or during a
+                download or page load, once raised.
 
         Returns:
             How the run ended, with everything extracted until then. A failure is
@@ -85,7 +98,7 @@ class ScrapeService:
         message = f"Starting at {job.start_url}, at most {self._pages(job.max_pages)}."
         self._log(observer, LogLevel.INFO, message)
         try:
-            plan = self._planner.plan(job, observer)
+            plan = self._planner.plan(job, observer, cancel)
         except ScraperError as error:
             ending = (RunStatus.FAILED, self._sentence(f"The run could not start: {error}"), 0)
         else:
@@ -154,7 +167,7 @@ class ScrapeService:
                 scraped = page_number
                 next_url = plan.paginator.next_url(page)
             except ScraperError as error:
-                return self._failure(error, page_number, scraped, observer)
+                return self._failure(error, page_number, scraped, observer, merger)
             visited.update((verdict.url, page.url))
             if next_url is None or next_url in visited:
                 return RunStatus.COMPLETED, self._completed_message(scraped, merger), scraped
@@ -194,14 +207,26 @@ class ScrapeService:
         return page
 
     def _failure(
-        self, error: ScraperError, page_number: int, scraped: int, observer: CrawlObserver
+        self,
+        error: ScraperError,
+        page_number: int,
+        scraped: int,
+        observer: CrawlObserver,
+        merger: DatasetMerger,
     ) -> tuple[RunStatus, str, int]:
         """Decide how an error on one page ends the run.
 
         Returns:
-            ``COMPLETED`` when a page after the first could not be downloaded, which ends
-            the listing there; ``FAILED`` for every other error.
+            ``BLOCKED`` when a redirect led to an address robots.txt refuses, whose verdict
+            is reported first; ``CANCELLED`` when the user stopped the run during a
+            download or a page load; ``COMPLETED`` when a page after the first could not
+            be downloaded, which ends the listing there; ``FAILED`` for every other error.
         """
+        if isinstance(error, RobotsDisallowedError):
+            observer.robots_checked(error.verdict)
+            return RunStatus.BLOCKED, self._redirect_blocked_message(page_number, error), scraped
+        if isinstance(error, RunCancelledError):
+            return RunStatus.CANCELLED, self._cancelled_message(scraped, merger), scraped
         if page_number > 1 and isinstance(error, FetchError):
             warning = f"Page {page_number} could not be downloaded, so the listing ends there"
             self._log(observer, LogLevel.WARNING, self._sentence(f"{warning}: {error}"))
@@ -237,6 +262,15 @@ class ScrapeService:
         """The message for an address robots.txt refuses, naming the address and the rule."""
         rule = verdict.rule.replace("\n", RULE_LINE_SEPARATOR) or "no rule was shown"
         return f"The site's robots.txt does not allow {verdict.url} to be scraped ({rule})."
+
+    def _redirect_blocked_message(self, page_number: int, error: RobotsDisallowedError) -> str:
+        """The message for a redirect into an address robots.txt refuses."""
+        verdict = error.verdict
+        rule = verdict.rule.replace("\n", RULE_LINE_SEPARATOR) or "no rule was shown"
+        return (
+            f"Page {page_number} redirects to {verdict.url}, which the site's robots.txt "
+            f"does not allow to be scraped ({rule})."
+        )
 
     def _log(self, observer: CrawlObserver, level: LogLevel, message: str) -> None:
         """Send one line to the activity log, stamped with the local time."""

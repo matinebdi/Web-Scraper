@@ -1,11 +1,16 @@
-from collections.abc import Iterator
 from typing import Final
 
 import pytest
 import requests
 
+from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.job_planner import JobPlanner
-from scrapelab.core.errors import ExtractionError, UrlNotAllowedError
+from scrapelab.core.errors import (
+    ExtractionError,
+    RobotsDisallowedError,
+    RunCancelledError,
+    UrlNotAllowedError,
+)
 from scrapelab.core.extractors.heading_extractor import HeadingExtractor
 from scrapelab.core.extractors.image_extractor import ImageExtractor
 from scrapelab.core.extractors.json_ld_extractor import JsonLdExtractor
@@ -39,17 +44,6 @@ TITLE_FIELD: Final[FieldSpec] = FieldSpec("title", "h2.title", "")
 OUTLINE_SCRIPT_MARK: Final[str] = "querySelectorAll"
 AT_BOTTOM_SCRIPT_MARK: Final[str] = "scrollHeight"
 DOCUMENT_URL_SCRIPT_MARK: Final[str] = "document.URL"
-
-
-@pytest.fixture
-def http_session() -> Iterator[requests.Session]:
-    """Hand a test a real HTTP session and close it afterwards.
-
-    Yields:
-        A new ``requests.Session``.
-    """
-    with requests.Session() as session:
-        yield session
 
 
 class OutlineRecordingDriver(FakeWebDriver):
@@ -98,7 +92,7 @@ class TestJobPlanner:
         self, http_session: requests.Session
     ) -> None:
         """All six kinds give six extractors: tables, links, images, headings, metadata, JSON-LD."""
-        plan = self._planner(http_session).plan(self._job(), RecordingObserver())
+        plan = self._planner(http_session).plan(self._job(), RecordingObserver(), CancelFlag())
         assert [type(extractor) for extractor in plan.extractors] == [
             TableExtractor,
             LinkExtractor,
@@ -111,7 +105,7 @@ class TestJobPlanner:
     def test_auto_mode_builds_only_the_chosen_kinds(self, http_session: requests.Session) -> None:
         """Two kinds give two extractors, still in the fixed order."""
         job = self._job(auto_kinds=frozenset({DatasetKind.JSON_LD, DatasetKind.LINKS}))
-        plan = self._planner(http_session).plan(job, RecordingObserver())
+        plan = self._planner(http_session).plan(job, RecordingObserver(), CancelFlag())
         assert [type(extractor) for extractor in plan.extractors] == [
             LinkExtractor,
             JsonLdExtractor,
@@ -121,7 +115,8 @@ class TestJobPlanner:
         self, http_session: requests.Session
     ) -> None:
         """Selector mode ignores the auto kinds and builds one ``SelectorExtractor``."""
-        plan = self._planner(http_session).plan(self._selector_job(), RecordingObserver())
+        job = self._selector_job()
+        plan = self._planner(http_session).plan(job, RecordingObserver(), CancelFlag())
         assert len(plan.extractors) == 1
         assert isinstance(plan.extractors[0], SelectorExtractor)
 
@@ -131,7 +126,7 @@ class TestJobPlanner:
         """A selector that is not CSS is refused while planning."""
         with pytest.raises(ExtractionError, match="not valid CSS"):
             self._planner(http_session).plan(
-                self._selector_job(item_selector="article[["), RecordingObserver()
+                self._selector_job(item_selector="article[["), RecordingObserver(), CancelFlag()
             )
 
     def test_refused_start_address_raises_url_not_allowed(
@@ -140,16 +135,16 @@ class TestJobPlanner:
         """A start address that is not http or https is refused by the policy."""
         with pytest.raises(UrlNotAllowedError):
             self._planner(http_session).plan(
-                self._job(start_url="ftp://example.com/"), RecordingObserver()
+                self._job(start_url="ftp://example.com/"), RecordingObserver(), CancelFlag()
             )
 
     def test_paginator_follows_the_next_page_setting(self, http_session: requests.Session) -> None:
         """Empty gives no paginator, a selector a link paginator, ``{page}`` a pattern one."""
         planner = self._planner(http_session)
         pattern = "https://example.com/catalogue/page-{page}.html"
-        empty = planner.plan(self._job(next_page="  "), RecordingObserver())
-        link = planner.plan(self._job(next_page="a.next"), RecordingObserver())
-        numbered = planner.plan(self._job(next_page=pattern), RecordingObserver())
+        empty = planner.plan(self._job(next_page="  "), RecordingObserver(), CancelFlag())
+        link = planner.plan(self._job(next_page="a.next"), RecordingObserver(), CancelFlag())
+        numbered = planner.plan(self._job(next_page=pattern), RecordingObserver(), CancelFlag())
         assert isinstance(empty.paginator, NoPaginator)
         assert isinstance(link.paginator, NextLinkPaginator)
         assert isinstance(numbered.paginator, UrlPatternPaginator)
@@ -159,22 +154,25 @@ class TestJobPlanner:
     ) -> None:
         """A pattern holding ``{page}`` twice is refused as an unusable next-page setting."""
         pattern = "https://example.com/{page}/page-{page}.html"
+        job = self._job(next_page=pattern)
         with pytest.raises(ExtractionError, match="next-page pattern"):
-            self._planner(http_session).plan(self._job(next_page=pattern), RecordingObserver())
+            self._planner(http_session).plan(job, RecordingObserver(), CancelFlag())
 
     def test_pattern_for_another_site_raises_url_not_allowed(
         self, http_session: requests.Session
     ) -> None:
         """A pattern on another host is refused before the run starts."""
         pattern = "https://other.example.org/page-{page}.html"
+        job = self._job(next_page=pattern)
         with pytest.raises(UrlNotAllowedError):
-            self._planner(http_session).plan(self._job(next_page=pattern), RecordingObserver())
+            self._planner(http_session).plan(job, RecordingObserver(), CancelFlag())
 
     def test_fetch_mode_chooses_the_page_source(self, http_session: requests.Session) -> None:
         """HTTP mode gives an ``HttpPageSource``, browser mode a ``BrowserPageSource``."""
         planner = self._planner(http_session)
-        http_plan = planner.plan(self._job(), RecordingObserver())
-        browser_plan = planner.plan(self._job(fetch_mode=FetchMode.BROWSER), RecordingObserver())
+        http_plan = planner.plan(self._job(), RecordingObserver(), CancelFlag())
+        browser_job = self._job(fetch_mode=FetchMode.BROWSER)
+        browser_plan = planner.plan(browser_job, RecordingObserver(), CancelFlag())
         assert isinstance(http_plan.source, HttpPageSource)
         assert isinstance(browser_plan.source, BrowserPageSource)
 
@@ -183,7 +181,7 @@ class TestJobPlanner:
     ) -> None:
         """Building a plan downloads neither robots.txt nor the start page."""
         job = self._job(start_url=sample_site.url("/listing/page-1.html"), next_page="a.next")
-        self._planner(http_session).plan(job, RecordingObserver())
+        self._planner(http_session).plan(job, RecordingObserver(), CancelFlag())
         assert sample_site.hits == ()
 
     def test_browser_preview_outlines_the_chosen_kinds(
@@ -193,7 +191,8 @@ class TestJobPlanner:
         driver = OutlineRecordingDriver()
         observer = RecordingObserver()
         job = self._job(fetch_mode=FetchMode.BROWSER)
-        plan = JobPlanner(http_session, FakeDriverFactory(driver)).plan(job, observer)
+        planner = JobPlanner(http_session, FakeDriverFactory(driver))
+        plan = planner.plan(job, observer, CancelFlag())
         self._load_once(plan.source)
         assert driver.outlined == (("table", "a[href]", "img", "h1, h2, h3, h4, h5, h6"),)
         assert FrameStage.MATCHED in {frame.stage for frame in observer.frames}
@@ -204,7 +203,8 @@ class TestJobPlanner:
         """Selector mode outlines the item selector and nothing else."""
         driver = OutlineRecordingDriver()
         job = self._selector_job(fetch_mode=FetchMode.BROWSER)
-        plan = JobPlanner(http_session, FakeDriverFactory(driver)).plan(job, RecordingObserver())
+        planner = JobPlanner(http_session, FakeDriverFactory(driver))
+        plan = planner.plan(job, RecordingObserver(), CancelFlag())
         self._load_once(plan.source)
         assert driver.outlined == (("article.card",),)
 
@@ -215,9 +215,35 @@ class TestJobPlanner:
         driver = OutlineRecordingDriver()
         kinds = frozenset({DatasetKind.METADATA, DatasetKind.JSON_LD})
         job = self._job(fetch_mode=FetchMode.BROWSER, auto_kinds=kinds)
-        plan = JobPlanner(http_session, FakeDriverFactory(driver)).plan(job, RecordingObserver())
+        planner = JobPlanner(http_session, FakeDriverFactory(driver))
+        plan = planner.plan(job, RecordingObserver(), CancelFlag())
         self._load_once(plan.source)
         assert driver.outlined == ((),)
+
+    def test_http_source_shares_the_plan_robots_gate_and_the_stop_flag(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """The source asks redirects of the plan's gate, so robots.txt is read once."""
+        job = self._job(start_url=sample_site.url("/redirect/private"))
+        plan = self._planner(http_session).plan(job, RecordingObserver(), CancelFlag())
+        assert plan.robots.check(sample_site.url("/redirect/private")).allowed
+        plan.source.open()
+        with pytest.raises(RobotsDisallowedError):
+            plan.source.fetch(sample_site.url("/redirect/private"), 1)
+        assert sample_site.hits == ("/robots.txt", "/redirect/private")
+
+    def test_http_source_stops_on_the_run_flag(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A raised flag given to the planner stops the source before it requests anything."""
+        cancel = CancelFlag()
+        job = self._job(start_url=sample_site.url("/index.html"))
+        plan = self._planner(http_session).plan(job, RecordingObserver(), cancel)
+        cancel.cancel()
+        plan.source.open()
+        with pytest.raises(RunCancelledError):
+            plan.source.fetch(sample_site.url("/index.html"), 1)
+        assert sample_site.hits == ()
 
     def _load_once(self, source: PageSource) -> None:
         """Open a browser source, load the start page once and close it again."""

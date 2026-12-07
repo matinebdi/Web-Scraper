@@ -1,7 +1,7 @@
 from typing import Final
 
 from scrapelab.core.errors import DataLimitError
-from scrapelab.core.limits import MAX_DATASETS, MAX_ROWS_PER_DATASET
+from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_DATASETS, MAX_ROWS_PER_DATASET
 from scrapelab.core.models import Dataset, DatasetKind
 
 
@@ -12,8 +12,13 @@ class DatasetMerger:
     seen. When a later dataset of the same name has other columns, the merged dataset
     has every column in first-seen order and the cells a row did not have are empty.
     At most ``MAX_DATASETS`` names are kept, each with at most ``MAX_ROWS_PER_DATASET``
-    rows. A call to ``add`` that would pass either limit changes nothing, so everything
-    added before it can still be read.
+    rows and ``MAX_COLUMNS_PER_DATASET`` columns once united. A call to ``add`` that would
+    pass a limit raises ``DataLimitError`` and changes nothing, so everything added before
+    it can still be read.
+
+    One name used for two kinds of content (a table called ``Links``, say) is a mistake of
+    the extractors, not of the page: ``add`` raises ``ValueError`` for it, which is not a
+    ``ScraperError``, so ``ScrapeService`` lets it escape as the programming error it is.
 
     Attributes:
         row_count: Rows across all datasets added so far.
@@ -40,10 +45,13 @@ class DatasetMerger:
                 may share a name.
 
         Raises:
-            DataLimitError: If a dataset would pass ``MAX_ROWS_PER_DATASET`` rows or there
-                would be more than ``MAX_DATASETS`` names; nothing is added then.
-            ValueError: If a dataset has the name of an earlier one of another kind;
-                nothing is added then.
+            DataLimitError: If a dataset would pass ``MAX_ROWS_PER_DATASET`` rows or, its
+                columns united with the earlier ones, ``MAX_COLUMNS_PER_DATASET`` columns,
+                or there would be more than ``MAX_DATASETS`` names; nothing is added then.
+            ValueError: If a dataset has the name of an earlier one, or of another one in
+                the same call, but another kind. The extractors keep their names apart, so
+                this is a programming error, not a property of the page; nothing is added
+                then.
         """
         self._check_limits(datasets)
         for dataset in datasets:
@@ -73,13 +81,20 @@ class DatasetMerger:
         """Refuse a page that would pass a limit or mix kinds, before anything changes.
 
         Raises:
-            DataLimitError: If a name would pass ``MAX_ROWS_PER_DATASET`` rows or the names
-                would pass ``MAX_DATASETS``.
+            DataLimitError: If a name would pass ``MAX_ROWS_PER_DATASET`` rows or
+                ``MAX_COLUMNS_PER_DATASET`` columns, or the names would pass ``MAX_DATASETS``.
             ValueError: If a name would be used for two kinds of content.
         """
         rows_after: dict[str, int] = {}
         kinds: dict[str, DatasetKind] = dict(self._kinds)
+        columns_after: dict[str, set[str]] = {}
         for dataset in datasets:
+            earlier_columns = set(self._columns.get(dataset.name, ()))
+            united = columns_after.setdefault(dataset.name, earlier_columns)
+            united.update(dataset.columns)
+            if len(united) > MAX_COLUMNS_PER_DATASET:
+                message = f"dataset {dataset.name!r} would pass {MAX_COLUMNS_PER_DATASET} columns"
+                raise DataLimitError(message)
             kind = kinds.setdefault(dataset.name, dataset.kind)
             if kind is not dataset.kind:
                 message = f"dataset {dataset.name!r} is {kind.name}, got {dataset.kind.name}"
