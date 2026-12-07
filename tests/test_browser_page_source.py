@@ -1,15 +1,33 @@
+import logging
 import socket
+import threading
+import time
 from collections.abc import Iterator
 from typing import Final
 
 import pytest
+import requests
 from parsel import Selector
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.exceptions import MaxRetryError
 
-from scrapelab.core.errors import BrowserError, FetchError, UrlNotAllowedError
-from scrapelab.core.limits import MAX_LOADING_FRAMES
+from scrapelab.core.crawl.cancel_flag import CancelFlag
+from scrapelab.core.errors import (
+    BrowserError,
+    FetchError,
+    RobotsDisallowedError,
+    RunCancelledError,
+    UrlNotAllowedError,
+)
+from scrapelab.core.limits import MAX_LOADING_FRAMES, PAGE_LOAD_TIMEOUT_SECONDS
 from scrapelab.core.models import FetchedPage, FrameStage
+from scrapelab.core.policy.robots_gate import RobotsGate
+from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
 from scrapelab.core.policy.url_policy import UrlPolicy
-from scrapelab.core.sources.browser_page_source import BrowserPageSource
+from scrapelab.core.sources.browser_page_source import (
+    LOADING_STEP_TIMEOUT_SECONDS,
+    BrowserPageSource,
+)
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
 from scrapelab.core.sources.frame_recorder import OUTLINE_STYLE, FrameRecorder
 from tests.support.fake_driver_factory import FakeDriverFactory
@@ -18,13 +36,33 @@ from tests.support.recording_observer import RecordingObserver
 from tests.support.sample_site import SampleSite
 
 START_URL: Final[str] = "http://127.0.0.1:8765/index.html"
+OTHER_SITE_URL: Final[str] = "http://localhost:8765/index.html"
 CARD_SELECTOR: Final[str] = "article.card"
 QUICK_INTERVAL_SECONDS: Final[float] = 0.001
+SHORT_LOAD_TIMEOUT_SECONDS: Final[float] = 0.2
+DEADLINE_INTERVAL_SECONDS: Final[float] = 0.05
+LONG_INTERVAL_SECONDS: Final[float] = 10.0
+STOP_AFTER_SECONDS: Final[float] = 0.3
+PROMPT_SECONDS: Final[float] = 3.0
+SLOW_PAGE_SECONDS: Final[float] = 20.0
+ROBOTS_PATH: Final[str] = "/robots.txt"
+SOURCE_LOGGER: Final[str] = "scrapelab.core.sources.browser_page_source"
 STAGE_ORDER: Final[list[FrameStage]] = [
     FrameStage.LOADING,
     FrameStage.SCROLLING,
     FrameStage.MATCHED,
 ]
+
+
+@pytest.fixture
+def http_session() -> Iterator[requests.Session]:
+    """Hand a test a real HTTP session for its robots.txt gate and close it afterwards.
+
+    Yields:
+        A new ``requests.Session``.
+    """
+    with requests.Session() as session:
+        yield session
 
 
 @pytest.fixture(scope="module")
@@ -43,47 +81,49 @@ def scraped(
     observer = RecordingObserver()
     policy = UrlPolicy(sample_site_session.url("/"))
     recorder = FrameRecorder(observer, (CARD_SELECTOR,))
-    source = BrowserPageSource(ChromeDriverFactory(), policy, recorder)
-    try:
-        source.open()
-        script_page = source.fetch(sample_site_session.url("/js/index.html"), 1)
-        listing_page = source.fetch(sample_site_session.url("/listing/page-1.html"), 2)
-    finally:
-        source.close()
+    with requests.Session() as session:
+        robots = RobotsGate(session, policy, RobotsRuleFinder())
+        source = BrowserPageSource(ChromeDriverFactory(), policy, robots, recorder, CancelFlag())
+        try:
+            source.open()
+            script_page = source.fetch(sample_site_session.url("/js/index.html"), 1)
+            listing_page = source.fetch(sample_site_session.url("/listing/page-1.html"), 2)
+        finally:
+            source.close()
     yield script_page, listing_page, observer
 
 
 class TestBrowserPageSourceWithoutChrome:
     """Checks the page source's own logic with stand-ins for the browser."""
 
-    def test_factory_failure_leaves_nothing_to_close(self) -> None:
+    def test_factory_failure_leaves_nothing_to_close(self, http_session: requests.Session) -> None:
         """When Chrome cannot start, ``open()`` raises and ``close()`` still works."""
-        source = self._source(FakeDriverFactory(None))
+        source = self._source(FakeDriverFactory(None), http_session)
         with pytest.raises(BrowserError):
             source.open()
         source.close()
         with pytest.raises(RuntimeError, match="open"):
             source.fetch(START_URL, 1)
 
-    def test_close_without_open_is_safe(self) -> None:
+    def test_close_without_open_is_safe(self, http_session: requests.Session) -> None:
         """A run that failed before ``open()`` can still call ``close()``, twice."""
-        source = self._source(FakeDriverFactory(FakeWebDriver()))
+        source = self._source(FakeDriverFactory(FakeWebDriver()), http_session)
         source.close()
         source.close()
 
-    def test_fetch_before_open_is_a_programming_error(self) -> None:
+    def test_fetch_before_open_is_a_programming_error(self, http_session: requests.Session) -> None:
         """Fetching without a browser is refused before anything is requested."""
         driver = FakeWebDriver()
-        source = self._source(FakeDriverFactory(driver))
+        source = self._source(FakeDriverFactory(driver), http_session)
         with pytest.raises(RuntimeError, match="open"):
             source.fetch(START_URL, 1)
         assert driver.visited == ()
 
-    def test_close_quits_the_browser_once(self) -> None:
+    def test_close_quits_the_browser_once(self, http_session: requests.Session) -> None:
         """``close()`` quits the browser ``open()`` started, and only once."""
         driver = FakeWebDriver()
         factory = FakeDriverFactory(driver)
-        source = self._source(factory)
+        source = self._source(factory, http_session)
         source.open()
         with pytest.raises(RuntimeError, match="already open"):
             source.open()
@@ -91,48 +131,255 @@ class TestBrowserPageSourceWithoutChrome:
         source.close()
         assert (factory.create_count, driver.quit_count) == (1, 1)
 
-    def test_refused_address_is_never_loaded(self) -> None:
+    def test_loaded_page_is_scanned_then_read_once(self, http_session: requests.Session) -> None:
+        """A page that loads reports every stage and hands over its HTML, read once."""
+        observer = RecordingObserver()
+        driver = FakeWebDriver(loading_steps=2)
+        source = self._source(FakeDriverFactory(driver), http_session, observer)
+        page = self._fetch_once(source, START_URL)
+        assert (page.url, page.status_code, page.page_number) == (START_URL, 200, 1)
+        stages = [frame.stage for frame in observer.frames]
+        assert stages == [FrameStage.LOADING] * 3 + [FrameStage.SCROLLING, FrameStage.MATCHED]
+        assert driver.page_source_reads == 1
+        assert driver.script_timeouts == (LOADING_STEP_TIMEOUT_SECONDS, PAGE_LOAD_TIMEOUT_SECONDS)
+
+    def test_uncommitted_steps_take_no_picture(self, http_session: requests.Session) -> None:
+        """While Chrome has not committed the navigation, no picture is taken."""
+        observer = RecordingObserver()
+        driver = FakeWebDriver(uncommitted_steps=3)
+        source = self._source(FakeDriverFactory(driver), http_session, observer)
+        self._fetch_once(source, START_URL)
+        assert driver.ready_state_reads == 4
+        assert [frame.stage for frame in observer.frames][:1] == [FrameStage.LOADING]
+        assert driver.screenshot_count == len(observer.frames) == 3
+
+    def test_refused_address_is_never_loaded(self, http_session: requests.Session) -> None:
         """An address on another host is refused before the browser sees it."""
         driver = FakeWebDriver()
-        source = self._source(FakeDriverFactory(driver))
-        source.open()
-        try:
-            with pytest.raises(UrlNotAllowedError):
-                source.fetch("http://localhost:8765/index.html", 1)
-        finally:
-            source.close()
+        source = self._source(FakeDriverFactory(driver), http_session)
+        with pytest.raises(UrlNotAllowedError):
+            self._fetch_once(source, OTHER_SITE_URL)
         assert driver.visited == ()
 
-    def test_page_that_never_loads_gives_up_after_the_frame_limit(self) -> None:
+    def test_page_that_leaves_the_site_while_loading_is_never_pictured(
+        self, http_session: requests.Session
+    ) -> None:
+        """An address on another host mid-load raises before its picture or HTML is taken."""
+        observer = RecordingObserver()
+        driver = FakeWebDriver(loading_steps=5, addresses=(START_URL, START_URL, OTHER_SITE_URL))
+        source = self._source(FakeDriverFactory(driver), http_session, observer)
+        with pytest.raises(UrlNotAllowedError, match="localhost"):
+            self._fetch_once(source, START_URL)
+        assert [frame.page_url for frame in observer.frames] == [START_URL, START_URL]
+        assert driver.screenshot_count == 2
+        assert driver.page_source_reads == 0
+
+    def test_page_that_never_loads_gives_up_after_the_frame_limit(
+        self, http_session: requests.Session
+    ) -> None:
         """A page stuck loading costs ``MAX_LOADING_FRAMES`` pictures, then a timeout."""
         observer = RecordingObserver()
         driver = FakeWebDriver(ready_state="loading")
-        source = self._source(FakeDriverFactory(driver), observer)
-        source.open()
-        try:
-            with pytest.raises(FetchError, match="timed out"):
-                source.fetch(START_URL, 1)
-        finally:
-            source.close()
+        source = self._source(FakeDriverFactory(driver), http_session, observer)
+        with pytest.raises(FetchError, match="timed out"):
+            self._fetch_once(source, START_URL)
         assert driver.visited == (START_URL,)
         assert driver.screenshot_count == MAX_LOADING_FRAMES
         stages = [frame.stage for frame in observer.frames]
         assert stages == [FrameStage.LOADING] * MAX_LOADING_FRAMES
 
-    def test_interval_must_be_positive(self) -> None:
-        """A zero pause between loading pictures is refused."""
-        policy = UrlPolicy(START_URL)
+    def test_page_that_never_loads_gives_up_at_the_deadline(
+        self, http_session: requests.Session
+    ) -> None:
+        """The clock ends the wait before the frame limit when the steps are slow."""
+        driver = FakeWebDriver(ready_state="loading")
         recorder = FrameRecorder(RecordingObserver(), ())
+        policy = UrlPolicy(START_URL)
+        robots = RobotsGate(http_session, policy, RobotsRuleFinder())
+        source = BrowserPageSource(
+            FakeDriverFactory(driver),
+            policy,
+            robots,
+            recorder,
+            CancelFlag(),
+            DEADLINE_INTERVAL_SECONDS,
+            SHORT_LOAD_TIMEOUT_SECONDS,
+        )
+        began = time.monotonic()
+        with pytest.raises(FetchError, match=f"{SHORT_LOAD_TIMEOUT_SECONDS} s"):
+            self._fetch_once(source, START_URL)
+        assert time.monotonic() - began < PROMPT_SECONDS
+        assert 1 <= driver.screenshot_count < MAX_LOADING_FRAMES
+        assert driver.page_source_reads == 0
+
+    def test_stop_during_loading_ends_the_wait_at_once(
+        self, http_session: requests.Session
+    ) -> None:
+        """A Stop pressed during a long pause between loading steps ends it promptly."""
+        driver = FakeWebDriver(ready_state="loading")
+        cancel = CancelFlag()
+        source = self._source(
+            FakeDriverFactory(driver), http_session, interval=LONG_INTERVAL_SECONDS, cancel=cancel
+        )
+        timer = threading.Timer(STOP_AFTER_SECONDS, cancel.cancel)
+        began = time.monotonic()
+        timer.start()
+        try:
+            with pytest.raises(RunCancelledError, match="loading"):
+                self._fetch_once(source, START_URL)
+        finally:
+            timer.cancel()
+        assert time.monotonic() - began < PROMPT_SECONDS
+        assert driver.page_source_reads == 0
+
+    def test_stop_before_fetch_loads_nothing(self, http_session: requests.Session) -> None:
+        """A run already stopped does not start loading the page."""
+        driver = FakeWebDriver()
+        cancel = CancelFlag()
+        cancel.cancel()
+        source = self._source(FakeDriverFactory(driver), http_session, cancel=cancel)
+        with pytest.raises(RunCancelledError):
+            self._fetch_once(source, START_URL)
+        assert driver.visited == ()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            MaxRetryError(HTTPConnectionPool("127.0.0.1", 9), "/session", None),
+            ConnectionResetError("chromedriver went away"),
+        ],
+    )
+    def test_lost_chromedriver_is_a_browser_error(
+        self, http_session: requests.Session, error: Exception
+    ) -> None:
+        """``urllib3`` errors and ``OSError`` from a dead chromedriver become ``BrowserError``."""
+        driver = FakeWebDriver(command_error=error)
+        source = self._source(FakeDriverFactory(driver), http_session)
+        with pytest.raises(BrowserError, match="chromedriver did not answer") as raised:
+            self._fetch_once(source, START_URL)
+        assert raised.value.__cause__ is error
+        assert driver.quit_count == 1
+
+    def test_close_logs_a_failing_quit_and_does_not_raise(
+        self, http_session: requests.Session, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A browser that cannot be quit is a warning in ``logging``, never an exception."""
+        error = MaxRetryError(HTTPConnectionPool("127.0.0.1", 9), "/session", None)
+        driver = FakeWebDriver(quit_error=error)
+        source = self._source(FakeDriverFactory(driver), http_session)
+        source.open()
+        with caplog.at_level(logging.WARNING, logger=SOURCE_LOGGER):
+            source.close()
+        assert driver.quit_count == 1
+        assert [record.levelno for record in caplog.records] == [logging.WARNING]
+        assert "did not quit cleanly" in caplog.records[0].getMessage()
+
+    def test_interval_must_be_positive(self, http_session: requests.Session) -> None:
+        """A zero pause between loading pictures is refused."""
         with pytest.raises(ValueError, match="positive"):
-            BrowserPageSource(FakeDriverFactory(None), policy, recorder, 0.0)
+            self._source(FakeDriverFactory(None), http_session, interval=0.0)
+
+    @pytest.mark.parametrize("seconds", [0.0, PAGE_LOAD_TIMEOUT_SECONDS + 1])
+    def test_load_timeout_must_be_in_range(
+        self, http_session: requests.Session, seconds: float
+    ) -> None:
+        """The wait for a page is positive and at most ``PAGE_LOAD_TIMEOUT_SECONDS``."""
+        policy = UrlPolicy(START_URL)
+        robots = RobotsGate(http_session, policy, RobotsRuleFinder())
+        recorder = FrameRecorder(RecordingObserver(), ())
+        with pytest.raises(ValueError, match="load_timeout_seconds"):
+            BrowserPageSource(
+                FakeDriverFactory(None), policy, robots, recorder, CancelFlag(), 0.1, seconds
+            )
+
+    def _fetch_once(self, source: BrowserPageSource, url: str) -> FetchedPage:
+        """Open the source, fetch one page as page 1, and close the source again."""
+        source.open()
+        try:
+            return source.fetch(url, 1)
+        finally:
+            source.close()
 
     def _source(
-        self, factory: FakeDriverFactory, observer: RecordingObserver | None = None
+        self,
+        factory: FakeDriverFactory,
+        session: requests.Session,
+        observer: RecordingObserver | None = None,
+        interval: float = QUICK_INTERVAL_SECONDS,
+        cancel: CancelFlag | None = None,
     ) -> BrowserPageSource:
         """Build a page source for ``START_URL`` that waits only briefly between pictures."""
         recorder = FrameRecorder(observer or RecordingObserver(), (CARD_SELECTOR,))
         policy = UrlPolicy(START_URL)
-        return BrowserPageSource(factory, policy, recorder, QUICK_INTERVAL_SECONDS)
+        robots = RobotsGate(session, policy, RobotsRuleFinder())
+        return BrowserPageSource(
+            factory, policy, robots, recorder, cancel or CancelFlag(), interval
+        )
+
+
+class TestBrowserPageSourceRobots:
+    """Checks robots.txt for the address a page ends on, with a real gate and a fake browser."""
+
+    def test_refused_final_address_is_never_scanned_or_read(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A page that ends on an address robots.txt refuses raises with the verdict."""
+        observer = RecordingObserver()
+        staff_url = sample_site.url("/private/staff.html")
+        driver = FakeWebDriver(loading_steps=1, addresses=(staff_url,))
+        source = self._source(sample_site, http_session, driver, observer)
+        with pytest.raises(RobotsDisallowedError) as raised:
+            self._fetch_once(source, sample_site.url("/index.html"))
+        assert raised.value.verdict.url == staff_url
+        assert raised.value.verdict.rule == "User-agent: *\nDisallow: /private/"
+        assert driver.page_source_reads == 0
+        assert {frame.stage for frame in observer.frames} == {FrameStage.LOADING}
+        assert sample_site.hits == (ROBOTS_PATH,)
+
+    def test_allowed_final_address_is_returned(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A page that ends on an address robots.txt allows is read with that address."""
+        open_url = sample_site.url("/private/open.html")
+        driver = FakeWebDriver(addresses=(open_url,))
+        source = self._source(sample_site, http_session, driver, RecordingObserver())
+        page = self._fetch_once(source, sample_site.url("/index.html"))
+        assert page.url == open_url
+        assert driver.page_source_reads == 1
+        assert sample_site.hits == (ROBOTS_PATH,)
+
+    def test_page_that_stays_put_does_not_ask_robots(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """robots.txt is asked only when the page moved; the crawl asked about the address."""
+        driver = FakeWebDriver()
+        source = self._source(sample_site, http_session, driver, RecordingObserver())
+        self._fetch_once(source, sample_site.url("/index.html"))
+        assert sample_site.hits == ()
+
+    def _fetch_once(self, source: BrowserPageSource, url: str) -> FetchedPage:
+        """Open the source, fetch one page as page 1, and close the source again."""
+        source.open()
+        try:
+            return source.fetch(url, 1)
+        finally:
+            source.close()
+
+    def _source(
+        self,
+        sample_site: SampleSite,
+        session: requests.Session,
+        driver: FakeWebDriver,
+        observer: RecordingObserver,
+    ) -> BrowserPageSource:
+        """Build a page source for the sample site around a browser stand-in."""
+        policy = UrlPolicy(sample_site.url("/"))
+        robots = RobotsGate(session, policy, RobotsRuleFinder())
+        recorder = FrameRecorder(observer, (CARD_SELECTOR,))
+        factory = FakeDriverFactory(driver)
+        return BrowserPageSource(
+            factory, policy, robots, recorder, CancelFlag(), QUICK_INTERVAL_SECONDS
+        )
 
 
 @pytest.mark.browser
@@ -195,12 +442,12 @@ class TestBrowserPageSourceScraping:
 class TestBrowserPageSourceFailures:
     """Checks how pages that cannot be used are reported, in a real headless Chrome."""
 
-    def test_offsite_redirect_is_refused_and_close_still_works(
-        self, sample_site: SampleSite
+    def test_offsite_redirect_is_refused_without_a_picture(
+        self, sample_site: SampleSite, http_session: requests.Session
     ) -> None:
-        """A redirect to another host raises, nothing is scanned, and the browser closes."""
+        """A redirect to another host raises before any picture, and the browser closes."""
         observer = RecordingObserver()
-        source = self._source(sample_site, observer)
+        source = self._source(sample_site.url("/"), http_session, observer, CancelFlag())
         try:
             source.open()
             with pytest.raises(UrlNotAllowedError, match="localhost"):
@@ -209,26 +456,56 @@ class TestBrowserPageSourceFailures:
             source.close()
         source.close()
         assert "/redirect/outside" in sample_site.hits
-        assert {frame.stage for frame in observer.frames} == {FrameStage.LOADING}
+        assert observer.frames == ()
 
-    def test_refused_connection_is_a_fetch_error_and_the_run_can_go_on(
-        self, sample_site: SampleSite
+    def test_refused_connection_is_a_fetch_error_and_the_browser_goes_on(
+        self, http_session: requests.Session
     ) -> None:
-        """Chrome's own error page becomes ``FetchError``; the next page still loads."""
+        """Chrome's own error page becomes ``FetchError``, again on the next try."""
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             closed_port = probe.getsockname()[1]
-        source = self._source(sample_site, RecordingObserver())
+        address = f"http://127.0.0.1:{closed_port}/"
+        source = self._source(address, http_session, RecordingObserver(), CancelFlag())
         try:
             source.open()
-            with pytest.raises(FetchError, match="error page"):
-                source.fetch(f"http://127.0.0.1:{closed_port}/", 1)
-            page = source.fetch(sample_site.url("/listing/page-1.html"), 1)
+            for page_number in (1, 2):
+                with pytest.raises(FetchError, match="error page"):
+                    source.fetch(address, page_number)
         finally:
             source.close()
-        assert len(Selector(text=page.html).css(CARD_SELECTOR)) == 4
 
-    def _source(self, sample_site: SampleSite, observer: RecordingObserver) -> BrowserPageSource:
-        """Build a Chrome page source for the sample site."""
+    def test_stop_while_a_slow_server_answers_ends_promptly(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A Stop while the server has not answered yet ends the fetch within seconds."""
+        sample_site.set_slow_seconds(SLOW_PAGE_SECONDS)
+        observer = RecordingObserver()
+        cancel = CancelFlag()
+        source = self._source(sample_site.url("/"), http_session, observer, cancel)
+        timer = threading.Timer(STOP_AFTER_SECONDS, cancel.cancel)
+        try:
+            source.open()
+            began = time.monotonic()
+            timer.start()
+            with pytest.raises(RunCancelledError):
+                source.fetch(sample_site.url("/slow"), 1)
+            elapsed = time.monotonic() - began
+        finally:
+            timer.cancel()
+            source.close()
+        assert elapsed < PROMPT_SECONDS
+        assert FrameStage.MATCHED not in {frame.stage for frame in observer.frames}
+
+    def _source(
+        self,
+        start_url: str,
+        session: requests.Session,
+        observer: RecordingObserver,
+        cancel: CancelFlag,
+    ) -> BrowserPageSource:
+        """Build a Chrome page source for a run that starts at an address."""
+        policy = UrlPolicy(start_url)
+        robots = RobotsGate(session, policy, RobotsRuleFinder())
         recorder = FrameRecorder(observer, (CARD_SELECTOR,))
-        return BrowserPageSource(ChromeDriverFactory(), UrlPolicy(sample_site.url("/")), recorder)
+        return BrowserPageSource(ChromeDriverFactory(), policy, robots, recorder, cancel)

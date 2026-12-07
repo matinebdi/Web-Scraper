@@ -1,9 +1,14 @@
+import subprocess
+import sys
 from collections.abc import Iterator
 
 import pytest
+from selenium.webdriver import Chrome
+from selenium.webdriver.remote.remote_connection import RemoteConnection
 from selenium.webdriver.remote.webdriver import WebDriver
 
 from scrapelab.core.limits import (
+    DRIVER_COMMAND_TIMEOUT_SECONDS,
     PAGE_LOAD_TIMEOUT_SECONDS,
     PREVIEW_WINDOW_HEIGHT,
     PREVIEW_WINDOW_WIDTH,
@@ -59,6 +64,19 @@ class TestChromeDriverFactoryBrowser:
         assert chrome.capabilities["pageLoadStrategy"] == "none"
         assert chrome.timeouts.page_load == PAGE_LOAD_TIMEOUT_SECONDS
         assert chrome.timeouts.script == PAGE_LOAD_TIMEOUT_SECONDS
+
+    def test_every_command_to_chromedriver_has_a_timeout(self, chrome: WebDriver) -> None:
+        """The client waits at most ``DRIVER_COMMAND_TIMEOUT_SECONDS`` for chromedriver."""
+        executor = chrome.command_executor
+        assert isinstance(executor, RemoteConnection)
+        assert executor.client_config.timeout == DRIVER_COMMAND_TIMEOUT_SECONDS
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="console windows exist only on Windows")
+    def test_chromedriver_opens_no_console_window_on_windows(self, chrome: WebDriver) -> None:
+        """On Windows, chromedriver is started with ``CREATE_NO_WINDOW``."""
+        assert isinstance(chrome, Chrome)
+        no_window = subprocess.CREATE_NO_WINDOW
+        assert chrome.service.creation_flags & no_window == no_window
 
     def test_screenshot_is_a_png(self, chrome: WebDriver) -> None:
         """A screenshot of the started browser is PNG data."""

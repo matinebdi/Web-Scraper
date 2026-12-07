@@ -7,7 +7,11 @@ from parsel import Selector
 from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.exceptions import MaxRetryError
 
+from scrapelab.core.crawl.cancel_flag import CancelFlag
+from scrapelab.core.errors import BrowserError, RunCancelledError
 from scrapelab.core.limits import MAX_HIGHLIGHTED_ELEMENTS, MAX_SCREENSHOT_BYTES, MAX_SCROLL_STEPS
 from scrapelab.core.models import FrameStage, LogLevel
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
@@ -90,6 +94,22 @@ class TestFrameRecorderCapture:
             "No preview picture of page 2: tab crashed",
         )
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            MaxRetryError(HTTPConnectionPool("127.0.0.1", 9), "/session", None),
+            ConnectionRefusedError("chromedriver is gone"),
+        ],
+    )
+    def test_lost_chromedriver_is_a_browser_error(self, error: Exception) -> None:
+        """A dead chromedriver is not a skipped picture: it raises ``BrowserError``."""
+        observer = RecordingObserver()
+        driver = FakeWebDriver(command_error=error)
+        with pytest.raises(BrowserError, match="chromedriver did not answer") as raised:
+            FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING)
+        assert raised.value.__cause__ is error
+        assert observer.events == ()
+
     def test_page_number_below_one_is_refused(self) -> None:
         """Pages are numbered from 1."""
         recorder = FrameRecorder(RecordingObserver(), ())
@@ -102,6 +122,36 @@ class TestFrameRecorderCapture:
             FrameRecorder(RecordingObserver(), (CARD_SELECTOR, "  "))
 
 
+class TestFrameRecorderScanWithoutChrome:
+    """Checks ``scan`` against a browser stand-in, without Chrome."""
+
+    def test_short_page_is_scrolled_once_then_matched(self) -> None:
+        """A page that fits in one window gives one scrolling and one matched picture."""
+        observer = RecordingObserver()
+        recorder = FrameRecorder(observer, (CARD_SELECTOR,))
+        recorder.scan(FakeWebDriver(), PAGE_URL, 1, CancelFlag())
+        stages = [frame.stage for frame in observer.frames]
+        assert stages == [FrameStage.SCROLLING, FrameStage.MATCHED]
+
+    def test_stop_during_scrolling_ends_the_scan(self) -> None:
+        """A stopped run ends the scan at the first pause, before any picture."""
+        observer = RecordingObserver()
+        cancel = CancelFlag()
+        cancel.cancel()
+        driver = FakeWebDriver()
+        with pytest.raises(RunCancelledError, match="scrolled"):
+            FrameRecorder(observer, (CARD_SELECTOR,)).scan(driver, PAGE_URL, 1, cancel)
+        assert observer.frames == ()
+        assert driver.screenshot_count == 0
+
+    def test_lost_chromedriver_while_scrolling_is_a_browser_error(self) -> None:
+        """A dead chromedriver during a scan raises ``BrowserError``."""
+        driver = FakeWebDriver(command_error=OSError("pipe closed"))
+        recorder = FrameRecorder(RecordingObserver(), (CARD_SELECTOR,))
+        with pytest.raises(BrowserError, match="chromedriver did not answer"):
+            recorder.scan(driver, PAGE_URL, 1, CancelFlag())
+
+
 @pytest.mark.browser
 class TestFrameRecorderScan:
     """Checks ``scan`` in a real headless Chrome on the sample site."""
@@ -112,7 +162,7 @@ class TestFrameRecorderScan:
         """Scrolling frames come first, then one ``MATCHED`` frame counting every card."""
         url = self._load(chrome, sample_site.url("/js/index.html"))
         observer = RecordingObserver()
-        FrameRecorder(observer, (CARD_SELECTOR,)).scan(chrome, url, 1)
+        FrameRecorder(observer, (CARD_SELECTOR,)).scan(chrome, url, 1, CancelFlag())
         stages = [frame.stage for frame in observer.frames]
         assert 1 <= stages.count(FrameStage.SCROLLING) <= MAX_SCROLL_STEPS
         assert stages == [FrameStage.SCROLLING] * (len(stages) - 1) + [FrameStage.MATCHED]
@@ -128,7 +178,7 @@ class TestFrameRecorderScan:
         url = self._load(chrome, sample_site.url("/listing/page-1.html"))
         chrome.execute_script(SET_STYLE_SCRIPT, FIRST_CARD_STYLE)
         observer = RecordingObserver()
-        FrameRecorder(observer, (CARD_SELECTOR,)).scan(chrome, url, 1)
+        FrameRecorder(observer, (CARD_SELECTOR,)).scan(chrome, url, 1, CancelFlag())
         html = chrome.page_source
         assert observer.frames[-1].matched_count == 4
         assert chrome.execute_script(GET_STYLE_SCRIPT) == FIRST_CARD_STYLE
@@ -143,7 +193,7 @@ class TestFrameRecorderScan:
         """A selector Chrome rejects is logged; the valid ones are still outlined."""
         url = self._load(chrome, sample_site.url("/listing/page-1.html"))
         observer = RecordingObserver()
-        FrameRecorder(observer, ("article[", CARD_SELECTOR)).scan(chrome, url, 1)
+        FrameRecorder(observer, ("article[", CARD_SELECTOR)).scan(chrome, url, 1, CancelFlag())
         assert observer.frames[-1].matched_count == 4
         warnings = observer.messages_at(LogLevel.WARNING)
         assert any("'article['" in message for message in warnings)
@@ -155,7 +205,7 @@ class TestFrameRecorderScan:
         url = self._load(chrome, sample_site.url("/listing/page-1.html"))
         chrome.execute_script(ADD_ELEMENTS_SCRIPT, EXTRA_ELEMENTS)
         observer = RecordingObserver()
-        FrameRecorder(observer, ("p.extra", CARD_SELECTOR)).scan(chrome, url, 1)
+        FrameRecorder(observer, ("p.extra", CARD_SELECTOR)).scan(chrome, url, 1, CancelFlag())
         assert observer.frames[-1].matched_count == MAX_HIGHLIGHTED_ELEMENTS
         assert "outline" not in chrome.page_source
 

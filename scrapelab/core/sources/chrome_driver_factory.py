@@ -1,13 +1,20 @@
+import logging
+import subprocess
+import sys
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
 from selenium.common.exceptions import WebDriverException
 from selenium.webdriver import Chrome, ChromeOptions
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.remote.remote_connection import RemoteConnection
 from selenium.webdriver.remote.webdriver import WebDriver
+from urllib3.exceptions import HTTPError
 
 from scrapelab.core.errors import BrowserError
 from scrapelab.core.limits import (
+    DRIVER_COMMAND_TIMEOUT_SECONDS,
     PAGE_LOAD_TIMEOUT_SECONDS,
     PREVIEW_WINDOW_HEIGHT,
     PREVIEW_WINDOW_WIDTH,
@@ -15,6 +22,7 @@ from scrapelab.core.limits import (
 )
 from scrapelab.core.sources.driver_factory import DriverFactory
 
+DRIVER_ERRORS: Final[tuple[type[Exception], ...]] = (WebDriverException, HTTPError, OSError)
 MILLISECONDS_PER_SECOND: Final[int] = 1_000
 PAGE_LOAD_STRATEGY: Final[str] = "none"
 CHROME_ARGUMENTS: Final[tuple[str, ...]] = (
@@ -37,6 +45,7 @@ VIEWPORT_METRICS: Final[Mapping[str, object]] = MappingProxyType(
         "mobile": False,
     }
 )
+LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
 class ChromeDriverFactory(DriverFactory):
@@ -46,7 +55,16 @@ class ChromeDriverFactory(DriverFactory):
     page area, so every preview picture and every scroll step has that size. Requests carry
     ``USER_AGENT``. With the page-load strategy ``"none"``, ``driver.get()`` returns at once,
     which lets the caller take pictures while the page is still loading; page loads and
-    scripts are bounded by ``PAGE_LOAD_TIMEOUT_SECONDS``.
+    scripts are bounded by ``PAGE_LOAD_TIMEOUT_SECONDS``. Every later command to
+    chromedriver waits at most ``DRIVER_COMMAND_TIMEOUT_SECONDS`` for its answer, so a stuck
+    chromedriver ends the run with ``BrowserError`` instead of hanging it. The very first
+    command, which opens the browser session inside ``create()``, is still bounded by
+    Selenium's own default for Chrome (120 s in Selenium 4.54), since Selenium offers no
+    supported way to change it for ``Chrome``.
+
+    On Windows, chromedriver (a console program) is started with
+    ``subprocess.CREATE_NO_WINDOW``, so a windowed build of the application without a
+    console never flashes a black console window. Other platforms start it unchanged.
 
     Creating the factory starts and downloads nothing; Chrome is started, and chromedriver
     located by Selenium Manager, only when ``create()`` is called.
@@ -61,22 +79,52 @@ class ChromeDriverFactory(DriverFactory):
             A running headless Chrome, ready to load pages.
 
         Raises:
-            BrowserError: If Chrome or chromedriver cannot be found or started, or the
-                browser refuses the preview window size.
+            BrowserError: If Chrome or chromedriver cannot be found, started or reached, or
+                the browser refuses the command timeout or the preview window size.
         """
         try:
-            driver = Chrome(options=self._options())
+            driver = Chrome(options=self._options(), service=self._service())
         except WebDriverException as error:
             raise BrowserError(f"headless Chrome could not be started: {error.msg}") from error
-        except OSError as error:
-            raise BrowserError(f"chromedriver could not be run: {error}") from error
+        except (HTTPError, OSError) as error:
+            raise BrowserError(f"chromedriver could not be run or reached: {error}") from error
+        try:
+            self._configure(driver)
+        except BrowserError:
+            self._quit_quietly(driver)
+            raise
+        return driver
+
+    def _configure(self, driver: Chrome) -> None:
+        """Bound every further command to chromedriver, then force the page area's size.
+
+        Raises:
+            BrowserError: If the driver has no connection whose timeout can be set, or the
+                browser refuses the preview window size or cannot be reached.
+        """
+        executor = driver.command_executor
+        if not isinstance(executor, RemoteConnection):
+            raise BrowserError("headless Chrome started without a connection to chromedriver")
+        executor.client_config.timeout = DRIVER_COMMAND_TIMEOUT_SECONDS
         try:
             driver.execute_cdp_cmd(VIEWPORT_COMMAND, dict(VIEWPORT_METRICS))
-        except WebDriverException as error:
-            driver.quit()
-            message = f"headless Chrome refused the preview window size: {error.msg}"
+        except DRIVER_ERRORS as error:
+            message = f"headless Chrome refused the preview window size: {error}"
             raise BrowserError(message) from error
-        return driver
+
+    def _quit_quietly(self, driver: Chrome) -> None:
+        """Quit a browser that could not be set up; a failure is only logged with ``logging``."""
+        try:
+            driver.quit()
+        except DRIVER_ERRORS as error:
+            LOGGER.warning("Chrome did not quit cleanly after a failed start: %s", error)
+
+    def _service(self) -> Service:
+        """Build the chromedriver service, without a console window on Windows."""
+        service = Service()
+        if sys.platform == "win32":
+            service.creation_flags = subprocess.CREATE_NO_WINDOW
+        return service
 
     def _options(self) -> ChromeOptions:
         """Build the declared start-up options: headless, window size, user agent, timeouts."""
