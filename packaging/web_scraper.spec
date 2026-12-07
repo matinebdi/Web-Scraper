@@ -10,6 +10,8 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_submodules
+
 PROJECT = Path(SPECPATH).parent
 
 analysis = Analysis(
@@ -17,7 +19,9 @@ analysis = Analysis(
     pathex=[str(PROJECT)],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    # Selenium loads its browser modules by name when they are first used, so PyInstaller
+    # cannot see them by reading the imports.
+    hiddenimports=collect_submodules("selenium"),
     excludes=["pytest", "pytestqt", "bs4", "tkinter"],
     noarchive=False,
 )
