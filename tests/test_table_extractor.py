@@ -1,14 +1,24 @@
+import logging
+import time
 from typing import Final
 
 import pytest
 from scrapelab.core.errors import DataLimitError
 from scrapelab.core.extractors.table_extractor import TableExtractor
-from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_DATASETS
+from scrapelab.core.limits import (
+    MAX_COLUMNS_PER_DATASET,
+    MAX_DATASETS,
+    MAX_ROWS_PER_DATASET,
+    MAX_TABLE_DEPTH,
+    MAX_TABLES_PER_PAGE,
+)
 from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind
 
 from tests.support.site_pages import SitePages
 
 PAGES: Final[SitePages] = SitePages()
+EXTRACTOR_LOGGER: Final[str] = "scrapelab.core.extractors.table_extractor"
+QUICK_SECONDS: Final[float] = 5.0
 
 
 class TestTableExtractor:
@@ -146,3 +156,87 @@ class TestTableExtractor:
         html = "<table><tr><td>x</td></tr></table>" * (MAX_DATASETS + 1)
         with pytest.raises(DataLimitError, match="tables"):
             TableExtractor().extract(PAGES.inline(html))
+
+    def test_text_nodes_of_a_cell_are_joined_with_spaces(self) -> None:
+        """Text around child elements and comments is read in order, a space between parts."""
+        html = "<table><tr><td> a<b>b</b>c<!-- note -->d <i>e<br>f</i></td></tr></table>"
+        table = TableExtractor().extract(PAGES.inline(html))[0]
+        assert [row[1:] for row in table.rows] == [("a b c d e f",)]
+
+    def test_more_tables_than_are_inspected_raise_data_limit_error(self) -> None:
+        """A page with more than ``MAX_TABLES_PER_PAGE`` tables is refused before reading."""
+        empty = "<table></table>"
+        assert TableExtractor().extract(PAGES.inline(empty * MAX_TABLES_PER_PAGE)) == ()
+        html = empty * (MAX_TABLES_PER_PAGE + 1)
+        with pytest.raises(DataLimitError, match=str(MAX_TABLES_PER_PAGE)):
+            TableExtractor().extract(PAGES.inline(html))
+
+    def test_tables_nested_too_deep_are_skipped_and_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Tables deeper than ``MAX_TABLE_DEPTH`` give no dataset and one logged warning."""
+        depth = MAX_TABLE_DEPTH + 2
+        html = "<table><tr><td>x" * depth
+        with caplog.at_level(logging.WARNING, logger=EXTRACTOR_LOGGER):
+            datasets = TableExtractor().extract(PAGES.inline(html))
+        assert len(datasets) == MAX_TABLE_DEPTH
+        assert [record.levelno for record in caplog.records] == [logging.WARNING]
+        assert "skipped 2 tables" in caplog.records[0].getMessage()
+
+    def test_rows_past_the_limit_raise_while_the_table_is_read(self) -> None:
+        """One data row more than ``MAX_ROWS_PER_DATASET`` is refused."""
+        html = "<table>" + "<tr><td>a" * (MAX_ROWS_PER_DATASET + 1) + "</table>"
+        with pytest.raises(DataLimitError, match=str(MAX_ROWS_PER_DATASET)):
+            TableExtractor().extract(PAGES.inline(html))
+
+
+class TestTableExtractorWorkIsBounded:
+    """Hostile pages finish quickly, with a result or ``DataLimitError``, and big tables work.
+
+    The bound ``QUICK_SECONDS`` is generous on purpose; the times measured on the
+    development machine are a small fraction of it.
+    """
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            pytest.param("<table><tr><th>x" * 2_000, id="2000-nested-header-cells"),
+            pytest.param("<table><tr><td>x" * 4_000, id="4000-nested-data-cells"),
+            pytest.param("<table>" + "<tr><td>a" * 544_000 + "</table>", id="544000-rows"),
+            pytest.param(
+                "<table>" + ("<tr>" + "<td>" * 400) * 2_501 + "</table>", id="1000400-cells"
+            ),
+        ],
+    )
+    def test_hostile_page_is_refused_quickly(self, html: str) -> None:
+        """Deep nesting, too many rows or too many cells end in ``DataLimitError`` in time."""
+        began = time.perf_counter()
+        with pytest.raises(DataLimitError):
+            TableExtractor().extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS
+
+    def test_wide_table_of_many_rows_is_read_quickly(self) -> None:
+        """A 2.3 MB table of 499 columns and 900 rows gives its dataset in time."""
+        header = "<tr>" + "<th>h</th>" * 499 + "</tr>"
+        html = "<table>" + header + ("<tr>" + "<td>v" * 499 + "</tr>") * 900 + "</table>"
+        began = time.perf_counter()
+        (table,) = TableExtractor().extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS
+        assert (len(table.columns), len(table.rows)) == (MAX_COLUMNS_PER_DATASET, 900)
+        assert table.rows[-1][-1] == "v"
+
+    def test_large_legitimate_table_is_read_correctly(self) -> None:
+        """A 3.5 MB table of 300 columns and 2000 rows keeps every cell in its place."""
+        header = "".join(f"<th>c{column}" for column in range(300))
+        rows = "".join(
+            "<tr>" + "".join(f"<td>{(row + column) % 97}" for column in range(300))
+            for row in range(2_000)
+        )
+        html = f"<table><thead><tr>{header}</tr></thead><tbody>{rows}</tbody></table>"
+        began = time.perf_counter()
+        (table,) = TableExtractor().extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS
+        assert table.columns[1:4] == ("c0", "c1", "c2")
+        assert len(table.rows) == 2_000
+        assert table.rows[1_999][1:3] == (str(1_999 % 97), str(2_000 % 97))
+        assert table.rows[0][-1] == str(299 % 97)

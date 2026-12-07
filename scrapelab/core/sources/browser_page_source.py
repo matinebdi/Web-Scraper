@@ -67,8 +67,17 @@ class BrowserPageSource(PageSource):
       loading pictures are taken. The clock is checked between steps, so a step that has
       begun is finished first.
     - Every single command to the browser is also bounded by
-      ``DRIVER_COMMAND_TIMEOUT_SECONDS`` (set by ``ChromeDriverFactory``); a command that
-      takes longer counts as a failed browser.
+      ``DRIVER_COMMAND_TIMEOUT_SECONDS`` (set by ``ChromeDriverFactory``, with no retry); a
+      command that takes longer counts as a failed browser, and the page is given up: no
+      further command is sent to it, and ``close()`` ends the browser.
+
+    A page whose JavaScript keeps Chrome busy, such as an endless loop, makes the browser
+    answer nothing. A Stop is only looked at during pauses and when a command ends, so then
+    it is answered when the command in flight gives up: at worst
+    ``DRIVER_COMMAND_TIMEOUT_SECONDS`` (15 s) after the hang began, plus about a second.
+    Whenever a command fails or times out after Stop was pressed, ``fetch()`` raises
+    ``RunCancelledError``, not ``BrowserError`` or ``FetchError``, so the run ends as
+    cancelled. Without a Stop such a page ends with ``BrowserError`` within the same time.
 
     The pause after each scroll step ends at once on a Stop as well.
 
@@ -159,7 +168,7 @@ class BrowserPageSource(PageSource):
                 for and robots.txt does not allow it.
             RobotsUnavailableError: If robots.txt has to be asked and cannot be read.
             RunCancelledError: If the run was stopped before or while the page loaded or
-                was scrolled.
+                was scrolled, or a browser command failed or timed out after it was stopped.
             FetchError: If the page does not finish loading within ``load_timeout_seconds``
                 or ``MAX_LOADING_FRAMES`` steps, Chrome times out, or Chrome shows its own
                 error page instead, as for a refused connection.
@@ -191,8 +200,10 @@ class BrowserPageSource(PageSource):
         """Quit the browser; safe to call when ``open()`` failed or was never called.
 
         Never raises, so it can run in a ``finally`` without hiding the error that made the
-        run close. A browser that does not quit cleanly, or a chromedriver that can no longer
-        be reached, is reported as a warning through Python's ``logging`` (logger
+        run close. A browser given up because a command was not answered is ended with all
+        its processes at once (``GuardedChrome``), without waiting for it again. A browser
+        that does not quit cleanly, or a chromedriver that can no longer be reached, is
+        reported as a warning through Python's ``logging`` (logger
         ``scrapelab.core.sources.browser_page_source``), not in the run's activity log.
         """
         driver = self._driver
@@ -235,7 +246,8 @@ class BrowserPageSource(PageSource):
             state = self._ready_state(driver, address)
             if state is not None:
                 shown = self._shown_address(driver, address)
-                self._recorder.capture(driver, shown, page_number, FrameStage.LOADING)
+                stage = FrameStage.LOADING
+                self._recorder.capture(driver, shown, page_number, stage, self._cancel)
                 if state == LOADED_STATE:
                     self._check_not_error_page(driver, address)
                     return shown
@@ -367,10 +379,14 @@ class BrowserPageSource(PageSource):
     def _failure(self, error: Exception, address: str) -> ScraperError:
         """Translate a driver error into a project error.
 
-        Chrome's own timeout is a ``FetchError``. Every other Selenium error, and a lost or
-        silent connection to chromedriver (``urllib3`` errors and ``OSError``), is a
+        After Stop was pressed every failure is a ``RunCancelledError``, so a stopped run
+        ends as cancelled even when the command it was waiting for failed. Otherwise Chrome's
+        own timeout is a ``FetchError``, and every other Selenium error, and a lost or silent
+        connection to chromedriver (``urllib3`` errors and ``OSError``), is a
         ``BrowserError``.
         """
+        if self._cancel.is_cancelled:
+            return RunCancelledError(f"stopped while Chrome was working on {address}: {error}")
         if isinstance(error, TimeoutException):
             return FetchError(f"{address} timed out in Chrome: {error.msg}")
         if isinstance(error, WebDriverException):

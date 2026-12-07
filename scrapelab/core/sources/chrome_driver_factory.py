@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import Final
 
 from selenium.common.exceptions import WebDriverException
-from selenium.webdriver import Chrome, ChromeOptions
+from selenium.webdriver import ChromeOptions
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.remote.remote_connection import RemoteConnection
 from selenium.webdriver.remote.webdriver import WebDriver
@@ -21,9 +21,13 @@ from scrapelab.core.limits import (
     USER_AGENT,
 )
 from scrapelab.core.sources.driver_factory import DriverFactory
+from scrapelab.core.sources.guarded_chrome import GuardedChrome
 
 DRIVER_ERRORS: Final[tuple[type[Exception], ...]] = (WebDriverException, HTTPError, OSError)
 MILLISECONDS_PER_SECOND: Final[int] = 1_000
+POOL_MANAGER_ARGS_KEY: Final[str] = "init_args_for_pool_manager"
+RETRIES_ARGUMENT: Final[str] = "retries"
+COMMAND_RETRIES: Final[bool] = False
 PAGE_LOAD_STRATEGY: Final[str] = "none"
 CHROME_ARGUMENTS: Final[tuple[str, ...]] = (
     "--headless=new",
@@ -55,10 +59,17 @@ class ChromeDriverFactory(DriverFactory):
     page area, so every preview picture and every scroll step has that size. Requests carry
     ``USER_AGENT``. With the page-load strategy ``"none"``, ``driver.get()`` returns at once,
     which lets the caller take pictures while the page is still loading; page loads and
-    scripts are bounded by ``PAGE_LOAD_TIMEOUT_SECONDS``. Every later command to
-    chromedriver waits at most ``DRIVER_COMMAND_TIMEOUT_SECONDS`` for its answer, so a stuck
-    chromedriver ends the run with ``BrowserError`` instead of hanging it. The very first
-    command, which opens the browser session inside ``create()``, is still bounded by
+    scripts are bounded by ``PAGE_LOAD_TIMEOUT_SECONDS``.
+
+    Every later command to chromedriver waits at most ``DRIVER_COMMAND_TIMEOUT_SECONDS`` for
+    its answer and is sent once: the connection to chromedriver is opened anew for each
+    command (Selenium's ``keep_alive=False``) with ``urllib3`` retries turned off, set
+    through Selenium's ``ClientConfig`` (``init_args_for_pool_manager``). Without that,
+    ``urllib3`` sends a timed-out ``GET`` such as a screenshot up to three times more, so one
+    command could take four times the limit. A command that gets no answer in time makes the
+    browser given up (see ``GuardedChrome``), which ends the run with ``BrowserError``
+    instead of hanging it, and its ``quit()`` then ends Chrome's processes too. The very
+    first command, which opens the browser session inside ``create()``, is still bounded by
     Selenium's own default for Chrome (120 s in Selenium 4.54), since Selenium offers no
     supported way to change it for ``Chrome``.
 
@@ -76,14 +87,14 @@ class ChromeDriverFactory(DriverFactory):
         The caller owns the browser and must call its ``quit()`` when done.
 
         Returns:
-            A running headless Chrome, ready to load pages.
+            A running headless ``GuardedChrome``, ready to load pages.
 
         Raises:
             BrowserError: If Chrome or chromedriver cannot be found, started or reached, or
                 the browser refuses the command timeout or the preview window size.
         """
         try:
-            driver = Chrome(options=self._options(), service=self._service())
+            driver = GuardedChrome(self._options(), self._service())
         except WebDriverException as error:
             raise BrowserError(f"headless Chrome could not be started: {error.msg}") from error
         except (HTTPError, OSError) as error:
@@ -95,8 +106,8 @@ class ChromeDriverFactory(DriverFactory):
             raise
         return driver
 
-    def _configure(self, driver: Chrome) -> None:
-        """Bound every further command to chromedriver, then force the page area's size.
+    def _configure(self, driver: GuardedChrome) -> None:
+        """Bound every further command to chromedriver and send it once; set the page area.
 
         Raises:
             BrowserError: If the driver has no connection whose timeout can be set, or the
@@ -106,13 +117,16 @@ class ChromeDriverFactory(DriverFactory):
         if not isinstance(executor, RemoteConnection):
             raise BrowserError("headless Chrome started without a connection to chromedriver")
         executor.client_config.timeout = DRIVER_COMMAND_TIMEOUT_SECONDS
+        executor.client_config.init_args_for_pool_manager = {
+            POOL_MANAGER_ARGS_KEY: {RETRIES_ARGUMENT: COMMAND_RETRIES}
+        }
         try:
             driver.execute_cdp_cmd(VIEWPORT_COMMAND, dict(VIEWPORT_METRICS))
         except DRIVER_ERRORS as error:
             message = f"headless Chrome refused the preview window size: {error}"
             raise BrowserError(message) from error
 
-    def _quit_quietly(self, driver: Chrome) -> None:
+    def _quit_quietly(self, driver: GuardedChrome) -> None:
         """Quit a browser that could not be set up; a failure is only logged with ``logging``."""
         try:
             driver.quit()

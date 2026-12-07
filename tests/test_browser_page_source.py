@@ -3,13 +3,14 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Final
 
 import pytest
 import requests
 from parsel import Selector
 from urllib3.connectionpool import HTTPConnectionPool
-from urllib3.exceptions import MaxRetryError
+from urllib3.exceptions import MaxRetryError, ReadTimeoutError
 
 from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.errors import (
@@ -19,7 +20,11 @@ from scrapelab.core.errors import (
     RunCancelledError,
     UrlNotAllowedError,
 )
-from scrapelab.core.limits import MAX_LOADING_FRAMES, PAGE_LOAD_TIMEOUT_SECONDS
+from scrapelab.core.limits import (
+    DRIVER_COMMAND_TIMEOUT_SECONDS,
+    MAX_LOADING_FRAMES,
+    PAGE_LOAD_TIMEOUT_SECONDS,
+)
 from scrapelab.core.models import FetchedPage, FrameStage
 from scrapelab.core.policy.robots_gate import RobotsGate
 from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
@@ -30,6 +35,7 @@ from scrapelab.core.sources.browser_page_source import (
 )
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
 from scrapelab.core.sources.frame_recorder import OUTLINE_STYLE, FrameRecorder
+from scrapelab.core.sources.guarded_chrome import GuardedChrome
 from tests.support.fake_driver_factory import FakeDriverFactory
 from tests.support.fake_web_driver import PNG_SIGNATURE, FakeWebDriver
 from tests.support.recording_observer import RecordingObserver
@@ -47,6 +53,18 @@ PROMPT_SECONDS: Final[float] = 3.0
 SLOW_PAGE_SECONDS: Final[float] = 20.0
 ROBOTS_PATH: Final[str] = "/robots.txt"
 SOURCE_LOGGER: Final[str] = "scrapelab.core.sources.browser_page_source"
+HUNG_COMMAND: Final[ReadTimeoutError] = ReadTimeoutError(
+    HTTPConnectionPool("127.0.0.1", 9), "/session/1/screenshot", "Read timed out."
+)
+BUSY_PAGE: Final[str] = "busy.html"
+BUSY_PAGE_HTML: Final[str] = (
+    "<html><body><h1>busy</h1><script>"
+    "addEventListener('load', () => setTimeout(() => { while (true) {} }, 500));"
+    "</script></body></html>"
+)
+HANG_BOUND_SECONDS: Final[float] = DRIVER_COMMAND_TIMEOUT_SECONDS + 5.0
+BUSY_STOP_AFTER_SECONDS: Final[float] = 3.0
+QUICK_CLOSE_SECONDS: Final[float] = 5.0
 STAGE_ORDER: Final[list[FrameStage]] = [
     FrameStage.LOADING,
     FrameStage.SCROLLING,
@@ -259,6 +277,41 @@ class TestBrowserPageSourceWithoutChrome:
             self._fetch_once(source, START_URL)
         assert raised.value.__cause__ is error
         assert driver.quit_count == 1
+
+    def test_hung_picture_after_stop_ends_as_cancelled(
+        self, http_session: requests.Session
+    ) -> None:
+        """A Stop pressed while a loading picture hangs gives ``RunCancelledError``."""
+        cancel = CancelFlag()
+        driver = FakeWebDriver(screenshot_error=HUNG_COMMAND, stop_on_screenshot=cancel)
+        source = self._source(FakeDriverFactory(driver), http_session, cancel=cancel)
+        with pytest.raises(RunCancelledError) as raised:
+            self._fetch_once(source, START_URL)
+        assert raised.value.__cause__ is HUNG_COMMAND
+        assert driver.page_source_reads == 0
+
+    def test_hung_picture_without_stop_is_a_browser_error(
+        self, http_session: requests.Session
+    ) -> None:
+        """A loading picture chromedriver never answers ends the fetch, nothing more is sent."""
+        driver = FakeWebDriver(loading_steps=3, screenshot_error=HUNG_COMMAND)
+        source = self._source(FakeDriverFactory(driver), http_session)
+        with pytest.raises(BrowserError, match="chromedriver did not answer"):
+            self._fetch_once(source, START_URL)
+        assert (driver.screenshot_count, driver.ready_state_reads) == (1, 1)
+        assert driver.quit_count == 1
+
+    def test_failed_command_after_stop_ends_as_cancelled(
+        self, http_session: requests.Session
+    ) -> None:
+        """Any browser command that fails once Stop was pressed gives ``RunCancelledError``."""
+        cancel = CancelFlag()
+        error = ConnectionResetError("chromedriver went away")
+        driver = FakeWebDriver(stop_on_screenshot=cancel, error_after_stop=error)
+        source = self._source(FakeDriverFactory(driver), http_session, cancel=cancel)
+        with pytest.raises(RunCancelledError, match="Chrome was working on") as raised:
+            self._fetch_once(source, START_URL)
+        assert raised.value.__cause__ is error
 
     def test_close_logs_a_failing_quit_and_does_not_raise(
         self, http_session: requests.Session, caplog: pytest.LogCaptureFixture
@@ -509,3 +562,84 @@ class TestBrowserPageSourceFailures:
         robots = RobotsGate(session, policy, RobotsRuleFinder())
         recorder = FrameRecorder(observer, (CARD_SELECTOR,))
         return BrowserPageSource(ChromeDriverFactory(), policy, robots, recorder, cancel)
+
+
+@pytest.mark.browser
+class TestBrowserPageSourceBusyPage:
+    """Checks a page whose JavaScript keeps Chrome busy for ever, in a real headless Chrome."""
+
+    def test_busy_page_fails_once_and_close_ends_chrome(
+        self, tmp_path: Path, http_session: requests.Session
+    ) -> None:
+        """Without Stop the fetch fails after one command timeout; ``close()`` ends Chrome."""
+        driver, elapsed, error = self._fetch_busy(tmp_path, http_session, None)
+        assert isinstance(error, BrowserError)
+        assert not isinstance(error, RunCancelledError)
+        assert elapsed < HANG_BOUND_SECONDS
+        self._assert_browser_ended(driver)
+
+    def test_stop_during_the_hang_ends_as_cancelled(
+        self, tmp_path: Path, http_session: requests.Session
+    ) -> None:
+        """A Stop pressed while the page hangs ends the fetch with ``RunCancelledError``."""
+        driver, elapsed, error = self._fetch_busy(tmp_path, http_session, BUSY_STOP_AFTER_SECONDS)
+        assert isinstance(error, RunCancelledError)
+        assert elapsed < HANG_BOUND_SECONDS
+        self._assert_browser_ended(driver)
+
+    def _fetch_busy(
+        self, folder: Path, session: requests.Session, stop_after: float | None
+    ) -> tuple[GuardedChrome, float, Exception]:
+        """Fetch the busy page in a real Chrome, pressing Stop after a delay when given.
+
+        Returns:
+            The browser (still open), the seconds ``fetch()`` took and the error it raised.
+
+        Raises:
+            AssertionError: If ``fetch()`` returns instead of raising.
+        """
+        (folder / BUSY_PAGE).write_text(BUSY_PAGE_HTML, encoding="utf-8")
+        site = SampleSite(folder)
+        site.start()
+        try:
+            driver = ChromeDriverFactory().create()
+            assert isinstance(driver, GuardedChrome)
+            cancel = CancelFlag()
+            policy = UrlPolicy(site.url("/"))
+            robots = RobotsGate(session, policy, RobotsRuleFinder())
+            recorder = FrameRecorder(RecordingObserver(), ("h1",))
+            source = BrowserPageSource(FakeDriverFactory(driver), policy, robots, recorder, cancel)
+            source.open()
+            timer = threading.Timer(stop_after or 0.0, cancel.cancel)
+            began = time.monotonic()
+            if stop_after is not None:
+                timer.start()
+            try:
+                source.fetch(site.url(f"/{BUSY_PAGE}"), 1)
+            except (BrowserError, FetchError, RunCancelledError) as error:
+                elapsed = time.monotonic() - began
+                self._close_and_time(source)
+                return driver, elapsed, error
+            finally:
+                timer.cancel()
+                source.close()
+        finally:
+            site.stop()
+        raise AssertionError("the busy page was fetched")
+
+    def _close_and_time(self, source: BrowserPageSource) -> None:
+        """Close the source and check that closing a hung browser takes only moments."""
+        began = time.monotonic()
+        source.close()
+        assert time.monotonic() - began < QUICK_CLOSE_SECONDS
+
+    def _assert_browser_ended(self, driver: GuardedChrome) -> None:
+        """Check that chromedriver has exited and Chrome no longer listens for commands."""
+        assert driver.is_given_up
+        process = driver.service.process
+        assert process is not None
+        assert process.poll() is not None
+        address = driver.capabilities["goog:chromeOptions"]["debuggerAddress"]
+        host, _, port = str(address).rpartition(":")
+        with pytest.raises(OSError):
+            socket.create_connection((host, int(port)), timeout=PROMPT_SECONDS).close()

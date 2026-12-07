@@ -1,8 +1,9 @@
 from typing import Final
 
-from selenium.common.exceptions import TimeoutException, WebDriverException
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.remote.webdriver import WebDriver
 
+from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.sources.browser_page_source import DOCUMENT_URL_SCRIPT, READY_STATE_SCRIPT
 from scrapelab.core.sources.frame_recorder import AT_BOTTOM_SCRIPT, OUTLINE_SCRIPT
 
@@ -23,8 +24,10 @@ class FakeWebDriver(WebDriver):
     window, the HTML and the script timeout. Tests can script a navigation Chrome has not
     committed yet (its ready-state reads time out), a page that stays loading for a number of
     steps (or for ever), an address that changes while the page loads, a connection to
-    chromedriver that fails on every command, and a ``quit()`` that fails. Any other script
-    answers ``None``. No connection is opened, so the base class is never initialised.
+    chromedriver that fails on every command, a screenshot that fails (also as a command
+    chromedriver never answers, optionally with Stop pressed while it hangs), and a
+    ``quit()`` that fails. Any other script answers ``None``. No connection is opened, so the
+    base class is never initialised.
 
     Attributes:
         visited: Every address passed to ``get()``, oldest first.
@@ -33,18 +36,21 @@ class FakeWebDriver(WebDriver):
         page_source_reads: How many times the HTML was read.
         ready_state_reads: How many times the ready state was read since the last ``get()``.
         script_timeouts: Every script timeout set, in seconds, oldest first.
+        scripts_run: Every script passed to ``execute_script()``, oldest first.
     """
 
     def __init__(
         self,
         ready_state: str = "complete",
         screenshot: bytes = FAKE_PNG,
-        screenshot_error: WebDriverException | None = None,
+        screenshot_error: Exception | None = None,
         loading_steps: int = 0,
         uncommitted_steps: int = 0,
         addresses: tuple[str, ...] = (),
         command_error: Exception | None = None,
         quit_error: Exception | None = None,
+        stop_on_screenshot: CancelFlag | None = None,
+        error_after_stop: Exception | None = None,
     ) -> None:
         """Create a browser stand-in.
 
@@ -52,7 +58,9 @@ class FakeWebDriver(WebDriver):
             ready_state: What ``document.readyState`` answers once the loading steps are
                 over; anything but ``"complete"`` makes a page that never finishes.
             screenshot: The picture every screenshot returns.
-            screenshot_error: Raised by every screenshot instead, when given.
+            screenshot_error: Raised by every screenshot instead, when given: a
+                ``WebDriverException`` for a picture Chrome refuses, a ``urllib3`` error for a
+                command chromedriver did not answer in time.
             loading_steps: How many ready-state reads after each ``get()`` answer
                 ``"loading"`` before ``ready_state`` is answered; counted after the
                 uncommitted steps.
@@ -64,6 +72,10 @@ class FakeWebDriver(WebDriver):
             command_error: Raised by every command except ``quit()`` when given, as a
                 chromedriver that died raises ``urllib3`` errors or ``OSError``.
             quit_error: Raised by ``quit()`` after it is counted, when given.
+            stop_on_screenshot: Raised (cancelled) at every screenshot before it answers or
+                fails, as a Stop pressed while the command was in flight, when given.
+            error_after_stop: Raised by every command except ``quit()`` once
+                ``stop_on_screenshot`` has been raised, when both are given.
 
         Raises:
             ValueError: If ``loading_steps`` or ``uncommitted_steps`` is negative.
@@ -73,12 +85,15 @@ class FakeWebDriver(WebDriver):
             raise ValueError(message)
         self._ready_state: Final[str] = ready_state
         self._screenshot: Final[bytes] = screenshot
-        self._screenshot_error: Final[WebDriverException | None] = screenshot_error
+        self._screenshot_error: Final[Exception | None] = screenshot_error
         self._loading_steps: Final[int] = loading_steps
         self._uncommitted_steps: Final[int] = uncommitted_steps
         self._addresses: Final[tuple[str, ...]] = addresses
         self._command_error: Final[Exception | None] = command_error
         self._quit_error: Final[Exception | None] = quit_error
+        self._stop_on_screenshot: Final[CancelFlag | None] = stop_on_screenshot
+        self._error_after_stop: Final[Exception | None] = error_after_stop
+        self._scripts_run: Final[list[str]] = []
         self._visited: Final[list[str]] = []
         self._script_timeouts: Final[list[float]] = []
         self._screenshot_count = 0
@@ -119,6 +134,11 @@ class FakeWebDriver(WebDriver):
     def script_timeouts(self) -> tuple[float, ...]:
         """Every script timeout set, in seconds, oldest first."""
         return tuple(self._script_timeouts)
+
+    @property
+    def scripts_run(self) -> tuple[str, ...]:
+        """Every script passed to ``execute_script()``, oldest first."""
+        return tuple(self._scripts_run)
 
     @property
     def current_url(self) -> str:
@@ -167,8 +187,14 @@ class FakeWebDriver(WebDriver):
             steps), the current address for the document-address script, True for the
             bottom-of-page script, an empty outline answer for the outline script, otherwise
             ``None``.
+
+        Raises:
+            OverflowError: If more than ``MAX_RECORDED_CALLS`` scripts were recorded.
         """
         self._fail_if_asked()
+        if len(self._scripts_run) >= MAX_RECORDED_CALLS:
+            raise OverflowError(f"more than {MAX_RECORDED_CALLS} scripts recorded")
+        self._scripts_run.append(script)
         if script == READY_STATE_SCRIPT or READY_STATE_SCRIPT_MARK in script:
             return self._next_ready_state()
         if script == DOCUMENT_URL_SCRIPT:
@@ -200,10 +226,12 @@ class FakeWebDriver(WebDriver):
             The picture given to the constructor.
 
         Raises:
-            WebDriverException: The configured ``screenshot_error``, when there is one.
+            Exception: The configured ``screenshot_error``, when there is one.
         """
         self._fail_if_asked()
         self._screenshot_count += 1
+        if self._stop_on_screenshot is not None:
+            self._stop_on_screenshot.cancel()
         if self._screenshot_error is not None:
             raise self._screenshot_error
         return self._screenshot
@@ -236,6 +264,12 @@ class FakeWebDriver(WebDriver):
         return self._ready_state
 
     def _fail_if_asked(self) -> None:
-        """Raise the configured ``command_error``, as a lost chromedriver would."""
+        """Raise the configured ``command_error``, as a lost chromedriver would.
+
+        Once ``stop_on_screenshot`` has been raised, ``error_after_stop`` is raised as well.
+        """
         if self._command_error is not None:
             raise self._command_error
+        stop = self._stop_on_screenshot
+        if self._error_after_stop is not None and stop is not None and stop.is_cancelled:
+            raise self._error_after_stop

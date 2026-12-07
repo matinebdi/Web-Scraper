@@ -8,19 +8,28 @@ from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
 from urllib3.connectionpool import HTTPConnectionPool
-from urllib3.exceptions import MaxRetryError
+from urllib3.exceptions import MaxRetryError, ReadTimeoutError
 
 from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.errors import BrowserError, RunCancelledError
 from scrapelab.core.limits import MAX_HIGHLIGHTED_ELEMENTS, MAX_SCREENSHOT_BYTES, MAX_SCROLL_STEPS
 from scrapelab.core.models import FrameStage, LogLevel
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
-from scrapelab.core.sources.frame_recorder import OUTLINE_STYLE, FrameRecorder
+from scrapelab.core.sources.frame_recorder import (
+    OUTLINE_SCRIPT,
+    OUTLINE_STYLE,
+    REMOVE_OUTLINE_SCRIPT,
+    SCROLL_SCRIPT,
+    FrameRecorder,
+)
 from tests.support.fake_web_driver import PNG_SIGNATURE, FakeWebDriver
 from tests.support.recording_observer import RecordingObserver
 from tests.support.sample_site import SampleSite
 
 PAGE_URL: Final[str] = "http://127.0.0.1/page.html"
+HUNG_COMMAND: Final[ReadTimeoutError] = ReadTimeoutError(
+    HTTPConnectionPool("127.0.0.1", 9), "/session/1/screenshot", "Read timed out."
+)
 CARD_SELECTOR: Final[str] = "article.card"
 LOAD_STEPS: Final[int] = 50
 LOAD_PAUSE_SECONDS: Final[float] = 0.1
@@ -59,7 +68,8 @@ class TestFrameRecorderCapture:
     def test_picture_is_reported_at_once(self) -> None:
         """One capture hands one frame, labelled as asked, to the observer."""
         observer = RecordingObserver()
-        FrameRecorder(observer, ()).capture(FakeWebDriver(), PAGE_URL, 3, FrameStage.LOADING)
+        recorder = FrameRecorder(observer, ())
+        recorder.capture(FakeWebDriver(), PAGE_URL, 3, FrameStage.LOADING, CancelFlag())
         assert observer.events == ("frame",)
         frame = observer.frames[0]
         assert (frame.page_url, frame.page_number, frame.stage) == (PAGE_URL, 3, FrameStage.LOADING)
@@ -70,7 +80,7 @@ class TestFrameRecorderCapture:
         """A picture over ``MAX_SCREENSHOT_BYTES`` is logged, not sent."""
         observer = RecordingObserver()
         driver = FakeWebDriver(screenshot=PNG_SIGNATURE + b"x" * MAX_SCREENSHOT_BYTES)
-        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING)
+        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING, CancelFlag())
         assert observer.frames == ()
         warnings = observer.messages_at(LogLevel.WARNING)
         assert len(warnings) == 1
@@ -81,14 +91,14 @@ class TestFrameRecorderCapture:
         observer = RecordingObserver()
         png = PNG_SIGNATURE + b"x" * (MAX_SCREENSHOT_BYTES - len(PNG_SIGNATURE))
         driver = FakeWebDriver(screenshot=png)
-        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING)
+        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING, CancelFlag())
         assert len(observer.frames) == 1
 
     def test_screenshot_failure_is_logged_and_not_raised(self) -> None:
         """A browser that cannot take a picture costs a warning, not the run."""
         observer = RecordingObserver()
         driver = FakeWebDriver(screenshot_error=WebDriverException("tab crashed"))
-        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 2, FrameStage.LOADING)
+        FrameRecorder(observer, ()).capture(driver, PAGE_URL, 2, FrameStage.LOADING, CancelFlag())
         assert observer.frames == ()
         assert observer.messages_at(LogLevel.WARNING) == (
             "No preview picture of page 2: tab crashed",
@@ -105,16 +115,33 @@ class TestFrameRecorderCapture:
         """A dead chromedriver is not a skipped picture: it raises ``BrowserError``."""
         observer = RecordingObserver()
         driver = FakeWebDriver(command_error=error)
+        recorder = FrameRecorder(observer, ())
         with pytest.raises(BrowserError, match="chromedriver did not answer") as raised:
-            FrameRecorder(observer, ()).capture(driver, PAGE_URL, 1, FrameStage.LOADING)
+            recorder.capture(driver, PAGE_URL, 1, FrameStage.LOADING, CancelFlag())
         assert raised.value.__cause__ is error
         assert observer.events == ()
+
+    def test_hung_command_after_stop_is_a_cancellation(self) -> None:
+        """A screenshot chromedriver never answers raises ``RunCancelledError`` after Stop."""
+        cancel = CancelFlag()
+        driver = FakeWebDriver(screenshot_error=HUNG_COMMAND, stop_on_screenshot=cancel)
+        recorder = FrameRecorder(RecordingObserver(), ())
+        with pytest.raises(RunCancelledError, match="stopped") as raised:
+            recorder.capture(driver, PAGE_URL, 1, FrameStage.LOADING, cancel)
+        assert raised.value.__cause__ is HUNG_COMMAND
+
+    def test_hung_command_without_stop_is_a_browser_error(self) -> None:
+        """A screenshot chromedriver never answers is a lost browser while the run goes on."""
+        driver = FakeWebDriver(screenshot_error=HUNG_COMMAND)
+        recorder = FrameRecorder(RecordingObserver(), ())
+        with pytest.raises(BrowserError, match="chromedriver did not answer"):
+            recorder.capture(driver, PAGE_URL, 1, FrameStage.LOADING, CancelFlag())
 
     def test_page_number_below_one_is_refused(self) -> None:
         """Pages are numbered from 1."""
         recorder = FrameRecorder(RecordingObserver(), ())
         with pytest.raises(ValueError, match="page_number"):
-            recorder.capture(FakeWebDriver(), PAGE_URL, 0, FrameStage.LOADING)
+            recorder.capture(FakeWebDriver(), PAGE_URL, 0, FrameStage.LOADING, CancelFlag())
 
     def test_blank_selector_is_refused(self) -> None:
         """A blank highlight selector is a mistake in the job, caught at once."""
@@ -143,6 +170,31 @@ class TestFrameRecorderScanWithoutChrome:
             FrameRecorder(observer, (CARD_SELECTOR,)).scan(driver, PAGE_URL, 1, cancel)
         assert observer.frames == ()
         assert driver.screenshot_count == 0
+
+    def test_hung_screenshot_ends_the_scan_without_another_command(self) -> None:
+        """After a command chromedriver did not answer, no script is sent to the page."""
+        driver = FakeWebDriver(screenshot_error=HUNG_COMMAND)
+        recorder = FrameRecorder(RecordingObserver(), (CARD_SELECTOR,))
+        with pytest.raises(BrowserError, match="chromedriver did not answer"):
+            recorder.scan(driver, PAGE_URL, 1, CancelFlag())
+        assert driver.screenshot_count == 1
+        assert driver.scripts_run == (SCROLL_SCRIPT,)
+
+    def test_stop_while_a_screenshot_hangs_ends_the_scan_as_cancelled(self) -> None:
+        """A Stop pressed during a hung screenshot ends the scan with ``RunCancelledError``."""
+        cancel = CancelFlag()
+        driver = FakeWebDriver(screenshot_error=HUNG_COMMAND, stop_on_screenshot=cancel)
+        recorder = FrameRecorder(RecordingObserver(), (CARD_SELECTOR,))
+        with pytest.raises(RunCancelledError):
+            recorder.scan(driver, PAGE_URL, 1, cancel)
+        assert driver.scripts_run == (SCROLL_SCRIPT,)
+
+    def test_outline_is_removed_after_the_matched_picture(self) -> None:
+        """A scan that succeeds removes the outline as its last command."""
+        driver = FakeWebDriver()
+        recorder = FrameRecorder(RecordingObserver(), (CARD_SELECTOR,))
+        recorder.scan(driver, PAGE_URL, 1, CancelFlag())
+        assert driver.scripts_run[-2:] == (OUTLINE_SCRIPT, REMOVE_OUTLINE_SCRIPT)
 
     def test_lost_chromedriver_while_scrolling_is_a_browser_error(self) -> None:
         """A dead chromedriver during a scan raises ``BrowserError``."""

@@ -29,11 +29,23 @@ class TestLimits:
         assert limits.RUNNER_STOP_TIMEOUT_SECONDS > limits.PAGE_LOAD_TIMEOUT_SECONDS
         assert limits.RUNNER_STOP_TIMEOUT_SECONDS > limits.REQUEST_TIMEOUT_SECONDS
 
-    def test_driver_command_timeout_outlasts_a_page_load(self) -> None:
-        """A browser command that is part of loading a page is not cut off before the page is."""
-        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS == 60.0
-        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS > limits.PAGE_LOAD_TIMEOUT_SECONDS
-        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS > limits.REQUEST_TIMEOUT_SECONDS
+    def test_hung_browser_command_ends_well_before_the_window_gives_up(self) -> None:
+        """A hung browser command, plus closing the browser, ends before the window stops waiting.
+
+        One command waits at most ``DRIVER_COMMAND_TIMEOUT_SECONDS``, then the page is given
+        up; closing a hung browser takes moments, so the run ends well within
+        ``RUNNER_STOP_TIMEOUT_SECONDS``.
+        """
+        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS == 15.0
+        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS + 5.0 < limits.RUNNER_STOP_TIMEOUT_SECONDS
+
+    def test_table_limits_allow_a_full_dataset(self) -> None:
+        """The page's cell limit holds a large table, and every dataset can be inspected."""
+        assert limits.MAX_TABLES_PER_PAGE == 200
+        assert limits.MAX_TABLE_CELLS_PER_PAGE == 1_000_000
+        assert limits.MAX_TABLE_DEPTH == 10
+        assert limits.MAX_TABLES_PER_PAGE > limits.MAX_DATASETS
+        assert limits.MAX_TABLE_CELLS_PER_PAGE >= limits.MAX_ROWS_PER_DATASET * 20
 
     def test_column_limit_holds_every_record_field(self) -> None:
         """A dataset can always hold ``page_url`` and every field a selector job may declare."""
@@ -61,6 +73,9 @@ class TestLimits:
             limits.MAX_FIELDS,
             limits.MAX_ROWS_PER_DATASET,
             limits.MAX_DATASETS,
+            limits.MAX_TABLES_PER_PAGE,
+            limits.MAX_TABLE_CELLS_PER_PAGE,
+            limits.MAX_TABLE_DEPTH,
             limits.MAX_JSON_LD_NODES,
             limits.MAX_LOG_LINES,
             limits.MAX_SCROLL_STEPS,

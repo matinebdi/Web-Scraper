@@ -16,6 +16,7 @@ from scrapelab.core.limits import (
 )
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
 from scrapelab.core.sources.driver_factory import DriverFactory
+from scrapelab.core.sources.guarded_chrome import GuardedChrome
 from tests.support.fake_web_driver import PNG_SIGNATURE
 from tests.support.sample_site import SampleSite
 
@@ -69,7 +70,16 @@ class TestChromeDriverFactoryBrowser:
         """The client waits at most ``DRIVER_COMMAND_TIMEOUT_SECONDS`` for chromedriver."""
         executor = chrome.command_executor
         assert isinstance(executor, RemoteConnection)
-        assert executor.client_config.timeout == DRIVER_COMMAND_TIMEOUT_SECONDS
+        assert executor.client_config.timeout == DRIVER_COMMAND_TIMEOUT_SECONDS == 15.0
+
+    def test_every_command_is_sent_once(self, chrome: WebDriver) -> None:
+        """Each command gets a new connection with ``urllib3`` retries turned off."""
+        assert isinstance(chrome, GuardedChrome)
+        executor = chrome.command_executor
+        assert isinstance(executor, RemoteConnection)
+        assert executor.client_config.keep_alive is False
+        pool_arguments = executor.client_config.init_args_for_pool_manager
+        assert pool_arguments == {"init_args_for_pool_manager": {"retries": False}}
 
     @pytest.mark.skipif(sys.platform != "win32", reason="console windows exist only on Windows")
     def test_chromedriver_opens_no_console_window_on_windows(self, chrome: WebDriver) -> None:

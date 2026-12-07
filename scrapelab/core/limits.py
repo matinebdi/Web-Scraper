@@ -9,7 +9,8 @@ MAX_DELAY_SECONDS: Final[float] = 60.0
 
 REQUEST_TIMEOUT_SECONDS: Final[float] = 15.0
 PAGE_LOAD_TIMEOUT_SECONDS: Final[float] = 30.0
-DRIVER_COMMAND_TIMEOUT_SECONDS: Final[float] = 60.0
+# Ordinary browser commands take well under a second; a hung one must not hold the run longer.
+DRIVER_COMMAND_TIMEOUT_SECONDS: Final[float] = 15.0
 MAX_REDIRECTS: Final[int] = 5
 MAX_RESPONSE_BYTES: Final[int] = 5_000_000
 MAX_URL_LENGTH: Final[int] = 2_000
@@ -18,6 +19,12 @@ MAX_FIELDS: Final[int] = 20
 MAX_ROWS_PER_DATASET: Final[int] = 50_000
 MAX_COLUMNS_PER_DATASET: Final[int] = 500
 MAX_DATASETS: Final[int] = 40
+# Tables on one page, nested ones included; a page with more is layout or a trap, not data.
+MAX_TABLES_PER_PAGE: Final[int] = 200
+# Cells read from one page's tables; bounds the time one page's tables take to read.
+MAX_TABLE_CELLS_PER_PAGE: Final[int] = 1_000_000
+# Tables read inside other tables; deeper ones are page layout, and nesting is a cheap trap.
+MAX_TABLE_DEPTH: Final[int] = 10
 MAX_JSON_LD_NODES: Final[int] = 5_000
 MAX_LOG_LINES: Final[int] = 2_000
 
