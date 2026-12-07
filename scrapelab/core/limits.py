@@ -1,0 +1,35 @@
+from typing import Final
+
+USER_AGENT: Final[str] = "scrapelab-educational/1.0"
+
+MAX_PAGES: Final[int] = 50
+DEFAULT_DELAY_SECONDS: Final[float] = 2.0
+MIN_DELAY_SECONDS: Final[float] = 1.0
+MAX_DELAY_SECONDS: Final[float] = 60.0
+
+REQUEST_TIMEOUT_SECONDS: Final[float] = 15.0
+PAGE_LOAD_TIMEOUT_SECONDS: Final[float] = 30.0
+MAX_REDIRECTS: Final[int] = 5
+MAX_RESPONSE_BYTES: Final[int] = 5_000_000
+MAX_URL_LENGTH: Final[int] = 2_000
+
+MAX_FIELDS: Final[int] = 20
+MAX_ROWS_PER_DATASET: Final[int] = 50_000
+MAX_DATASETS: Final[int] = 40
+MAX_JSON_LD_NODES: Final[int] = 5_000
+MAX_LOG_LINES: Final[int] = 2_000
+
+PREVIEW_WINDOW_WIDTH: Final[int] = 1_280
+PREVIEW_WINDOW_HEIGHT: Final[int] = 800
+PREVIEW_FRAME_INTERVAL_SECONDS: Final[float] = 0.3
+MAX_LOADING_FRAMES: Final[int] = 100
+MAX_SCROLL_STEPS: Final[int] = 6
+SCROLL_PAUSE_SECONDS: Final[float] = 0.4
+MAX_HIGHLIGHTED_ELEMENTS: Final[int] = 500
+MAX_SCREENSHOT_BYTES: Final[int] = 4_000_000
+MAX_HTML_PREVIEW_CHARS: Final[int] = 200_000
+MAX_PREVIEW_PAGES: Final[int] = 12
+
+MAX_RECIPES: Final[int] = 200
+MAX_HISTORY_RECORDS: Final[int] = 500
+RUNNER_STOP_TIMEOUT_SECONDS: Final[float] = 45.0
