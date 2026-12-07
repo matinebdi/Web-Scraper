@@ -1,0 +1,27 @@
+[project]
+name = "web-scraper"
+version = "0.1.0"
+description = "Educational desktop application: paste a page address and scrape it without writing code."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "cssselect>=1.6.0",
+    "openpyxl>=3.1.5",
+    "parsel>=1.12.1",
+    "protego>=0.7.0",
+    "pyside6-essentials>=6.12.1",
+    "requests>=2.34.2",
+    "selenium>=4.53.0",
+]
+
+[dependency-groups]
+dev = [
+    "beautifulsoup4>=4.15.0",
+    "pytest>=9.2.0",
+    "pytest-qt>=4.5.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = ["browser: needs a real headless Chrome on this machine"]
