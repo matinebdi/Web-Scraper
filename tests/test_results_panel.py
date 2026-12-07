@@ -1,0 +1,246 @@
+from typing import Final
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QLabel, QPlainTextEdit, QPushButton, QTabBar, QTableView, QWidget
+from PySide6.QtTest import QTest
+from pytestqt.qtbot import QtBot
+
+from scrapelab.core.limits import MAX_DATASETS
+from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, RobotsVerdict
+from scrapelab.ui.panels.dataset_table_model import DatasetTableModel
+from scrapelab.ui.panels.preview_panel import PreviewPanel
+from scrapelab.ui.panels.results_panel import ResultsPanel
+
+PAGE: Final[str] = "https://books.toscrape.com/catalogue/page-1.html"
+LEFT: Final[Qt.MouseButton] = Qt.MouseButton.LeftButton
+REFUSED_ADDRESS: Final[str] = "https://example.com/private/report"
+ROBOTS_URL: Final[str] = "https://example.com/robots.txt"
+RULE: Final[str] = "User-agent: *\nDisallow: /private/"
+BLOCKED: Final[RobotsVerdict] = RobotsVerdict(REFUSED_ADDRESS, False, ROBOTS_URL, RULE)
+EXPORT_BUTTONS: Final[tuple[tuple[str, ExportFormat], ...]] = (
+    ("exportCsvButton", ExportFormat.CSV),
+    ("exportJsonButton", ExportFormat.JSON),
+    ("exportExcelButton", ExportFormat.XLSX),
+    ("exportSqliteButton", ExportFormat.SQLITE),
+)
+GROWTH_STEPS: Final[int] = 10
+SETTLE_MILLISECONDS: Final[int] = 20
+
+
+class ResultsPanelChecks:
+    """Shared helpers of the results panel tests."""
+
+    @staticmethod
+    def _dataset(name: str, rows: int) -> Dataset:
+        """Make a dataset with a given name and number of rows."""
+        cells = tuple((PAGE, f"{name} {row}") for row in range(rows))
+        return Dataset(name, DatasetKind.LINKS, ("page_url", "text"), cells)
+
+    @staticmethod
+    def _tabs(panel: ResultsPanel) -> QTabBar:
+        """The panel's tab bar."""
+        tabs = panel.findChild(QTabBar, "resultTabs")
+        assert tabs is not None
+        return tabs
+
+    def _tab_texts(self, panel: ResultsPanel) -> list[str]:
+        """The texts of every tab, left to right."""
+        tabs = self._tabs(panel)
+        return [tabs.tabText(index) for index in range(tabs.count())]
+
+    @staticmethod
+    def _child(panel: ResultsPanel, kind: type[QWidget], name: str) -> QWidget:
+        """One child of the panel, by type and object name."""
+        child = panel.findChild(kind, name)
+        assert child is not None, name
+        return child
+
+
+@pytest.fixture
+def preview(qtbot: QtBot) -> PreviewPanel:
+    """Hand a test an empty preview panel.
+
+    Args:
+        qtbot: pytest-qt's helper; the results panel that takes the preview over owns it.
+
+    Returns:
+        A new preview panel.
+    """
+    return PreviewPanel()
+
+
+@pytest.fixture
+def panel(qtbot: QtBot, preview: PreviewPanel) -> ResultsPanel:
+    """Hand a test a results panel that is closed after the test.
+
+    Args:
+        qtbot: pytest-qt's helper, which owns the widget.
+        preview: The preview panel shown in the first tab.
+
+    Returns:
+        A new panel in its empty state.
+    """
+    widget = ResultsPanel(preview)
+    qtbot.addWidget(widget)
+    return widget
+
+
+class TestResultsPanelTabs(ResultsPanelChecks):
+    """Checks the tabs for no, one and several datasets."""
+
+    def test_empty_state_before_any_result(self, panel: ResultsPanel, preview: PreviewPanel) -> None:
+        """At first: Live preview and an empty Results tab, selected, with the hint shown."""
+        assert self._tab_texts(panel) == ["Live preview", "Results"]
+        assert self._tabs(panel).currentIndex() == 1
+        assert self._child(panel, QWidget, "resultsEmpty").isVisibleTo(panel)
+        assert preview.parent() is not None
+        assert panel.datasets() == ()
+
+    def test_one_dataset(self, panel: ResultsPanel) -> None:
+        """One dataset gives one tab with its name and row count, selected and shown."""
+        links = self._dataset("Links", 1_234)
+        panel.show_datasets((links,))
+        assert self._tab_texts(panel) == ["Live preview", "Links (1,234)"]
+        assert self._tabs(panel).currentIndex() == 1
+        assert panel.datasets() == (links,)
+        tables = panel.findChildren(QTableView, "datasetTable")
+        assert len(tables) == 1 and tables[0].isVisibleTo(panel)
+        model = tables[0].model()
+        assert isinstance(model, DatasetTableModel)
+        assert model.rowCount() == 1_234
+        summary = self._child(panel, QLabel, "datasetSummary")
+        assert isinstance(summary, QLabel)
+        assert "1,234 rows, 2 columns" in summary.text()
+
+    def test_several_datasets_keep_their_order(self, panel: ResultsPanel) -> None:
+        """Several datasets give one tab each, after Live preview, in the given order."""
+        datasets = (self._dataset("Table 1", 3), self._dataset("Links", 1), self._dataset("Meta", 0))
+        panel.show_datasets(datasets)
+        assert self._tab_texts(panel) == ["Live preview", "Table 1 (3)", "Links (1)", "Meta (0)"]
+        assert panel.datasets() == datasets
+
+    def test_tables_are_read_only(self, panel: ResultsPanel) -> None:
+        """No cell of a dataset table can be edited."""
+        panel.show_datasets((self._dataset("Links", 2),))
+        table = self._child(panel, QTableView, "datasetTable")
+        assert isinstance(table, QTableView)
+        assert table.editTriggers() == QTableView.EditTrigger.NoEditTriggers
+
+    def test_repeated_updates_reuse_the_tables(self, panel: ResultsPanel) -> None:
+        """Showing growing datasets once per page keeps one table and one model per tab."""
+        for step in range(1, GROWTH_STEPS + 1):
+            panel.show_datasets((self._dataset("Links", step), self._dataset("Images", step * 2)))
+        assert len(panel.findChildren(QTableView, "datasetTable")) == 2
+        assert len(panel.findChildren(DatasetTableModel)) == 2
+        assert self._tab_texts(panel) == ["Live preview", "Links (10)", "Images (20)"]
+
+    def test_fewer_datasets_delete_the_extra_tables(self, panel: ResultsPanel, qtbot: QtBot) -> None:
+        """Tables no longer needed are deleted, models included."""
+        panel.show_datasets(tuple(self._dataset(f"Set {n}", 1) for n in range(5)))
+        panel.show_datasets((self._dataset("Set 0", 1),))
+        qtbot.wait(SETTLE_MILLISECONDS)
+        assert len(panel.findChildren(QTableView, "datasetTable")) == 1
+        assert len(panel.findChildren(DatasetTableModel)) == 1
+
+    def test_selected_dataset_stays_selected_by_name(self, panel: ResultsPanel) -> None:
+        """The dataset the user was looking at stays selected when the tabs are rebuilt."""
+        panel.show_datasets((self._dataset("Links", 1), self._dataset("Images", 1)))
+        self._tabs(panel).setCurrentIndex(2)
+        panel.show_datasets(
+            (self._dataset("Headings", 1), self._dataset("Links", 2), self._dataset("Images", 5))
+        )
+        assert self._tabs(panel).tabText(self._tabs(panel).currentIndex()) == "Images (5)"
+
+    def test_live_preview_stays_selected(self, panel: ResultsPanel, preview: PreviewPanel) -> None:
+        """A user watching the live preview is not pulled away by new results."""
+        self._tabs(panel).setCurrentIndex(0)
+        panel.show_datasets((self._dataset("Links", 1),))
+        assert self._tabs(panel).currentIndex() == 0
+        assert preview.isVisibleTo(panel)
+
+    def test_too_many_datasets_are_refused(self, panel: ResultsPanel) -> None:
+        """More than ``MAX_DATASETS`` datasets are refused."""
+        too_many = tuple(self._dataset(f"Set {n}", 0) for n in range(MAX_DATASETS + 1))
+        with pytest.raises(ValueError, match=str(MAX_DATASETS)):
+            panel.show_datasets(too_many)
+
+    def test_clear_returns_to_the_empty_state(self, panel: ResultsPanel) -> None:
+        """After clear, only Live preview and the empty Results tab remain."""
+        panel.show_datasets((self._dataset("Links", 1), self._dataset("Images", 1)))
+        panel.clear()
+        assert self._tab_texts(panel) == ["Live preview", "Results"]
+        assert panel.datasets() == ()
+        assert self._child(panel, QWidget, "resultsEmpty").isVisibleTo(panel)
+
+
+class TestResultsPanelExport(ResultsPanelChecks):
+    """Checks when the export buttons are enabled and what they announce."""
+
+    def test_buttons_are_disabled_without_datasets(self, panel: ResultsPanel) -> None:
+        """Nothing can be exported before a result."""
+        for name, _ in EXPORT_BUTTONS:
+            assert not self._child(panel, QPushButton, name).isEnabled()
+
+    def test_buttons_are_enabled_with_datasets(self, panel: ResultsPanel) -> None:
+        """Every format can be exported while datasets are shown, and not after clear."""
+        panel.show_datasets((self._dataset("Links", 1),))
+        assert all(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
+        panel.clear()
+        assert not any(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
+
+    @pytest.mark.parametrize(("name", "export_format"), EXPORT_BUTTONS)
+    def test_button_announces_its_format(
+        self, panel: ResultsPanel, qtbot: QtBot, name: str, export_format: ExportFormat
+    ) -> None:
+        """Each button emits ``export_requested`` with its own format."""
+        panel.show_datasets((self._dataset("Links", 1),))
+        with qtbot.waitSignal(panel.export_requested) as blocker:
+            QTest.mouseClick(self._child(panel, QPushButton, name), LEFT)
+        assert blocker.args == [export_format]
+
+
+class TestResultsPanelRefusal(ResultsPanelChecks):
+    """Checks the view that explains a robots.txt refusal."""
+
+    def test_refusal_shows_the_address_and_the_rule(self, panel: ResultsPanel) -> None:
+        """The refusal names the address, the robots.txt and its rule, in its own tab."""
+        panel.show_datasets((self._dataset("Links", 1),))
+        panel.show_refusal(BLOCKED)
+        assert self._tab_texts(panel) == ["Live preview", "Refused by robots.txt"]
+        assert self._child(panel, QWidget, "refusalView").isVisibleTo(panel)
+        address = self._child(panel, QLabel, "refusalAddress")
+        rule = self._child(panel, QPlainTextEdit, "refusalRule")
+        source = self._child(panel, QLabel, "refusalRuleLabel")
+        assert isinstance(address, QLabel) and isinstance(rule, QPlainTextEdit)
+        assert isinstance(source, QLabel)
+        assert address.text() == REFUSED_ADDRESS
+        assert rule.toPlainText() == RULE
+        assert ROBOTS_URL in source.text()
+        assert panel.datasets() == ()
+
+    def test_refusal_says_nothing_was_downloaded(self, panel: ResultsPanel) -> None:
+        """The view states plainly that nothing was downloaded."""
+        panel.show_refusal(BLOCKED)
+        explanation = self._child(panel, QLabel, "refusalExplanation")
+        assert isinstance(explanation, QLabel)
+        assert "nothing was downloaded" in explanation.text()
+
+    def test_refusal_disables_export(self, panel: ResultsPanel) -> None:
+        """After a refusal there is nothing to export."""
+        panel.show_datasets((self._dataset("Links", 1),))
+        panel.show_refusal(BLOCKED)
+        assert not any(self._child(panel, QPushButton, name).isEnabled() for name, _ in EXPORT_BUTTONS)
+
+    def test_new_datasets_hide_the_refusal(self, panel: ResultsPanel) -> None:
+        """Results of a later run replace the refusal."""
+        panel.show_refusal(BLOCKED)
+        panel.show_datasets((self._dataset("Links", 1),))
+        assert self._tab_texts(panel) == ["Live preview", "Links (1)"]
+        assert not self._child(panel, QWidget, "refusalView").isVisibleTo(panel)
+
+    def test_an_allowed_verdict_is_refused(self, panel: ResultsPanel) -> None:
+        """Only a refusal can be shown as one."""
+        allowed = RobotsVerdict(PAGE, True, "https://books.toscrape.com/robots.txt", "")
+        with pytest.raises(ValueError, match="allows"):
+            panel.show_refusal(allowed)

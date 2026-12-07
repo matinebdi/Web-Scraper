@@ -1,0 +1,462 @@
+from typing import Final
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QTabBar,
+    QTableView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from scrapelab.core.limits import MAX_DATASETS
+from scrapelab.core.models import Dataset, ExportFormat, RobotsVerdict
+from scrapelab.ui.panels.dataset_table_model import DatasetTableModel
+from scrapelab.ui.panels.preview_panel import PreviewPanel
+
+PREVIEW_TAB: Final[int] = 0
+FIRST_RESULT_TAB: Final[int] = 1
+PREVIEW_TAB_TEXT: Final[str] = "Live preview"
+EMPTY_TAB_TEXT: Final[str] = "Results"
+REFUSED_TAB_TEXT: Final[str] = "Refused by robots.txt"
+EXPORT_LABEL: Final[str] = "Export"
+EXPORT_CHOICES: Final[tuple[tuple[ExportFormat, str, str], ...]] = (
+    (ExportFormat.CSV, "CSV", "exportCsvButton"),
+    (ExportFormat.JSON, "JSON", "exportJsonButton"),
+    (ExportFormat.XLSX, "Excel", "exportExcelButton"),
+    (ExportFormat.SQLITE, "SQLite", "exportSqliteButton"),
+)
+EMPTY_TITLE: Final[str] = "No results yet"
+EMPTY_HINT: Final[str] = (
+    "Type a page address above, choose what to extract on the left, then press Analyse "
+    "or Run. Each kind of content found gets its own tab here, ready to export."
+)
+REFUSAL_CHIP: Final[str] = "✕  Not downloaded"
+REFUSAL_TITLE: Final[str] = "This site asks scrapers to stay out of that address"
+REFUSAL_EXPLANATION: Final[str] = (
+    "Before fetching a page, Web Scraper reads the site's robots.txt. The rule below covers "
+    "the address you entered, so no request was sent to the page and nothing was downloaded."
+)
+REFUSAL_ADDRESS_LABEL: Final[str] = "Address you entered"
+REFUSAL_RULE_LABEL: Final[str] = "Rule that matched, from {robots_url}"
+REFUSAL_ADVICE: Final[str] = "Try a different page on this site, or one the rule does not cover."
+NO_RULE_TEXT: Final[str] = "(robots.txt named no single rule; it refuses this address.)"
+MAX_RULE_LINES: Final[int] = 8
+RULE_EXTRA_HEIGHT: Final[int] = 6
+MIN_COLUMN_WIDTH: Final[int] = 60
+MAX_COLUMN_WIDTH: Final[int] = 320
+CARD_MAX_WIDTH: Final[int] = 620
+HINT_MAX_WIDTH: Final[int] = 460
+CENTRED_STRETCH: Final[int] = 1_000
+CARD_PADDING: Final[int] = 28
+CARD_SPACING: Final[int] = 14
+PAGE_MARGIN_X: Final[int] = 16
+PAGE_MARGIN_TOP: Final[int] = 32
+TAB_MARGIN_X: Final[int] = 12
+TAB_MARGIN_TOP: Final[int] = 6
+ROW_MARGIN_Y: Final[int] = 10
+ROW_SPACING: Final[int] = 8
+LABEL_SPACING: Final[int] = 4
+
+
+class ResultsPanel(QWidget):
+    """Holds the right side of the workspace: the tabs, the export row and the refusal.
+
+    The first tab is always "Live preview", holding the given preview panel. The tabs
+    after it are either one tab per dataset ("name (rows)", a read-only table each), or
+    one tab holding the empty state before any result, or one tab holding the refusal
+    when robots.txt blocked the address. Above the tables sits the export row: a short
+    summary of the selected dataset and the CSV, JSON, Excel and SQLite buttons, which
+    are enabled only while datasets are shown.
+
+    Rebuilding the tabs reuses the table views already made, so calling ``show_datasets``
+    once per page keeps at most ``MAX_DATASETS`` tables alive; tables no longer needed
+    are deleted.
+
+    Child object names: ``resultTabs`` (the tab bar), ``resultPages``, ``exportRow``,
+    ``datasetSummary``, ``exportCsvButton``, ``exportJsonButton``, ``exportExcelButton``,
+    ``exportSqliteButton``, ``resultsEmpty`` (with ``emptyTitle`` and ``emptyHint``),
+    ``datasetPage`` and ``datasetTable`` (one per dataset), and ``refusalView`` (with
+    ``refusalChip``, ``refusalTitle``, ``refusalAddress``, ``refusalRuleLabel``,
+    ``refusalRule`` and ``refusalAdvice``).
+
+    Attributes:
+        export_requested: Emitted with the ``ExportFormat`` of the button the user pressed.
+    """
+
+    export_requested = Signal(object)
+
+    def __init__(self, preview: PreviewPanel, parent: QWidget | None = None) -> None:
+        """Build the panel showing the empty state.
+
+        Args:
+            preview: The live preview shown in the first tab; the panel takes it over as
+                a child.
+            parent: Qt parent widget, or ``None``.
+        """
+        super().__init__(parent)
+        self.setObjectName("resultsPanel")
+        self._preview: Final[PreviewPanel] = preview
+        self._datasets: tuple[Dataset, ...] = ()
+        self._tabs: Final[QTabBar] = QTabBar(self)
+        self._pages: Final[QStackedWidget] = QStackedWidget(self)
+        self._export_row: Final[QWidget] = QWidget(self)
+        self._summary: Final[QLabel] = QLabel(self._export_row)
+        self._exports: Final[QButtonGroup] = QButtonGroup(self)
+        self._empty_page: Final[QWidget] = QWidget(self._pages)
+        self._refusal_page: Final[QWidget] = QWidget(self._pages)
+        self._refusal_address: Final[QLabel] = QLabel(self._refusal_page)
+        self._refusal_rule_label: Final[QLabel] = QLabel(self._refusal_page)
+        self._refusal_rule: Final[QPlainTextEdit] = QPlainTextEdit(self._refusal_page)
+        self._table_pages: Final[list[tuple[QWidget, QTableView, DatasetTableModel]]] = []
+        self._other_page: QWidget = self._empty_page
+        self._build()
+        self._tabs.currentChanged.connect(self._show_tab)
+        self._exports.idClicked.connect(self._request_export)
+        self._show_other_page(self._empty_page, EMPTY_TAB_TEXT, select=True)
+
+    def show_datasets(self, datasets: tuple[Dataset, ...]) -> None:
+        """Rebuild the dataset tabs, one per dataset, and hide the empty state or refusal.
+
+        The tab the user had selected stays selected: the Live preview tab, or the
+        dataset with the same name if there still is one; otherwise the first dataset.
+
+        Args:
+            datasets: What to show, in tab order, at most ``MAX_DATASETS``; an empty tuple
+                returns to the empty state.
+
+        Raises:
+            ValueError: If there are more than ``MAX_DATASETS`` datasets.
+        """
+        if len(datasets) > MAX_DATASETS:
+            raise ValueError(f"at most {MAX_DATASETS} datasets can be shown, got {len(datasets)}")
+        if not datasets:
+            self.clear()
+            return
+        on_preview = self._tabs.currentIndex() == PREVIEW_TAB
+        selected_name = self._selected_dataset_name()
+        previous = self._datasets
+        self._fit_table_pages(len(datasets))
+        for index, dataset in enumerate(datasets):
+            old_columns = previous[index].columns if index < len(previous) else ()
+            self._fill_table_page(index, dataset, refit=dataset.columns != old_columns)
+        self._datasets = tuple(datasets)
+        names = [dataset.name for dataset in datasets]
+        texts = [f"{dataset.name} ({len(dataset.rows):,})" for dataset in datasets]
+        target = FIRST_RESULT_TAB
+        if on_preview:
+            target = PREVIEW_TAB
+        elif selected_name in names:
+            target = FIRST_RESULT_TAB + names.index(selected_name)
+        self._set_result_tabs(texts, target)
+        self._set_exports_enabled(True)
+
+    def show_refusal(self, verdict: RobotsVerdict) -> None:
+        """Explain that robots.txt blocks the address, in place of the dataset tabs.
+
+        The refusal tab is selected. The view names the address, the robots.txt it came
+        from and the rule that decided, and says that nothing was downloaded.
+
+        Args:
+            verdict: The refusal; it must not allow the address.
+
+        Raises:
+            ValueError: If the verdict allows the address.
+        """
+        if verdict.allowed:
+            raise ValueError(f"robots.txt allows {verdict.url}; there is no refusal to show")
+        self._refusal_address.setText(verdict.url)
+        self._refusal_address.setToolTip(verdict.url)
+        self._refusal_rule_label.setText(REFUSAL_RULE_LABEL.format(robots_url=verdict.robots_url))
+        rule = verdict.rule.strip() or NO_RULE_TEXT
+        self._refusal_rule.setPlainText(rule)
+        self._fit_rule_height(rule)
+        self._show_other_page(self._refusal_page, REFUSED_TAB_TEXT, select=True)
+
+    def datasets(self) -> tuple[Dataset, ...]:
+        """Give what the dataset tabs show, for export.
+
+        Returns:
+            The datasets in tab order; empty before any result and after a refusal.
+        """
+        return self._datasets
+
+    def clear(self) -> None:
+        """Return to the empty state; the Live preview tab and its content are kept."""
+        self._show_other_page(self._empty_page, EMPTY_TAB_TEXT, select=False)
+
+    def _build(self) -> None:
+        """Lay out the tab strip, the export row and the stacked pages."""
+        strip = QWidget(self)
+        strip.setProperty("role", "bar")
+        strip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._tabs.setObjectName("resultTabs")
+        self._tabs.setDrawBase(False)
+        self._tabs.setExpanding(False)
+        self._tabs.setUsesScrollButtons(True)
+        self._tabs.addTab(PREVIEW_TAB_TEXT)
+        strip_layout = QHBoxLayout(strip)
+        strip_layout.setContentsMargins(TAB_MARGIN_X, TAB_MARGIN_TOP, TAB_MARGIN_X, 0)
+        strip_layout.addWidget(self._tabs, 1)
+        self._pages.setObjectName("resultPages")
+        self._preview.setParent(self._pages)
+        self._pages.addWidget(self._preview)
+        self._pages.addWidget(self._build_empty_page())
+        self._pages.addWidget(self._build_refusal_page())
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(strip)
+        layout.addWidget(self._build_export_row())
+        layout.addWidget(self._pages, 1)
+
+    def _build_export_row(self) -> QWidget:
+        """Build the summary on the left and the Export buttons on the right."""
+        self._export_row.setObjectName("exportRow")
+        self._summary.setObjectName("datasetSummary")
+        self._summary.setProperty("role", "strong")
+        label = QLabel(EXPORT_LABEL, self._export_row)
+        label.setProperty("role", "field-label")
+        row = QHBoxLayout(self._export_row)
+        row.setContentsMargins(PAGE_MARGIN_X, ROW_MARGIN_Y, PAGE_MARGIN_X, ROW_MARGIN_Y)
+        row.setSpacing(ROW_SPACING)
+        row.addWidget(self._summary)
+        row.addStretch(1)
+        row.addWidget(label)
+        for button_id, (_, text, name) in enumerate(EXPORT_CHOICES):
+            button = QPushButton(text, self._export_row)
+            button.setObjectName(name)
+            self._exports.addButton(button, button_id)
+            row.addWidget(button)
+        return self._export_row
+
+    def _build_empty_page(self) -> QWidget:
+        """Build the centred title and hint shown before any result."""
+        self._empty_page.setObjectName("resultsEmpty")
+        title = QLabel(EMPTY_TITLE, self._empty_page)
+        title.setObjectName("emptyTitle")
+        title.setProperty("role", "strong")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint = QLabel(EMPTY_HINT, self._empty_page)
+        hint.setObjectName("emptyHint")
+        hint.setProperty("role", "hint")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setWordWrap(True)
+        hint.setMaximumWidth(HINT_MAX_WIDTH)
+        column = QVBoxLayout(self._empty_page)
+        column.setContentsMargins(PAGE_MARGIN_X, PAGE_MARGIN_TOP, PAGE_MARGIN_X, PAGE_MARGIN_TOP)
+        column.setSpacing(ROW_SPACING)
+        column.addStretch(1)
+        column.addWidget(title)
+        column.addLayout(self._centred(hint))
+        column.addStretch(2)
+        return self._empty_page
+
+    def _build_refusal_page(self) -> QWidget:
+        """Build the card that explains a robots.txt refusal."""
+        self._refusal_page.setObjectName("refusalView")
+        card = QFrame(self._refusal_page)
+        card.setProperty("role", "card")
+        card.setMaximumWidth(CARD_MAX_WIDTH)
+        chip = self._refusal_label(card, REFUSAL_CHIP, "refusalChip", "chip")
+        chip.setProperty("tone", "bad")
+        column = QVBoxLayout(card)
+        column.setContentsMargins(CARD_PADDING, CARD_PADDING, CARD_PADDING, CARD_PADDING)
+        column.setSpacing(CARD_SPACING)
+        column.addWidget(chip, 0, Qt.AlignmentFlag.AlignLeft)
+        column.addWidget(self._refusal_label(card, REFUSAL_TITLE, "refusalTitle", "strong"))
+        column.addWidget(self._refusal_label(card, REFUSAL_EXPLANATION, "refusalExplanation", "hint"))
+        column.addLayout(self._build_refusal_address(card))
+        column.addLayout(self._build_refusal_rule(card))
+        column.addWidget(self._refusal_label(card, REFUSAL_ADVICE, "refusalAdvice", "hint"))
+        page = QVBoxLayout(self._refusal_page)
+        page.setContentsMargins(PAGE_MARGIN_X, PAGE_MARGIN_TOP, PAGE_MARGIN_X, PAGE_MARGIN_X)
+        page.addLayout(self._centred(card))
+        page.addStretch(1)
+        return self._refusal_page
+
+    @staticmethod
+    def _centred(widget: QWidget) -> QHBoxLayout:
+        """Centre a widget up to its maximum width, keeping wrapped text at full height.
+
+        Centring with an alignment flag would give the widget only its preferred width
+        and lose the extra height its wrapped labels need, so stretches do it instead.
+        """
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(widget, CENTRED_STRETCH)
+        row.addStretch(1)
+        return row
+
+    def _build_refusal_address(self, card: QFrame) -> QVBoxLayout:
+        """Build the label and the monospace text of the refused address."""
+        label = QLabel(REFUSAL_ADDRESS_LABEL, card)
+        label.setProperty("role", "field-label")
+        self._refusal_address.setParent(card)
+        self._refusal_address.setObjectName("refusalAddress")
+        self._refusal_address.setProperty("role", "mono")
+        self._refusal_address.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._refusal_address.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        column = QVBoxLayout()
+        column.setSpacing(LABEL_SPACING)
+        column.addWidget(label)
+        column.addWidget(self._refusal_address)
+        return column
+
+    def _build_refusal_rule(self, card: QFrame) -> QVBoxLayout:
+        """Build the label naming the robots.txt and the monospace box with the rule."""
+        self._refusal_rule_label.setParent(card)
+        self._refusal_rule_label.setObjectName("refusalRuleLabel")
+        self._refusal_rule_label.setProperty("role", "field-label")
+        self._refusal_rule_label.setWordWrap(True)
+        self._refusal_rule.setParent(card)
+        self._refusal_rule.setObjectName("refusalRule")
+        self._refusal_rule.setProperty("role", "mono")
+        self._refusal_rule.setReadOnly(True)
+        self._refusal_rule.setUndoRedoEnabled(False)
+        self._refusal_rule.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        column = QVBoxLayout()
+        column.setSpacing(LABEL_SPACING)
+        column.addWidget(self._refusal_rule_label)
+        column.addWidget(self._refusal_rule)
+        return column
+
+    @staticmethod
+    def _refusal_label(card: QFrame, text: str, name: str, role: str) -> QLabel:
+        """Make one wrapped label of the refusal card with its object name and role."""
+        label = QLabel(text, card)
+        label.setObjectName(name)
+        label.setProperty("role", role)
+        label.setWordWrap(role != "chip")
+        return label
+
+    def _new_table_page(self) -> tuple[QWidget, QTableView, DatasetTableModel]:
+        """Make one dataset page: a read-only, selectable table with its own model."""
+        page = QWidget(self._pages)
+        page.setObjectName("datasetPage")
+        view = QTableView(page)
+        view.setObjectName("datasetTable")
+        model = DatasetTableModel(view)
+        view.setModel(model)
+        view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        view.setAlternatingRowColors(True)
+        view.setWordWrap(False)
+        view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        view.horizontalHeader().setStretchLastSection(True)
+        view.horizontalHeader().setMinimumSectionSize(MIN_COLUMN_WIDTH)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(PAGE_MARGIN_X, 0, PAGE_MARGIN_X, PAGE_MARGIN_X)
+        layout.addWidget(view)
+        self._pages.addWidget(page)
+        return page, view, model
+
+    def _fit_table_pages(self, count: int) -> None:
+        """Make or delete dataset pages until exactly ``count`` exist."""
+        assert 0 <= count <= MAX_DATASETS, "callers check the dataset limit"
+        for _ in range(count - len(self._table_pages)):
+            self._table_pages.append(self._new_table_page())
+        for _ in range(len(self._table_pages) - count):
+            page, _, _ = self._table_pages.pop()
+            self._pages.removeWidget(page)
+            page.deleteLater()
+
+    def _fill_table_page(self, index: int, dataset: Dataset, refit: bool) -> None:
+        """Show a dataset on one page, fitting the column widths when its columns changed."""
+        _, view, model = self._table_pages[index]
+        model.set_dataset(dataset)
+        if not refit:
+            return
+        view.resizeColumnsToContents()
+        header = view.horizontalHeader()
+        for column in range(len(dataset.columns)):
+            if header.sectionSize(column) > MAX_COLUMN_WIDTH:
+                header.resizeSection(column, MAX_COLUMN_WIDTH)
+
+    def _show_other_page(self, page: QWidget, text: str, select: bool) -> None:
+        """Replace the dataset tabs with one tab for the empty state or the refusal.
+
+        Args:
+            page: The page the tab shows.
+            text: The tab's text.
+            select: Select the tab even when the Live preview tab is selected.
+        """
+        on_preview = self._tabs.currentIndex() == PREVIEW_TAB
+        self._fit_table_pages(0)
+        self._datasets = ()
+        self._other_page = page
+        target = PREVIEW_TAB if on_preview and not select else FIRST_RESULT_TAB
+        self._set_result_tabs([text], target)
+        self._set_exports_enabled(False)
+
+    def _set_result_tabs(self, texts: list[str], target: int) -> None:
+        """Give the tabs after Live preview these texts, select one, and show its page."""
+        self._tabs.blockSignals(True)
+        for offset, text in enumerate(texts):
+            index = FIRST_RESULT_TAB + offset
+            if index < self._tabs.count():
+                self._tabs.setTabText(index, text)
+            else:
+                self._tabs.addTab(text)
+        for _ in range(self._tabs.count() - FIRST_RESULT_TAB - len(texts)):
+            self._tabs.removeTab(self._tabs.count() - 1)
+        self._tabs.setCurrentIndex(target)
+        self._tabs.blockSignals(False)
+        self._show_tab(target)
+
+    def _show_tab(self, index: int) -> None:
+        """Show the page of a tab, with the export row above dataset tables only."""
+        dataset_index = index - FIRST_RESULT_TAB
+        on_dataset = 0 <= dataset_index < len(self._datasets)
+        if index == PREVIEW_TAB:
+            self._pages.setCurrentWidget(self._preview)
+        elif on_dataset:
+            self._pages.setCurrentWidget(self._table_pages[dataset_index][0])
+        else:
+            self._pages.setCurrentWidget(self._other_page)
+        self._export_row.setVisible(on_dataset)
+        if on_dataset:
+            self._summary.setText(self._summary_text(self._datasets[dataset_index]))
+
+    def _selected_dataset_name(self) -> str:
+        """Name of the dataset whose tab is selected; empty when another tab is."""
+        dataset_index = self._tabs.currentIndex() - FIRST_RESULT_TAB
+        if 0 <= dataset_index < len(self._datasets):
+            return self._datasets[dataset_index].name
+        return ""
+
+    def _set_exports_enabled(self, enabled: bool) -> None:
+        """Enable or disable the four export buttons together."""
+        for button in self._exports.buttons():
+            button.setEnabled(enabled)
+
+    def _fit_rule_height(self, rule: str) -> None:
+        """Make the rule box tall enough for the rule, up to ``MAX_RULE_LINES`` lines."""
+        self._refusal_rule.ensurePolished()
+        lines = min(rule.count("\n") + 1, MAX_RULE_LINES)
+        margins = 2 * (self._refusal_rule.document().documentMargin() + self._refusal_rule.frameWidth())
+        line_height = self._refusal_rule.fontMetrics().lineSpacing()
+        self._refusal_rule.setFixedHeight(int(lines * line_height + margins) + RULE_EXTRA_HEIGHT)
+
+    def _request_export(self, button_id: int) -> None:
+        """Announce the format of the export button the user pressed."""
+        export_format = EXPORT_CHOICES[button_id][0]
+        self.export_requested.emit(export_format)
+
+    @staticmethod
+    def _summary_text(dataset: Dataset) -> str:
+        """Say how many rows and columns a dataset has."""
+        rows = len(dataset.rows)
+        columns = len(dataset.columns)
+        row_text = "1 row" if rows == 1 else f"{rows:,} rows"
+        column_text = "1 column" if columns == 1 else f"{columns} columns"
+        return f"{dataset.name}: {row_text}, {column_text}"

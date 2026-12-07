@@ -1,0 +1,440 @@
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QDoubleSpinBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from scrapelab.core.limits import (
+    DEFAULT_DELAY_SECONDS,
+    MAX_DELAY_SECONDS,
+    MAX_PAGES,
+    MAX_URL_LENGTH,
+    MIN_DELAY_SECONDS,
+)
+from scrapelab.core.models import DatasetKind, ExtractMode, FetchMode, FieldSpec, ScrapeJob
+from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
+
+EXTRACT_SECTION: Final[str] = "WHAT TO EXTRACT"
+CRAWL_SECTION: Final[str] = "CRAWL"
+AUTO_TEXT: Final[str] = "Auto-detect"
+SELECTORS_TEXT: Final[str] = "My selectors"
+MODE_IDS: Final[Mapping[ExtractMode, int]] = MappingProxyType(
+    {ExtractMode.AUTO: 0, ExtractMode.SELECTORS: 1}
+)
+KIND_CHOICES: Final[tuple[tuple[DatasetKind, str, str, str], ...]] = (
+    (DatasetKind.TABLE, "Tables", "The cells of every table on the page", "kindTables"),
+    (DatasetKind.LINKS, "Links", "Text and address of every link", "kindLinks"),
+    (DatasetKind.IMAGES, "Images", "Address and description of every image", "kindImages"),
+    (DatasetKind.HEADINGS, "Headings", "The page outline, h1 to h6", "kindHeadings"),
+    (DatasetKind.METADATA, "Metadata", "Title, description and meta values", "kindMetadata"),
+    (DatasetKind.JSON_LD, "JSON-LD", "Structured data written for search engines", "kindJsonLd"),
+)
+DEFAULT_KINDS: Final[frozenset[DatasetKind]] = frozenset(kind for kind, *_ in KIND_CHOICES)
+ITEM_LABEL: Final[str] = "Each item on the page"
+ITEM_PLACEHOLDER: Final[str] = "article.product_pod"
+FIELDS_LABEL: Final[str] = "Fields (name and CSS selector)"
+NEXT_LABEL: Final[str] = "Next-page link"
+NEXT_PLACEHOLDER: Final[str] = "li.next a"
+NEXT_HINT: Final[str] = (
+    "The CSS selector of the link to the next page, such as li.next a, or an address with "
+    "{page} where the page number goes, such as https://example.com/list?page={page}. "
+    "Leave it empty to scrape one page."
+)
+PAGES_LABEL: Final[str] = f"Max pages (limit {MAX_PAGES})"
+DELAY_LABEL: Final[str] = "Delay, seconds"
+# A check box cannot wrap its text, so the line break keeps the panel narrow.
+CHROME_TEXT: Final[str] = "Load pages with Chrome\n(JavaScript sites, live pictures)"
+RUN_TEXT: Final[str] = "Run"
+STOP_TEXT: Final[str] = "Stop"
+DEFAULT_MAX_PAGES: Final[int] = 5
+DELAY_DECIMALS: Final[int] = 1
+DELAY_STEP_SECONDS: Final[float] = 0.5
+NO_ADDRESS_MESSAGE: Final[str] = "Type the address of a page first."
+NO_KIND_MESSAGE: Final[str] = (
+    "Tick at least one kind of content to detect, or switch to My selectors."
+)
+NO_ITEM_MESSAGE: Final[str] = (
+    "Type a CSS selector that finds each item on the page, such as article.product_pod."
+)
+NO_FIELD_MESSAGE: Final[str] = (
+    "Add at least one field with both a name and a CSS selector."
+)
+DUPLICATE_FIELD_MESSAGE: Final[str] = (
+    "Two fields are named “{name}”. Give every field its own name."
+)
+INVALID_SETTINGS_MESSAGE: Final[str] = "These settings cannot be used: {reason}."
+MIN_WIDTH: Final[int] = 320
+MARGIN: Final[int] = 16
+BUTTON_MARGIN_TOP: Final[int] = 8
+SPACING: Final[int] = 14
+SECTION_GAP: Final[int] = 6
+LABEL_SPACING: Final[int] = 4
+KIND_SPACING: Final[int] = 2
+KIND_INDENT: Final[int] = 20
+GRID_SPACING: Final[int] = 12
+BUTTON_SPACING: Final[int] = 8
+SEGMENT_MARGIN: Final[int] = 3
+SEGMENT_SPACING: Final[int] = 4
+
+
+class SetupPanel(QWidget):
+    """Holds the left side of the workspace: what to extract, crawl options, Run and Stop.
+
+    A segmented toggle chooses between auto-detect (one checkbox per kind of content, all
+    ticked at first) and the user's own selectors (the item selector and the fields
+    editor); only the chosen mode's controls are visible. Below them sit the crawl
+    options and the Run and Stop buttons. The panel never shows a dialog: ``job`` raises
+    ``ValueError`` with a sentence for the user and the caller decides how to show it.
+
+    Child object names: ``setupSettings`` (everything disabled while running),
+    ``autoModeButton``, ``selectorModeButton``, ``autoOptions``, ``selectorOptions``,
+    ``kindTables``, ``kindLinks``, ``kindImages``, ``kindHeadings``, ``kindMetadata``,
+    ``kindJsonLd``, ``itemSelectorField``, ``nextPageField``, ``nextPageHint``,
+    ``maxPagesSpin``, ``delaySpin``, ``chromeCheck``, ``runButton`` and ``stopButton``.
+
+    Attributes:
+        run_requested: Emitted when the user presses Run.
+        stop_requested: Emitted when the user presses Stop.
+    """
+
+    run_requested = Signal()
+    stop_requested = Signal()
+
+    def __init__(self, fields_editor: SelectorFieldsEditor, parent: QWidget | None = None) -> None:
+        """Build the panel in auto-detect mode, idle, with the default crawl options.
+
+        Args:
+            fields_editor: The editor of field names and selectors shown in selector
+                mode; the panel takes it over as a child.
+            parent: Qt parent widget, or ``None``.
+        """
+        super().__init__(parent)
+        self.setObjectName("setupPanel")
+        self.setProperty("role", "bar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMinimumWidth(MIN_WIDTH)
+        self._fields_editor: Final[SelectorFieldsEditor] = fields_editor
+        self._settings: Final[QWidget] = QWidget(self)
+        self._modes: Final[QButtonGroup] = QButtonGroup(self)
+        self._auto_options: Final[QWidget] = QWidget(self._settings)
+        self._selector_options: Final[QWidget] = QWidget(self._settings)
+        self._kind_boxes: Final[dict[DatasetKind, QCheckBox]] = {}
+        self._item_field: Final[QLineEdit] = QLineEdit(self._settings)
+        self._next_field: Final[QLineEdit] = QLineEdit(self._settings)
+        self._pages_spin: Final[QSpinBox] = QSpinBox(self._settings)
+        self._delay_spin: Final[QDoubleSpinBox] = QDoubleSpinBox(self._settings)
+        self._chrome_check: Final[QCheckBox] = QCheckBox(CHROME_TEXT, self._settings)
+        self._run_button: Final[QPushButton] = QPushButton(RUN_TEXT, self)
+        self._stop_button: Final[QPushButton] = QPushButton(STOP_TEXT, self)
+        self._build()
+        self._modes.idClicked.connect(self._choose_mode)
+        self._run_button.clicked.connect(self._request_run)
+        self._stop_button.clicked.connect(self._request_stop)
+        self._apply_mode(ExtractMode.AUTO)
+        self.set_running(False)
+
+    def job(self, start_url: str) -> ScrapeJob:
+        """Build the job the controls describe.
+
+        In auto mode the job carries the ticked kinds and no item selector or fields; in
+        selector mode it carries the item selector and the complete fields and no kinds.
+
+        Args:
+            start_url: Address of the first page; surrounding whitespace is removed.
+
+        Returns:
+            The job, ready to run.
+
+        Raises:
+            ValueError: With one sentence for the user when the address is blank, no kind
+                is ticked in auto mode, the item selector or every field is missing in
+                selector mode, two fields share a name, or the job refuses the settings.
+        """
+        address = start_url.strip()
+        if not address:
+            raise ValueError(NO_ADDRESS_MESSAGE)
+        mode = self._current_mode()
+        selecting = mode is ExtractMode.SELECTORS
+        kinds: frozenset[DatasetKind] = frozenset() if selecting else self._ticked_kinds()
+        item_selector = self._item_field.text().strip() if selecting else ""
+        fields: tuple[FieldSpec, ...] = self._fields_editor.fields() if selecting else ()
+        self._check_choices(mode, kinds, item_selector, fields)
+        fetch_mode = FetchMode.BROWSER if self._chrome_check.isChecked() else FetchMode.HTTP
+        try:
+            return ScrapeJob(
+                start_url=address,
+                fetch_mode=fetch_mode,
+                extract_mode=mode,
+                auto_kinds=kinds,
+                item_selector=item_selector,
+                fields=fields,
+                next_page=self._next_field.text().strip(),
+                max_pages=self._pages_spin.value(),
+                delay_seconds=self._delay_spin.value(),
+            )
+        except ValueError as error:
+            raise ValueError(INVALID_SETTINGS_MESSAGE.format(reason=error)) from error
+
+    def set_job(self, job: ScrapeJob) -> None:
+        """Set every control from a job, so that ``job(job.start_url)`` gives it back.
+
+        The kinds are taken from an auto job; for a selector job every kind is ticked
+        again, ready for a switch to auto-detect. The delay is shown to a tenth of a
+        second.
+
+        Args:
+            job: The job to show; its address is not part of this panel.
+
+        Raises:
+            ValueError: If the next-page setting is longer than ``MAX_URL_LENGTH``.
+        """
+        if len(job.next_page) > MAX_URL_LENGTH:
+            raise ValueError(f"the next-page setting is longer than {MAX_URL_LENGTH} characters")
+        self._apply_mode(job.extract_mode)
+        kinds = job.auto_kinds if job.extract_mode is ExtractMode.AUTO else DEFAULT_KINDS
+        for kind, box in self._kind_boxes.items():
+            box.setChecked(kind in kinds)
+        self._item_field.setText(job.item_selector)
+        self._fields_editor.set_fields(job.fields)
+        self._next_field.setText(job.next_page)
+        self._pages_spin.setValue(job.max_pages)
+        self._delay_spin.setValue(job.delay_seconds)
+        self._chrome_check.setChecked(job.fetch_mode is FetchMode.BROWSER)
+
+    def set_running(self, running: bool) -> None:
+        """Switch between the idle and the running state.
+
+        Idle: Run and the settings are enabled, Stop is disabled. Running: the reverse.
+
+        Args:
+            running: Whether a run is going on.
+        """
+        self._run_button.setEnabled(not running)
+        self._stop_button.setEnabled(running)
+        self._settings.setEnabled(not running)
+
+    def _build(self) -> None:
+        """Lay out the scrolling settings above the Run and Stop row."""
+        self._settings.setObjectName("setupSettings")
+        column = QVBoxLayout(self._settings)
+        column.setContentsMargins(MARGIN, MARGIN, MARGIN, 0)
+        column.setSpacing(SPACING)
+        column.addWidget(self._section(EXTRACT_SECTION))
+        column.addWidget(self._build_mode_toggle())
+        column.addWidget(self._build_auto_options())
+        column.addWidget(self._build_selector_options())
+        column.addSpacing(SECTION_GAP)
+        column.addWidget(self._section(CRAWL_SECTION))
+        self._build_crawl_options(column)
+        column.addStretch(1)
+        area = QScrollArea(self)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(self._settings)
+        # QScrollArea fills its widget with the window colour; the panel's own surface
+        # colour must show through instead.
+        self._settings.setAutoFillBackground(False)
+        area.viewport().setAutoFillBackground(False)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(area, 1)
+        layout.addLayout(self._build_buttons())
+
+    def _build_mode_toggle(self) -> QFrame:
+        """Build the Auto-detect / My selectors segmented toggle."""
+        segmented = QFrame(self._settings)
+        segmented.setProperty("role", "segmented")
+        row = QHBoxLayout(segmented)
+        row.setContentsMargins(SEGMENT_MARGIN, SEGMENT_MARGIN, SEGMENT_MARGIN, SEGMENT_MARGIN)
+        row.setSpacing(SEGMENT_SPACING)
+        named = (
+            (ExtractMode.AUTO, AUTO_TEXT, "autoModeButton"),
+            (ExtractMode.SELECTORS, SELECTORS_TEXT, "selectorModeButton"),
+        )
+        for mode, text, name in named:
+            button = QPushButton(text, segmented)
+            button.setObjectName(name)
+            button.setProperty("role", "segment")
+            button.setCheckable(True)
+            self._modes.addButton(button, MODE_IDS[mode])
+            row.addWidget(button, 1)
+        return segmented
+
+    def _build_auto_options(self) -> QWidget:
+        """Build one ticked checkbox per kind, each with a muted description below."""
+        self._auto_options.setObjectName("autoOptions")
+        column = QVBoxLayout(self._auto_options)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(KIND_SPACING)
+        for kind, title, description, name in KIND_CHOICES:
+            box = QCheckBox(title, self._auto_options)
+            box.setObjectName(name)
+            box.setChecked(True)
+            note = QLabel(description, self._auto_options)
+            note.setProperty("role", "muted")
+            note.setWordWrap(True)
+            note.setContentsMargins(KIND_INDENT, 0, 0, KIND_SPACING * 2)
+            column.addWidget(box)
+            column.addWidget(note)
+            self._kind_boxes[kind] = box
+        return self._auto_options
+
+    def _build_selector_options(self) -> QWidget:
+        """Build the item selector field above the labelled fields editor."""
+        self._selector_options.setObjectName("selectorOptions")
+        self._item_field.setObjectName("itemSelectorField")
+        self._item_field.setProperty("role", "mono")
+        self._item_field.setPlaceholderText(ITEM_PLACEHOLDER)
+        fields_label = QLabel(FIELDS_LABEL, self._selector_options)
+        fields_label.setProperty("role", "field-label")
+        self._fields_editor.setParent(self._selector_options)
+        column = QVBoxLayout(self._selector_options)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(SPACING)
+        column.addWidget(self._labelled(ITEM_LABEL, self._item_field))
+        fields = QVBoxLayout()
+        fields.setSpacing(LABEL_SPACING)
+        fields.addWidget(fields_label)
+        fields.addWidget(self._fields_editor)
+        column.addLayout(fields)
+        return self._selector_options
+
+    def _build_crawl_options(self, column: QVBoxLayout) -> None:
+        """Add the next-page field with its hint, the two spin boxes and the Chrome box."""
+        self._next_field.setObjectName("nextPageField")
+        self._next_field.setProperty("role", "mono")
+        self._next_field.setPlaceholderText(NEXT_PLACEHOLDER)
+        self._next_field.setMaxLength(MAX_URL_LENGTH)
+        hint = QLabel(NEXT_HINT, self._settings)
+        hint.setObjectName("nextPageHint")
+        hint.setProperty("role", "muted")
+        hint.setWordWrap(True)
+        next_page = self._labelled(NEXT_LABEL, self._next_field)
+        next_layout = next_page.layout()
+        assert next_layout is not None, "_labelled always sets a layout"
+        next_layout.addWidget(hint)
+        # The theme leaves no room for the arrow buttons; keys and the wheel still step.
+        self._pages_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self._delay_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self._pages_spin.setObjectName("maxPagesSpin")
+        self._pages_spin.setRange(1, MAX_PAGES)
+        self._pages_spin.setValue(DEFAULT_MAX_PAGES)
+        self._delay_spin.setObjectName("delaySpin")
+        self._delay_spin.setDecimals(DELAY_DECIMALS)
+        self._delay_spin.setRange(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS)
+        self._delay_spin.setSingleStep(DELAY_STEP_SECONDS)
+        self._delay_spin.setValue(DEFAULT_DELAY_SECONDS)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(GRID_SPACING)
+        grid.addWidget(self._labelled(PAGES_LABEL, self._pages_spin), 0, 0)
+        grid.addWidget(self._labelled(DELAY_LABEL, self._delay_spin), 0, 1)
+        self._chrome_check.setObjectName("chromeCheck")
+        column.addWidget(next_page)
+        column.addLayout(grid)
+        column.addWidget(self._chrome_check)
+
+    def _build_buttons(self) -> QHBoxLayout:
+        """Build the row with Run and Stop sharing the width."""
+        self._run_button.setObjectName("runButton")
+        self._run_button.setProperty("role", "primary")
+        self._stop_button.setObjectName("stopButton")
+        row = QHBoxLayout()
+        row.setContentsMargins(MARGIN, BUTTON_MARGIN_TOP, MARGIN, MARGIN)
+        row.setSpacing(BUTTON_SPACING)
+        row.addWidget(self._run_button, 1)
+        row.addWidget(self._stop_button, 1)
+        return row
+
+    def _section(self, text: str) -> QLabel:
+        """Make a small muted section heading."""
+        label = QLabel(text, self._settings)
+        label.setProperty("role", "section")
+        return label
+
+    def _labelled(self, text: str, field: QWidget) -> QWidget:
+        """Put a field label above an input, in a widget of their own."""
+        box = QWidget(self._settings)
+        label = QLabel(text, box)
+        label.setProperty("role", "field-label")
+        label.setBuddy(field)
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(LABEL_SPACING)
+        column.addWidget(label)
+        column.addWidget(field)
+        return box
+
+    def _choose_mode(self, mode_id: int) -> None:
+        """Show the controls of the mode whose toggle button was clicked."""
+        for mode, known_id in MODE_IDS.items():
+            if known_id == mode_id:
+                self._apply_mode(mode)
+
+    def _apply_mode(self, mode: ExtractMode) -> None:
+        """Check the mode's toggle button and show only that mode's controls."""
+        button = self._modes.button(MODE_IDS[mode])
+        assert button is not None, "both mode buttons are added in _build_mode_toggle"
+        button.setChecked(True)
+        self._auto_options.setVisible(mode is ExtractMode.AUTO)
+        self._selector_options.setVisible(mode is ExtractMode.SELECTORS)
+
+    def _current_mode(self) -> ExtractMode:
+        """The mode whose toggle button is checked."""
+        if self._modes.checkedId() == MODE_IDS[ExtractMode.SELECTORS]:
+            return ExtractMode.SELECTORS
+        return ExtractMode.AUTO
+
+    def _ticked_kinds(self) -> frozenset[DatasetKind]:
+        """The kinds whose checkbox is ticked."""
+        return frozenset(kind for kind, box in self._kind_boxes.items() if box.isChecked())
+
+    @staticmethod
+    def _check_choices(
+        mode: ExtractMode,
+        kinds: frozenset[DatasetKind],
+        item_selector: str,
+        fields: tuple[FieldSpec, ...],
+    ) -> None:
+        """Refuse a choice of content that cannot produce any data.
+
+        Raises:
+            ValueError: With a sentence for the user naming what is missing.
+        """
+        if mode is ExtractMode.AUTO:
+            if not kinds:
+                raise ValueError(NO_KIND_MESSAGE)
+            return
+        if not item_selector:
+            raise ValueError(NO_ITEM_MESSAGE)
+        if not fields:
+            raise ValueError(NO_FIELD_MESSAGE)
+        seen: set[str] = set()
+        for field in fields:
+            if field.name in seen:
+                raise ValueError(DUPLICATE_FIELD_MESSAGE.format(name=field.name))
+            seen.add(field.name)
+
+    def _request_run(self) -> None:
+        """Announce that the user pressed Run."""
+        self.run_requested.emit()
+
+    def _request_stop(self) -> None:
+        """Announce that the user pressed Stop."""
+        self.stop_requested.emit()
