@@ -76,6 +76,7 @@ project-final/                  the repository root
 ├── packaging/                  Windows build: PyInstaller description, Inno Setup script, application icon
 ├── docs/
 │   ├── structure.md            this document
+│   ├── demo-script.md          six short demos to record, step by step
 │   └── diagrams/               generated: index.html and one .svg per figure
 ├── main.py                     composition root: builds the objects, then starts the window or a console run
 ├── scrapelab/

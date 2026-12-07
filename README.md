@@ -84,6 +84,7 @@ The tests run against a small website served from `tests/data/site/` on `127.0.0
 
 - [`docs/structure.md`](docs/structure.md) describes every file and class, the data flow and the declared limits.
 - [`docs/diagrams/index.html`](docs/diagrams/index.html) shows the class diagrams on one page (open it in a browser).
+- [`docs/demo-script.md`](docs/demo-script.md) is a step-by-step script for six short demos, with addresses and selectors that work.
 - `scrapelab/core/` holds the scraping logic and never imports Qt; `scrapelab/ui/` holds the PySide6 window.
 - `packaging/` holds the build description for PyInstaller, the installer script for Inno Setup and the application icon.
 - `.claude/skills/coding-standards/` holds the coding standards the project is written to, with the checker and the diagram generator.
