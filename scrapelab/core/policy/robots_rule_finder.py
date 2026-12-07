@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from scrapelab.core.limits import USER_AGENT
 
@@ -16,6 +16,14 @@ COMMENT_MARK: Final[str] = "#"
 END_ANCHOR: Final[str] = "$"
 PATTERN_WILDCARD: Final[str] = "*"
 BYTE_ORDER_MARK: Final[str] = chr(0xFEFF)
+ESCAPE_MARK: Final[str] = "%"
+HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
+ESCAPE_DIGITS: Final[int] = 2
+ADDRESS_KEPT_ESCAPES: Final[str] = "/%"
+PATTERN_KEPT_ESCAPES: Final[str] = "/%*"
+VERBATIM_CHARACTERS: Final[str] = "="
+ABSOLUTE_PATTERN_PREFIXES: Final[tuple[str, ...]] = ("http://", "https://")
+TEXT_ENCODING: Final[str] = "utf-8"
 
 
 class RobotsRuleFinder:
@@ -31,6 +39,13 @@ class RobotsRuleFinder:
     may use ``*`` for any run of characters and end with ``$`` to anchor at the end of the
     address. Field names are read case-insensitively, comments and blank lines are skipped,
     and only the first ``MAX_ROBOTS_LINES`` lines are read.
+
+    Addresses and patterns are compared in the percent-encoded form Protego compares them
+    in: every escape except those of ``/`` and ``%`` (and ``*`` in a pattern) is decoded,
+    then everything that needs an escape is encoded again, with hexadecimal digits in upper
+    case. So ``/caf%C3%A9`` and ``/café``, or ``/%70rivate/`` and ``/private/``, are the
+    same, and the length that decides between two rules is the length of that form. The
+    line shown is the line as written in the file.
     """
 
     def find(self, robots_text: str, url: str) -> str:
@@ -55,26 +70,73 @@ class RobotsRuleFinder:
             return ""
         best_field = ""
         best_pattern = ""
+        best_length = NO_MATCH
         for field, pattern in groups[agent]:
-            if not self._matches(pattern, target):
+            normalised = self._pattern_of(pattern)
+            if not normalised or not self._matches(normalised, target):
                 continue
-            longer = len(pattern) > len(best_pattern)
-            tie_won = len(pattern) == len(best_pattern) and field == "allow"
+            longer = len(normalised) > best_length
+            tie_won = len(normalised) == best_length and field == "allow"
             if not best_field or longer or tie_won:
-                best_field, best_pattern = field, pattern
+                best_field, best_pattern, best_length = field, pattern, len(normalised)
         if not best_field:
             return ""
         return f"User-agent: {agent}\n{RULE_LABELS[best_field]}: {best_pattern}"
 
     def _target_of(self, url: str) -> str:
-        """Return the path and query of an address, the part robots.txt rules match against.
+        """Return the path and query of an address, normalised as Protego compares them.
 
         Raises:
             ValueError: If the address cannot be split.
         """
         parts = urlsplit(url.strip())
         path = parts.path or "/"
-        return f"{path}?{parts.query}" if parts.query else path
+        target = f"{path}?{parts.query}" if parts.query else path
+        return self._normalised(target, ADDRESS_KEPT_ESCAPES)
+
+    def _pattern_of(self, pattern: str) -> str:
+        """Return a rule pattern normalised as Protego compares it, keeping a final ``$``.
+
+        A pattern written as an absolute address gets a leading ``/``, as in Protego, so it
+        matches only a path that contains that address. The result is empty when the
+        pattern normalises to nothing.
+        """
+        written = f"/{pattern}" if pattern.startswith(ABSOLUTE_PATTERN_PREFIXES) else pattern
+        anchor = END_ANCHOR if written.endswith(END_ANCHOR) else ""
+        body = written.removesuffix(anchor) if anchor else written
+        normalised = self._normalised(body, PATTERN_KEPT_ESCAPES)
+        return f"{normalised}{anchor}" if normalised else ""
+
+    def _normalised(self, value: str, kept: str) -> str:
+        """Decode the escapes of ``value`` except those of ``kept``, then encode it again.
+
+        Characters in ``kept`` and ``=`` are left as they are, so an escape that was kept
+        is not encoded twice.
+        """
+        return quote(self._unquoted(value, kept), safe=kept + VERBATIM_CHARACTERS)
+
+    def _unquoted(self, value: str, kept: str) -> str:
+        """Replace each ``%xy`` escape by its byte, except escapes of characters in ``kept``.
+
+        Escapes that stay are written with upper-case digits; a ``%`` that starts no valid
+        escape stays as it is. The bytes are read as UTF-8, invalid sequences replaced.
+        """
+        if ESCAPE_MARK not in value:
+            return value
+        kept_codes = {f"{ord(character):02X}" for character in kept}
+        pieces = value.split(ESCAPE_MARK)
+        decoded = bytearray(pieces[0].encode(TEXT_ENCODING, errors="replace"))
+        for piece in pieces[1:]:
+            code = piece[:ESCAPE_DIGITS]
+            rest = piece[ESCAPE_DIGITS:].encode(TEXT_ENCODING, errors="replace")
+            is_escape = len(code) == ESCAPE_DIGITS and set(code) <= HEX_DIGITS
+            if is_escape and code.upper() not in kept_codes:
+                decoded.extend(bytes.fromhex(code) + rest)
+            elif is_escape:
+                decoded.extend(f"{ESCAPE_MARK}{code.upper()}".encode("ascii") + rest)
+            else:
+                decoded.extend(f"{ESCAPE_MARK}{piece}".encode(TEXT_ENCODING, errors="replace"))
+        return decoded.decode(TEXT_ENCODING, errors="replace")
 
     def _groups(self, robots_text: str) -> dict[str, list[tuple[str, str]]]:
         """Collect the rules of every agent named in the file.

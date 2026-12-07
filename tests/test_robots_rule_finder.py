@@ -2,7 +2,9 @@ from pathlib import Path
 from typing import Final
 
 import pytest
+from protego import Protego
 
+from scrapelab.core.limits import USER_AGENT
 from scrapelab.core.policy.robots_rule_finder import MAX_ROBOTS_LINES, RobotsRuleFinder
 
 SITE_ROBOTS_FILE: Final[Path] = Path(__file__).resolve().parent / "data" / "site" / "robots.txt"
@@ -94,6 +96,45 @@ class TestRobotsRuleFinder:
         )
         rule = RobotsRuleFinder().find(text, f"{SITE}{path}")
         assert rule == (f"User-agent: *\n{expected}" if expected else "")
+
+    @pytest.mark.parametrize(
+        ("rules", "path", "expected"),
+        [
+            ("Disallow: /café/", "/caf%C3%A9/menu", "Disallow: /café/"),
+            ("Disallow: /caf%C3%A9/", "/café/menu", "Disallow: /caf%C3%A9/"),
+            ("Disallow: /caf%c3%a9/", "/caf%C3%A9/menu", "Disallow: /caf%c3%a9/"),
+            ("Disallow: /private/", "/%70rivate/staff.html", "Disallow: /private/"),
+            ("Disallow: /a b/", "/a%20b/c", "Disallow: /a b/"),
+            ("Disallow: /search?q=x", "/search?q=%78", "Disallow: /search?q=x"),
+            ("Disallow: /a%2Fb", "/a/b", ""),
+            ("Disallow: /a/b", "/a%2Fb", ""),
+            ("Disallow: /a%2fb", "/a%2Fb", "Disallow: /a%2fb"),
+            ("Disallow: /*/%C3%A9t%C3%A9$", "/x/été", "Disallow: /*/%C3%A9t%C3%A9$"),
+        ],
+    )
+    def test_percent_encoded_forms_match_as_protego_matches_them(
+        self, rules: str, path: str, expected: str
+    ) -> None:
+        """Escapes other than ``%2F`` and ``%25`` are compared decoded, on both sides."""
+        text = f"User-agent: *\n{rules}\n"
+        rule = RobotsRuleFinder().find(text, f"{SITE}{path}")
+        assert rule == (f"User-agent: *\n{expected}" if expected else "")
+        assert Protego.parse(text).can_fetch(f"{SITE}{path}", USER_AGENT) == (not expected)
+
+    def test_shown_rule_agrees_with_protego(self) -> None:
+        """For encoded addresses, a rule is shown exactly when Protego decides by one."""
+        text = "User-agent: *\nDisallow: /caf%C3%A9/\nAllow: /café/open\n"
+        parser = Protego.parse(text)
+        finder = RobotsRuleFinder()
+        for path in ("/café/menu", "/caf%C3%A9/open", "/caf%c3%a9/menu", "/cafe/menu"):
+            allowed = parser.can_fetch(f"{SITE}{path}", USER_AGENT)
+            rule = finder.find(text, f"{SITE}{path}")
+            assert ("Disallow" in rule) == (not allowed), path
+
+    def test_longest_rule_is_measured_in_its_normalised_form(self) -> None:
+        """``/%61bc`` is ``/abc``: as long as the Allow rule, so Allow decides the tie."""
+        text = "User-agent: *\nDisallow: /%61bc\nAllow: /abc\n"
+        assert RobotsRuleFinder().find(text, f"{SITE}/abc") == "User-agent: *\nAllow: /abc"
 
     def test_equal_length_rules_show_the_allow_rule(self) -> None:
         """When an ``Allow`` and a ``Disallow`` are equally long, ``Allow`` decides."""

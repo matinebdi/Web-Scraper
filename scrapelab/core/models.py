@@ -21,10 +21,14 @@ RECIPE_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"\w(?:[\w -]{0,62}\w)?
 RESERVED_FILE_NAMES: Final[frozenset[str]] = frozenset(
     {
         "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "COM¹", "COM²", "COM³",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "LPT¹", "LPT²", "LPT³",
     }
 )
+EXTENSION_MARK: Final[str] = "."
+IGNORED_NAME_ENDINGS: Final[str] = ". "
 
 
 class FetchMode(Enum):
@@ -398,7 +402,10 @@ class Recipe:
     Attributes:
         name: File-safe name chosen by the user: 1 to 64 letters, digits, underscores,
             spaces or hyphens, starting and ending with a letter, digit or underscore, and
-            not a name Windows reserves for a device.
+            not a name Windows reserves for a device (``CON``, ``PRN``, ``AUX``, ``NUL``,
+            ``COM0`` to ``COM9``, ``LPT0`` to ``LPT9`` and ``COM`` or ``LPT`` with a
+            superscript 1, 2 or 3) in any case, also with an extension or trailing dots
+            or spaces, as Windows reads ``nul.txt`` or ``con .``.
         job: The saved settings.
     """
 
@@ -409,12 +416,14 @@ class Recipe:
         """Reject a name that cannot safely become a file name.
 
         Raises:
-            ValueError: If the name has characters outside the allowed set or is reserved.
+            ValueError: If the name is a device name Windows reserves, in any of the forms
+                Windows reads as one, or has characters outside the allowed set.
         """
+        device = self.name.split(EXTENSION_MARK, 1)[0].rstrip(IGNORED_NAME_ENDINGS)
+        if device.upper() in RESERVED_FILE_NAMES:
+            raise ValueError(f"recipe name is reserved by the system: {self.name!r}")
         if RECIPE_NAME_PATTERN.fullmatch(self.name) is None:
             raise ValueError(f"recipe name is not file-safe: {self.name!r}")
-        if self.name.upper() in RESERVED_FILE_NAMES:
-            raise ValueError(f"recipe name is reserved by the system: {self.name!r}")
 
 
 @dataclass(frozen=True, slots=True)

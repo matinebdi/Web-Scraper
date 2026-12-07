@@ -13,15 +13,43 @@ class TestLimits:
         """No setting lets the crawl request more than one page a second."""
         assert limits.MIN_DELAY_SECONDS >= 1.0
 
-    def test_loading_frames_add_up_to_the_page_load_timeout(self) -> None:
-        """Waiting for a page in live-preview steps takes exactly the page-load timeout."""
-        waited = limits.MAX_LOADING_FRAMES * limits.PREVIEW_FRAME_INTERVAL_SECONDS
-        assert waited == pytest.approx(limits.PAGE_LOAD_TIMEOUT_SECONDS)
+    def test_frame_count_never_ends_a_load_before_the_clock(self) -> None:
+        """The pauses between loading pictures alone reach the page-load timeout.
+
+        Taking each picture costs time as well, so a slow page is ended by the clock limit
+        ``PAGE_LOAD_TIMEOUT_SECONDS``, as documented, and never early by running out of
+        ``MAX_LOADING_FRAMES``.
+        """
+        paused = limits.MAX_LOADING_FRAMES * limits.PREVIEW_FRAME_INTERVAL_SECONDS
+        assert paused >= limits.PAGE_LOAD_TIMEOUT_SECONDS - 1e-9
+        assert paused == pytest.approx(limits.PAGE_LOAD_TIMEOUT_SECONDS)
 
     def test_window_waits_longer_than_one_page_load(self) -> None:
         """Closing the window waits long enough for the page being loaded to finish or time out."""
         assert limits.RUNNER_STOP_TIMEOUT_SECONDS > limits.PAGE_LOAD_TIMEOUT_SECONDS
         assert limits.RUNNER_STOP_TIMEOUT_SECONDS > limits.REQUEST_TIMEOUT_SECONDS
+
+    def test_driver_command_timeout_outlasts_a_page_load(self) -> None:
+        """A browser command that is part of loading a page is not cut off before the page is."""
+        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS == 60.0
+        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS > limits.PAGE_LOAD_TIMEOUT_SECONDS
+        assert limits.DRIVER_COMMAND_TIMEOUT_SECONDS > limits.REQUEST_TIMEOUT_SECONDS
+
+    def test_column_limit_holds_every_record_field(self) -> None:
+        """A dataset can always hold ``page_url`` and every field a selector job may declare."""
+        assert limits.MAX_COLUMNS_PER_DATASET == 500
+        assert limits.MAX_COLUMNS_PER_DATASET > limits.MAX_FIELDS + 1
+
+    def test_declared_values(self) -> None:
+        """The limits have the values ``docs/structure.md`` gives and explains."""
+        assert limits.MAX_PAGES == 50
+        assert limits.REQUEST_TIMEOUT_SECONDS == 15.0
+        assert limits.PAGE_LOAD_TIMEOUT_SECONDS == 30.0
+        assert limits.MAX_REDIRECTS == 5
+        assert limits.MAX_RESPONSE_BYTES == 5_000_000
+        assert limits.MAX_URL_LENGTH == 2_000
+        assert limits.MAX_ROWS_PER_DATASET == 50_000
+        assert limits.MAX_DATASETS == 40
 
     def test_page_and_size_limits_are_positive(self) -> None:
         """Every count and size limit allows at least one unit of work."""

@@ -110,10 +110,69 @@ class TestUrlPolicyCheck:
         policy = UrlPolicy(START_URL)
         assert policy.check("https://BOOKS.example.com/x") == "https://books.example.com/x"
 
-    def test_scheme_change_on_the_same_host_is_accepted(self) -> None:
-        """Moving from https to http on the same host keeps the run on its site."""
+    def test_upgrade_from_http_to_https_is_accepted(self) -> None:
+        """Plain http on port 80 may move to https on port 443 of the same host."""
+        policy = UrlPolicy("http://books.example.com/a")
+        assert policy.check("https://books.example.com/b") == "https://books.example.com/b"
+        assert policy.check("https://books.example.com:443/c") == "https://books.example.com:443/c"
+        assert policy.check("http://books.example.com:80/d") == "http://books.example.com:80/d"
+
+    @pytest.mark.parametrize(
+        ("start", "url"),
+        [
+            (START_URL, "http://books.example.com/"),
+            (START_URL, "https://books.example.com:8443/"),
+            (START_URL, "http://books.example.com:443/"),
+            ("http://books.example.com/", "http://books.example.com:8080/"),
+            ("http://books.example.com/", "https://books.example.com:8443/"),
+            (LOCAL_START_URL, "http://127.0.0.1:8766/index.html"),
+            (LOCAL_START_URL, "https://127.0.0.1:8765/index.html"),
+            (LOCAL_START_URL, "http://127.0.0.1/index.html"),
+        ],
+    )
+    def test_other_scheme_or_port_on_the_same_host_is_refused(self, start: str, url: str) -> None:
+        """Only the start's scheme and port, or the http-80 to https-443 upgrade, are allowed."""
+        policy = UrlPolicy(start)
+        with pytest.raises(UrlNotAllowedError, match="this run may only use"):
+            policy.check(url)
+
+    def test_default_port_written_out_is_the_same_port(self) -> None:
+        """``:443`` on an https start is the port the start already uses."""
         policy = UrlPolicy(START_URL)
-        assert policy.check("http://books.example.com/") == "http://books.example.com/"
+        assert policy.check("https://books.example.com:443/x") == "https://books.example.com:443/x"
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://books.example.com/a/b/../c", "/a/c"),
+            ("https://books.example.com/a/./b", "/a/b"),
+            ("https://books.example.com/a/b/c/./../../g", "/a/g"),
+            ("https://books.example.com/a/..", "/"),
+            ("https://books.example.com/a/b/.", "/a/b/"),
+            ("https://books.example.com/../../x", "/x"),
+            ("https://books.example.com/a//../b", "/a/b"),
+            ("https://books.example.com/a/%2e%2e/b", "/b"),
+            ("https://books.example.com/a/%2E%2E/b", "/b"),
+            ("https://books.example.com/a/.%2e/b", "/b"),
+            ("https://books.example.com/a/%2e./b", "/b"),
+            ("https://books.example.com/a/%2e/b", "/a/b"),
+            ("https://books.example.com/a/..b/c", "/a/..b/c"),
+            ("https://books.example.com/a/%2e%2e%2e/b", "/a/%2e%2e%2e/b"),
+        ],
+    )
+    def test_dot_segments_are_resolved(self, url: str, expected: str) -> None:
+        """``.`` and ``..`` segments, also percent-encoded, are resolved as RFC 3986 says."""
+        assert UrlPolicy(START_URL).check(url) == f"https://books.example.com{expected}"
+
+    def test_dot_segments_keep_the_query(self) -> None:
+        """Resolving the path leaves the query alone, dots in it included."""
+        checked = UrlPolicy(START_URL).check("https://books.example.com/a/../b?x=../y")
+        assert checked == "https://books.example.com/b?x=../y"
+
+    def test_start_address_dot_segments_are_resolved(self) -> None:
+        """The start address is normalised the same way."""
+        policy = UrlPolicy("https://books.example.com/listing/../private/staff.html")
+        assert policy.start_url == "https://books.example.com/private/staff.html"
 
     @pytest.mark.parametrize(
         "url",

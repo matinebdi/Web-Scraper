@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
@@ -5,6 +7,21 @@ from scrapelab.core.errors import UrlNotAllowedError
 from scrapelab.core.limits import MAX_URL_LENGTH
 
 ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
+DEFAULT_PORTS: Final[Mapping[str, int]] = MappingProxyType({"http": 80, "https": 443})
+UPGRADE_FROM: Final[tuple[str, int]] = ("http", 80)
+UPGRADE_TO: Final[tuple[str, int]] = ("https", 443)
+DOT_SEGMENTS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        ".": ".",
+        "%2e": ".",
+        "..": "..",
+        ".%2e": "..",
+        "%2e.": "..",
+        "%2e%2e": "..",
+    }
+)
+PARENT_SEGMENT: Final[str] = ".."
+PATH_SEPARATOR: Final[str] = "/"
 FIRST_PRINTABLE_CODE: Final[int] = 0x20
 DELETE_CODE: Final[int] = 0x7F
 SHOWN_URL_CHARS: Final[int] = 120
@@ -14,10 +31,18 @@ class UrlPolicy:
     """Decides which addresses one run may request.
 
     An address is accepted only when it uses http or https, carries no user name or
-    password, is at most ``MAX_URL_LENGTH`` characters long, names a host, and that host is
-    the host of the start address. Hosts are compared case-insensitively and literally, so
-    ``localhost`` and ``127.0.0.1`` are different hosts. A loopback or private host is
-    reachable only when the user typed it as the start address.
+    password, is at most ``MAX_URL_LENGTH`` characters long, names a host, that host is
+    the host of the start address, and its scheme and port are those of the start address.
+    The one change allowed is the upgrade from plain http on port 80 to https on port 443;
+    a start address on https is never followed back to plain http, and no other port is
+    reached. Hosts are compared case-insensitively and as written, without resolving them,
+    so ``localhost`` and ``127.0.0.1`` are different hosts and the policy cannot see which
+    machine a name stands for. A loopback or private host is reachable only when the user
+    typed it as the start address.
+
+    ``check`` also resolves ``.`` and ``..`` path segments (RFC 3986, section 5.2.4),
+    including their percent-encoded forms such as ``%2e%2e``, so the address robots.txt is
+    asked about is exactly the address that is requested.
 
     Attributes:
         start_url: The address the user typed, normalised.
@@ -28,13 +53,18 @@ class UrlPolicy:
         """Create the policy for one run.
 
         Args:
-            start_url: The address the user typed; its host becomes the only allowed host.
+            start_url: The address the user typed; its host, scheme and port become the
+                only ones allowed.
 
         Raises:
             UrlNotAllowedError: If the start address itself is refused.
         """
-        host, _ = self._address_of(self._split(start_url), start_url)
+        parts = self._split(start_url)
+        host, _, port = self._address_of(parts, start_url)
+        origin = (parts.scheme, port)
+        origins = {origin, UPGRADE_TO} if origin == UPGRADE_FROM else {origin}
         self._allowed_host: Final[str] = host
+        self._allowed_origins: Final[frozenset[tuple[str, int]]] = frozenset(origins)
         self._start_url: Final[str] = self.check(start_url)
 
     @property
@@ -55,18 +85,29 @@ class UrlPolicy:
 
         Returns:
             The address normalised: scheme and host in lower case, the port as a plain
-            number, the fragment removed, and an empty path written as ``/``.
+            number, the fragment removed, ``.`` and ``..`` path segments resolved (also
+            when percent-encoded), and an empty path written as ``/``. This is the address
+            to check against robots.txt and to request.
 
         Raises:
             UrlNotAllowedError: If the scheme is not http or https, the address carries
-                credentials, is too long or malformed, has no host, or points at another host.
+                credentials, is too long or malformed, has no host, points at another host,
+                or uses another scheme or port than the start address (other than the
+                upgrade from http on port 80 to https on port 443).
         """
         parts = self._split(url)
-        host, netloc = self._address_of(parts, url)
+        host, netloc, port = self._address_of(parts, url)
         if host != self._allowed_host:
             message = f"{self._shown(url)} is on {host!r}; this run may only visit"
             raise UrlNotAllowedError(f"{message} {self._allowed_host!r}")
-        return urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
+        if (parts.scheme, port) not in self._allowed_origins:
+            allowed = " or ".join(
+                f"{scheme} on port {number}" for scheme, number in sorted(self._allowed_origins)
+            )
+            message = f"{self._shown(url)} uses {parts.scheme} on port {port}"
+            raise UrlNotAllowedError(f"{message}; this run may only use {allowed}")
+        path = self._without_dot_segments(parts.path)
+        return urlunsplit((parts.scheme, netloc, path, parts.query, ""))
 
     def resolve(self, base_url: str, link: str) -> str:
         """Join a link found on a page to that page's address, then check the result.
@@ -114,8 +155,10 @@ class UrlPolicy:
             raise UrlNotAllowedError(f"{self._shown(url)}: addresses with credentials are refused")
         return parts
 
-    def _address_of(self, parts: SplitResult, url: str) -> tuple[str, str]:
-        """Return the lower-case host and the normalised host-and-port of a split address.
+    def _address_of(self, parts: SplitResult, url: str) -> tuple[str, str, int]:
+        """Return the lower-case host, the normalised host-and-port and the port in use.
+
+        The port in use is the one written in the address, or else the scheme's default.
 
         Raises:
             UrlNotAllowedError: If the address names no host or its port is not a valid number.
@@ -129,7 +172,29 @@ class UrlPolicy:
         host = parts.hostname.lower()
         bracketed = f"[{host}]" if ":" in host else host
         netloc = bracketed if port is None else f"{bracketed}:{port}"
-        return host, netloc
+        return host, netloc, DEFAULT_PORTS[parts.scheme] if port is None else port
+
+    def _without_dot_segments(self, path: str) -> str:
+        """Resolve the ``.`` and ``..`` segments of an absolute path, as RFC 3986 does.
+
+        A segment counts as a dot segment also when its dots are percent-encoded
+        (``%2e``, in either case), because a server decodes them before it resolves the
+        path. A ``..`` at the root stays at the root, and a path that ends in a dot
+        segment ends with ``/``. An empty path becomes ``/``.
+        """
+        segments = path.split(PATH_SEPARATOR)
+        if path.startswith(PATH_SEPARATOR):
+            segments = segments[1:]
+        kept: list[str] = []
+        for segment in segments:
+            dots = DOT_SEGMENTS.get(segment.lower(), "")
+            if dots == PARENT_SEGMENT and kept:
+                kept.pop()
+            elif not dots:
+                kept.append(segment)
+        if segments and segments[-1].lower() in DOT_SEGMENTS:
+            kept.append("")
+        return PATH_SEPARATOR + PATH_SEPARATOR.join(kept)
 
     def _shown(self, url: str) -> str:
         """Quote an address for an error message, cut to a readable length."""

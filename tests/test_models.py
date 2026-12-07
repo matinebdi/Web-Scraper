@@ -283,11 +283,40 @@ class TestRecipe:
         with pytest.raises(ValueError, match="file-safe"):
             Recipe(name, JOB)
 
-    @pytest.mark.parametrize("name", ["CON", "nul", "Com1"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "CON",
+            "nul",
+            "Com1",
+            "aux",
+            "PRN",
+            "COM0",
+            "lpt0",
+            "LPT9",
+            "COM¹",
+            "com²",
+            "LPT³",
+            "nul.txt",
+            "con .",
+            "CON.",
+            "Con  ",
+            "com1.tar.gz",
+            "lpt¹ .json",
+        ],
+    )
     def test_device_names_are_rejected(self, name: str) -> None:
-        """Names Windows reserves for devices are refused in any case."""
+        """Names Windows reserves for devices are refused in every form Windows reads as one.
+
+        Any case, the superscript digits, an extension and trailing dots or spaces.
+        """
         with pytest.raises(ValueError, match="reserved"):
             Recipe(name, JOB)
+
+    @pytest.mark.parametrize("name", ["CONSOLE", "nully", "COM10", "LPT", "com 1", "my con"])
+    def test_names_that_only_contain_a_device_name_are_accepted(self, name: str) -> None:
+        """A device name inside a longer name is no device name."""
+        assert Recipe(name, JOB).name == name
 
 
 class TestRunRecord:
