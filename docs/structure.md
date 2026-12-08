@@ -150,6 +150,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/core/sources/frame_recorder.py` | `FrameRecorder` | Takes pictures of the hidden browser and reports each one at once, which is what makes the preview live. |
 | `scrapelab/core/sources/driver_factory.py` | `DriverFactory` | Defines how a browser is started for one run. |
 | `scrapelab/core/sources/chrome_driver_factory.py` | `ChromeDriverFactory` | Created with `ChromeDriverFactory(show_window: bool = False)`: hidden (headless) by default, or with its window on the screen, where the user watches it work; everything else is the same in both. Starts Chrome with the declared window size, also forced as the page area so pictures and scroll steps have that size, and the declared user agent, set to hand control back while a page is still loading. It returns a `GuardedChrome`. Every later command to the browser driver is sent once, never repeated, and may take at most `DRIVER_COMMAND_TIMEOUT_SECONDS`. On Windows the driver is started without a console window, so the packaged application shows none. |
+| `scrapelab/core/sources/browser_profile.py` | `BrowserProfile` | Owns the folder one browser keeps its session in and removes it when the browser is closed, so nothing of a session outlives its run. |
 | `scrapelab/core/sources/guarded_chrome.py` | `GuardedChrome` | Chrome that gives up a browser its driver stopped answering for, and leaves no process behind. After one command that got no answer, every later command fails at once without being sent. Quitting a given-up browser on Windows ends the driver together with every process it started, because the driver cannot close a Chrome whose page is busy; on other systems only the driver is stopped. |
 | `scrapelab/core/sources/request_guard.py` | `RequestGuard` | Holds one HTTP request, from sending it to the last byte of its answer, to a deadline and to the run's Stop. A blocking request cannot be interrupted from Python, so a watcher thread cuts the connection when the time is up or Stop is pressed, and the request ends at once. Used as a context manager around one request. Looking up the name, connecting and the TLS handshake cannot be cut; the socket timeout bounds them. |
 | `scrapelab/core/sources/guarded_adapter.py` | `GuardedAdapter` | The transport adapter that lets a `RequestGuard` cut a request: the standard adapter, certificate checks included, with connection pools that show each connection to the active guard. A request sent without a guard behaves as usual. |
@@ -181,6 +182,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/core/crawl/crawl_plan.py` | `CrawlPlan` | Holds the objects built for one run. |
 | `scrapelab/core/crawl/job_planner.py` | `JobPlanner` | Builds the policy, robots gate, page source, extractors and paginator a job asks for. Created with `JobPlanner(session, driver_factory, window_driver_factory)`: the first factory serves `FetchMode.BROWSER`, the second `FetchMode.BROWSER_WINDOW`. |
 | `scrapelab/core/crawl/dataset_merger.py` | `DatasetMerger` | Joins the datasets of every page into one dataset per name, within the declared row, column and dataset limits. |
+| `scrapelab/core/crawl/sign_in_gate.py` | `SignInGate` | Holds a run while the user signs in, and lets it go on when they say so; safe to use from the run's thread and the window's. |
 | `scrapelab/core/crawl/scrape_service.py` | `ScrapeService` | Runs one job as a loop of at most `max_pages` pages: robots check, fetch, extract, merge, wait, next page. robots.txt is asked about the first address before the page source is opened, so a refused address never starts a browser, and Stop is looked at before each extractor. |
 | `scrapelab/core/crawl/console_app.py` | `ConsoleApp` | Runs an auto-detect job from the command line, over one page or several, and prints the robots verdict and a summary of each dataset. It checks the page count and the way to the next page before anything is requested, so a bad value ends with the bad-input exit code and not with a failed run. |
 | `scrapelab/core/downloads/file_namer.py` | `FileNamer` | Gives each downloaded file a safe name that is unique within one download: the last part of the address that finally answered, reduced to ASCII letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never starting or ending with a dot, with the extension of the address (one to eight letters or digits) or else one that fits the content type, or `bin`. A Windows device name gets an underscore in front (`_CON.png`), a name without a letter or digit becomes `file`, and a name already given, compared without regard to letter case, gets a number (`photo-2.png`). |
@@ -302,6 +304,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `next_page: str`: empty, a CSS selector of the next-page link, or an address pattern containing `{page}`
   - `max_pages: int`: between 1 and `MAX_PAGES`
   - `delay_seconds: float`: pause between pages, between `MIN_DELAY_SECONDS` and `MAX_DELAY_SECONDS`
+  - `sign_in_first: bool`: whether the run opens the start address and waits for the user to sign in before it reads anything; `False` unless set, and only allowed with `FetchMode.BROWSER_WINDOW` (`ValueError` otherwise)
 
 ### `FetchedPage`
 
@@ -561,6 +564,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `open() -> None`: gets ready to fetch; called once before the first page
   - `fetch(url: str, page_number: int) -> FetchedPage`: downloads one page; raises `FetchError` when it cannot be downloaded, `UrlNotAllowedError` or `RobotsDisallowedError` when the address or a redirect is refused, `RobotsUnavailableError` when robots.txt has to be asked about a redirect and cannot be read, `DataLimitError` when the page is too large, `BrowserError` when the browser fails, and `RunCancelledError` when the user stopped the run meanwhile
   - `close() -> None`: releases what `open()` acquired; always called, also after an error
+  - `present(url: str) -> None`: shows a page to the user without reading it, for signing in; only a source with a window on the screen can, and the others raise `BrowserError`. Raises `UrlNotAllowedError` when the address is refused and `RunCancelledError` when the user stopped meanwhile
 
 ### `HttpPageSource`
 
@@ -579,6 +583,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **File:** `scrapelab/core/sources/browser_page_source.py`
 - **Responsibility:** Loads pages in Chrome, hidden or in its own window, so pages built by JavaScript can be read. It waits for each page in at most `MAX_LOADING_FRAMES` short steps and for at most `PAGE_LOAD_TIMEOUT_SECONDS` on a clock; each step reads the ready state, then checks the address the browser shows, then takes a picture. While a page loads, a command to the page may take at most `LOADING_STEP_TIMEOUT_SECONDS`, so Stop is answered within about one step even when the server has not answered yet. The pause between steps and the clock limit are the declared ones unless a test builds the source with shorter ones. A lost browser driver is reported as `BrowserError`, or as `RunCancelledError` when the user had already stopped the run; a page whose JavaScript keeps Chrome busy ends within `DRIVER_COMMAND_TIMEOUT_SECONDS`; closing never raises, and a browser that will not quit is written to Python's `logging`, not to the activity log.
 - **Works with:** `DriverFactory` (starts Chrome with); `UrlPolicy` (checks the address before loading, at every loading step and after loading with); `RobotsGate` (checks the address the page ended on with); `FrameRecorder` (takes pictures with); `CancelFlag` (stops waiting on)
+- **Notes:** `present(url)` navigates the browser to the address and returns at once, without waiting for the page, reading it or taking a picture; it is refused with `BrowserError` unless the source was built on the factory that shows a window. While the user signs in no command is sent to the browser. The sign-in itself may pass through other sites (a sign-in service); the application requests nothing there and reads nothing: when the run goes on, `fetch()` loads the start address anew and checks the address it ends on as always.
+
 ### `FrameRecorder`
 
 - **Kind:** concrete class
@@ -610,6 +616,18 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `options() -> ChromeOptions`: the declared start-up options, built without starting anything; the hidden kind adds `--headless=new` and nothing else differs
 - **Public attributes:**
   - `show_window: bool`: whether this factory starts Chrome with its window on the screen
+- **Notes:** each browser gets its own profile folder, made by the application (`BrowserProfile`) and removed when the browser is closed, also when its processes had to be ended. Nothing of a session, signed in or not, is kept after a run.
+
+### `BrowserProfile`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/sources/browser_profile.py`
+- **Responsibility:** Owns the folder one browser keeps its session in (cookies, cache), so that nothing of a session outlives its run: the folder is made in the system's temporary folder under a name starting with `scrapelab-chrome-`, and removed with everything in it when the browser is closed, in at most `PROFILE_REMOVE_ATTEMPTS` tries, because Windows releases a closed browser's files a moment late. A folder that cannot be removed is logged.
+- **Public methods:**
+  - `remove() -> bool`: removes the folder and says whether it is gone; safe to call twice
+- **Public attributes:**
+  - `folder: Path`: the profile folder
 
 ### `GuardedChrome`
 
@@ -622,6 +640,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `stop_client() -> None`: Selenium's hook inside `quit()`; ends the process tree of a given-up browser and logs a failure to do so
 - **Public attributes:**
   - `is_given_up: bool`: whether a command has already gone unanswered
+- **Notes:** it is given the browser's `BrowserProfile` and removes it at the end of `quit()`, after the processes have ended, whether the browser closed by itself or was given up.
 
 ### `RequestGuard`
 
@@ -847,6 +866,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `robots_checked(verdict: RobotsVerdict) -> None`: the robots.txt answer for an address
   - `frame_captured(frame: PreviewFrame) -> None`: a new preview picture
   - `page_done(page: FetchedPage, datasets: tuple[Dataset, ...]) -> None`: a page and what was extracted from it
+  - `sign_in_requested(url: str) -> None`: the run is waiting for the user to sign in on this address
 
 ### `ConsoleObserver`
 
@@ -904,6 +924,19 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Public attributes:**
   - `row_count: int`: rows across all datasets
 
+### `SignInGate`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/crawl/sign_in_gate.py`
+- **Responsibility:** Holds a run while the user signs in, and lets it go on when they say so. It is safe to use from two threads: the run waits on its own thread, and the window opens the gate from its own.
+- **Works with:** `CancelFlag` (stops waiting on)
+- **Public methods:**
+  - `open() -> None`: the user says they are signed in; a wait under way ends at once, and a later one does not wait
+  - `wait(cancel: CancelFlag, timeout_seconds: float) -> bool`: waits until the gate is opened and returns `True`, or returns `False` when the time is up; raises `RunCancelledError` when the user stops the run meanwhile and `ValueError` for a timeout that is not positive and finite
+- **Public attributes:**
+  - `is_open: bool`: whether the gate has been opened
+
 ### `ScrapeService`
 
 - **Kind:** concrete class
@@ -913,6 +946,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Works with:** `JobPlanner` (builds the run with); `CrawlObserver` (reports to); `CancelFlag` (stops on); `DatasetMerger` (creates one per run and collects with); `ScrapeResult` (returns)
 - **Public methods:**
   - `run(job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> ScrapeResult`: never raises; a failure ends the run with status `FAILED` and a message, except a page after the first that cannot be downloaded, which ends the listing with status `COMPLETED`. An error that is not a `ScraperError` is a fault in the program: the run still ends as `FAILED` with the rows gathered so far, and the error is written to Python's `logging` with its traceback, which the test suite turns into a failed test
+- **Notes:** signing in. `run(job, observer, cancel, sign_in: SignInGate | None = None)`: when `job.sign_in_first` is set, a gate must be given (`ValueError` otherwise). After robots.txt has allowed the start address and the source is open, the service calls `PageSource.present()` for the start address, tells `CrawlObserver.sign_in_requested()`, and waits on the gate for at most `SIGN_IN_TIMEOUT_SECONDS`. Until the gate opens the application reads nothing from the browser and takes no picture of it, so what the user types is never seen. Stop ends the run as `CANCELLED`; when the time is up the run ends as `FAILED` with a message saying that nobody pressed Continue in time. After the gate opens, the run goes on as any other: the start address is fetched again, now signed in, under the same site rule, robots.txt and limits.
 
 ### `ConsoleApp`
 
@@ -991,6 +1025,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Public methods:**
   - `encode(job: ScrapeJob) -> dict[str, object]`: values that `json` can write
   - `decode(data: Mapping[str, object]) -> ScrapeJob`: raises `StorageError` when a value is missing or wrong
+- **Notes:** `sign_in_first` is written with the job; a saved job without it, from an earlier version, reads as `False`.
 
 ### `RecipeStore`
 
@@ -1032,6 +1067,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `run_completed: Signal(object)`: the `ScrapeResult`
   - `run_failed: Signal(str)`: an unexpected error, as text
   - `download_completed: Signal(object)`: the `DownloadResult`
+  - `sign_in_requested: Signal(str)`: the run waits for the user to sign in on this address
 
 ### `SignalObserver`
 
@@ -1064,6 +1100,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `start_job(job: ScrapeJob) -> None`: starts the thread; raises `RunInProgressError` when a run is still going
   - `stop() -> None`: asks the current run to stop
   - `run() -> None`: the thread body, called by Qt
+  - `continue_after_sign_in() -> None`: opens the gate of the run that is waiting for the user to sign in; does nothing when no run is waiting
+- **Notes:** it creates one `SignInGate` for each run and passes it to `ScrapeService.run()`.
 
 ### `ThumbnailCache`
 
@@ -1138,6 +1176,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Public attributes:**
   - `run_requested: Signal()`: the user pressed Run
   - `stop_requested: Signal()`: the user pressed Stop
+- **Notes:** a tick "Sign in first" under the page-loading choice, off at the start, with the line "Chrome opens the page and waits while you sign in yourself." Ticking it chooses "Chrome, in its own window", the only way it works, and choosing another way unticks it. It becomes `ScrapeJob.sign_in_first`, so a recipe keeps it.
 
 ### `PreviewPanel`
 
@@ -1151,6 +1190,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `show_page(page: FetchedPage) -> None`: fills the HTML view, cut at `MAX_HTML_PREVIEW_CHARS`
   - `end_run() -> None`: takes the "Live" badge away when a run ends, however it ends; the last picture, the strip and the HTML stay until the next `clear()`
   - `clear() -> None`: empties the panel before a run
+  - `show_sign_in(url: str) -> None`: shows, in place of the picture, that the run is waiting for the user to sign in in the Chrome window, with a Continue button; `clear()`, `end_run()` and the first picture take it away
+- **Notes:** `continue_requested: Signal()` is emitted when the user presses Continue on the sign-in message. The message says: sign in in the Chrome window, then press Continue; the application does not see or keep what you type there; nothing of the session is kept after the run; reading pages behind a sign-in is subject to that site's terms, so use it for your own account.
 
 ### `ResultsPanel`
 
@@ -1338,6 +1379,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `shutdown() -> None`: hides the window at once, then stops the run and the download and waits for their threads, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
 - **Notes:** when a run starts in one of the Chrome modes, the controller brings the Live preview into view (`ResultsPanel.show_preview()`); when it ends with data and the preview is still in view, the first table (a table the user opened meanwhile stays in view). When Chrome cannot be started, the message names the remedy: choose "Fast, no browser", or install Google Chrome.
 - **Notes:** when a run ends as completed or at the page limit, `SetupPanel.shows_pictures()` is on and the result has an Images table with rows, the controller starts `DownloadRunner` for its `src` column by itself, as if the user had pressed "Save files" on it: same rules, same limits, same folder, Stop works. It does not do so after Stop, a refusal or a failure. The run's history record is written first, and when the pictures are in, the Images tab comes into view.
+- **Notes:** signing in. On `RunSignals.sign_in_requested` the controller shows the sign-in message in the Live preview, brings it into view, and says "Waiting for you to sign in" in the status bar and the log. Continue calls `ScrapeRunner.continue_after_sign_in()`; Stop and closing the window work as during any run. Analyse uses the tick too. The pictures and files of a signed-in run are fetched outside Chrome, without the session, so those behind the sign-in are reported as not saved.
 
 ### `DesktopApp`
 
@@ -1354,7 +1396,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 1. `main()` creates one `requests.Session`, two `ChromeDriverFactory` objects (hidden Chrome, and Chrome in its own window), a `JobPlanner`, a `ScrapeService`, an `ExportService` with its four exporters, a `JobCodec`, a `RecipeStore` and a `HistoryStore`, then starts `ConsoleApp` with a `ConsoleObserver` (with `--headless URL`, and optionally `--max-pages N` and `--next SELECTOR_OR_PATTERN`) or `DesktopApp`.
 2. In the window, the user types an address and presses Analyse or Run. `WorkspaceController` asks `SetupPanel.job()` for a `ScrapeJob` and hands it to `ScrapeRunner.start_job()`, which runs `ScrapeService.run()` on a worker thread.
 3. `ScrapeService` asks `JobPlanner.plan()` for a `CrawlPlan`. The planner creates a `UrlPolicy` for the start address, and the address is refused here if it is not plain http or https, or if its path is written with a backslash or an encoded slash.
-4. Before each page, `RobotsGate.check()` answers for that address. A blocked address ends the run with status `BLOCKED`; nothing is requested from the page, and the verdict with its rule goes to `CrawlObserver.robots_checked()`. The same question is asked for every redirect: `HttpPageSource` asks before it requests each hop, and `BrowserPageSource` asks about the address the page ended on before its HTML is read. A refused redirect raises `RobotsDisallowedError`, which ends the run with status `BLOCKED` in the same way.
+4. When the job says to sign in first, the service shows the start address in the Chrome window (`PageSource.present()`), reports `CrawlObserver.sign_in_requested()` and waits on the run's `SignInGate` until the user presses Continue, Stop, or `SIGN_IN_TIMEOUT_SECONDS` pass; meanwhile nothing is read and no picture is taken. robots.txt is asked about the start address before the window opens. Before each page, `RobotsGate.check()` answers for that address. A blocked address ends the run with status `BLOCKED`; nothing is requested from the page, and the verdict with its rule goes to `CrawlObserver.robots_checked()`. The same question is asked for every redirect: `HttpPageSource` asks before it requests each hop, and `BrowserPageSource` asks about the address the page ended on before its HTML is read. A refused redirect raises `RobotsDisallowedError`, which ends the run with status `BLOCKED` in the same way.
 5. `PageSource.fetch()` downloads the page. With `BrowserPageSource`, `FrameRecorder.capture()` takes a picture every `PREVIEW_FRAME_INTERVAL_SECONDS` while the page loads, then `FrameRecorder.scan()` takes one at each scroll step and one with the matched elements outlined. Each `PreviewFrame` goes to `CrawlObserver.frame_captured()` at once, so the window shows the page live. The HTML is read after `scan()` has removed the outline, and the address is checked again. In Chrome mode the browser follows redirects by itself and loads the page's own scripts, images and fonts from wherever the page asks, like any browser: a redirect to another site is noticed at the next loading step, before a picture is taken, and its HTML is never read, but the request to it has been made. A page that moves itself with JavaScript in the instant between the address check and the picture can still appear in one picture; its HTML is never read either. robots.txt is asked about the address the page ended on when it differs from the one requested; a refused page may already have shown loading pictures, but it is never scrolled and its HTML is never read. Loading stops after `PAGE_LOAD_TIMEOUT_SECONDS` or when the user presses Stop (`RunCancelledError`, status `CANCELLED`), which is answered within about `LOADING_STEP_TIMEOUT_SECONDS`.
 6. Each `Extractor.extract()` turns the page into datasets, `DatasetMerger.add()` joins them to earlier pages, and `CrawlObserver.page_done()` reports the page.
 7. `Paginator.next_url()` gives the next address. The run ends with status `COMPLETED` when it returns `None` or an address already scraped in this run, or when a page after the first fails with `FetchError` (the usual end of a `{page}` pattern); with `PAGE_LIMIT` when `max_pages` pages were scraped and a next address was still there; with `CANCELLED` when `CancelFlag` was cancelled; and with `FAILED` for any other error, also on a later page. Between pages `CancelFlag.wait()` holds the politeness delay.
@@ -1427,6 +1469,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `FOLDER_NAME_MAX_CHARS` | 40 | `scrapelab/core/downloads/download_service.py` | Length of the dataset name used in a download folder's name. |
 | `MAX_FOLDER_ATTEMPTS` | 100 | `scrapelab/core/downloads/download_service.py` | Numbered folder names tried when one is taken. |
 | `MAX_NAMES` | 200 | `scrapelab/core/downloads/file_namer.py` | Names one download gives; equal to `MAX_DOWNLOAD_FILES`. |
+| `SIGN_IN_TIMEOUT_SECONDS` | 600.0 | `scrapelab/core/limits.py` | Longest a run waits for the user to sign in; ten minutes is enough for a password and a second factor, and a forgotten window does not hold the application for ever. |
+| `PROFILE_REMOVE_ATTEMPTS` | 5 | `scrapelab/core/sources/browser_profile.py` | Tries to remove a closed browser's profile folder, a short pause apart. |
 | `CONSOLE_PAGES` | 1 | `scrapelab/core/crawl/console_app.py` | Pages a command-line run scrapes unless `--max-pages` says otherwise. |
 | `FILE_NAME_PART_MAX_CHARS` | 64 | `scrapelab/core/exporters/csv_exporter.py` | Length of the dataset name used inside a CSV file name. |
 | `IDENTIFIER_MAX_CHARS` | 64 | `scrapelab/core/exporters/sqlite_exporter.py` | Length of a cleaned SQLite table or column name. |

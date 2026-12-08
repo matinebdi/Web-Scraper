@@ -75,4 +75,7 @@ MAX_DOWNLOADS_FOLDER_BYTES: Final[int] = 2_000_000_000
 # Entries looked at while the downloads folder is measured; more counts as full.
 MAX_DOWNLOADS_FOLDER_ENTRIES: Final[int] = 100_000
 
+# Longest a run waits for the user to sign in in the Chrome window.
+SIGN_IN_TIMEOUT_SECONDS: Final[float] = 600.0
+
 RUNNER_STOP_TIMEOUT_SECONDS: Final[float] = 45.0
