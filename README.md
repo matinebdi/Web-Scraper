@@ -11,7 +11,8 @@ The project is a course exercise. It is built to be polite to the sites it visit
 - **Auto-detect:** tables, links, images, headings, metadata and JSON-LD on a page.
 - **Custom selectors:** one record per item, with one CSS selector per field.
 - **Several pages:** follows a next-page link or an address pattern containing `{page}`, up to a declared page limit.
-- **JavaScript pages:** loads pages in headless Chrome, with a live preview of the hidden browser inside the window.
+- **Chrome at work, in view:** pages are loaded with Chrome, so content built by JavaScript is read too. You choose how: shown as live pictures inside the window (the starting choice), in a real Chrome window on your screen, or a fast plain download without a browser.
+- **Pictures and files:** the images a run finds are fetched and shown in the Images table, and **Save files** fetches the files behind any column of addresses. They are kept in `scrapelab/downloads` in your home folder, and every export gets a `file` column with the path of each saved file.
 - **Export:** CSV, JSON, Excel (`.xlsx`) and SQLite.
 - **Recipes and history:** save a set of settings to run again, and see past runs.
 
@@ -20,6 +21,7 @@ The project is a course exercise. It is built to be polite to the sites it visit
 - **robots.txt is obeyed strictly.** Every address the application requests is checked first, including each step of a redirect. A disallowed address is refused, nothing is downloaded from it, and the rule that blocked it is shown. If robots.txt cannot be read, nothing is requested. An address written with an encoded slash or a backslash is refused outright, because sites and browsers read those differently from robots.txt.
 - **One site per run.** The application reads pages only from the site of the start address: same host, same scheme and same port (the one change allowed is the usual upgrade from `http` to `https`). Links and redirects that lead anywhere else are refused.
 - **A pause between pages** of at least one second, and at most 50 pages per run.
+- **Files follow the same rules as pages.** robots.txt is asked for each file and each redirect, a file on another site is left alone and counted, and a link that answers with a web page is not saved. One download saves at most 200 files, 20 MB each and 500 MB in all, with a short pause between files. On Windows a saved file is marked as downloaded from the Internet, as a browser would mark it, so Windows warns before a saved program is opened.
 - **Every wait has a time limit**, and Stop works while a page is still loading.
 - **Every limit is declared** in [`scrapelab/core/limits.py`](scrapelab/core/limits.py) and explained in [`docs/structure.md`](docs/structure.md).
 
@@ -27,13 +29,15 @@ The project is a course exercise. It is built to be polite to the sites it visit
 
 - **In Chrome mode, the browser loads what the page asks for.** Images, scripts and fonts hosted elsewhere are requested by Chrome, as in any browser. Chrome also follows a redirect by itself, whether the server sends it or the page does, so the request to the new address has been made by the time the application can check it. The application then checks that address against the site boundary and robots.txt, and if either refuses it, the page is never read or kept and the run stops there. One picture of such a page may appear in the live preview.
 - **robots.txt is read the way the standard says.** A server that answers two different spellings of an address with the same page, for example upper and lower case, is not second-guessed.
+- **Pictures kept on another site are not fetched.** Many sites keep their images on a separate server. Under the one-site rule those are skipped and counted, so the Images table then shows addresses without pictures.
+- **In its own window, Chrome is yours to touch.** The run reads the page that window shows, so leave it alone while it works. The address the page ended on is checked against the one-site rule and robots.txt before the page is read.
 - **Host names are compared as written.** The application does not look up where a name points, so two names for the same server count as two sites.
 
 ## Requirements
 
 - Python 3.11 or newer
 - [uv](https://docs.astral.sh/uv/)
-- Google Chrome, only for JavaScript pages and the live preview
+- Google Chrome, for the two Chrome ways of loading pages (one of them is the starting choice); without it, choose "Fast, no browser"
 
 ## Setup
 

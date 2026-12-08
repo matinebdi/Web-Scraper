@@ -1,49 +1,66 @@
 # Demo script
 
-Six short demos of Web Scraper, each one a single idea you can record on its own. Together they take about eight minutes. Every address and selector below was run through the application on 2026-12-07 and gave the result written next to it.
+Eight short demos of Web Scraper, each one a single idea you can record on its own. Together they take about ten minutes. The addresses and selectors below were run through the application's engine on 2026-12-07 and 2026-12-08 and gave the results written next to them.
 
 The demos use two practice sites that exist to be scraped, [toscrape.com](https://toscrape.com/) and [scrapethissite.com](https://www.scrapethissite.com/). Keep the page counts as written: the point of the application is to be polite.
 
 ## Before you record
 
 - Start the application from the Start menu (**Web Scraper**) or with `uv run python main.py`.
-- Google Chrome must be installed for demo 4.
+- Google Chrome must be installed: the application loads pages with Chrome unless you choose otherwise.
+- Run one page once before recording. The very first Chrome run downloads the Chrome driver and takes longer.
 - Check your internet connection by opening `https://books.toscrape.com/` in a browser.
 - For a clean first frame, start with an empty history and no recipes: close the application and move the `scrapelab` folder in your home folder somewhere else. Skip this if you want to keep what is in it.
 - Record at the window's starting size. Pick the theme first with the **☼** button; the dark theme reads well on video.
 - Each run pauses between pages (2 seconds unless you change **Delay, seconds**). Leave the pause in the recording once, in demo 2, and say why it is there. Cut it in the others if you need the time.
 
+## The setting to know
+
+Under **HOW TO LOAD PAGES** on the left there is one choice of three:
+
+| Choice | What happens |
+| --- | --- |
+| **Chrome, shown here** (the starting choice) | A hidden Chrome loads the page, and the **Live preview** tab shows it loading, scrolling and the matched items outlined. |
+| **Chrome, in its own window** | A real Chrome window opens on the screen and you watch it work. The Live preview shows the pictures as well. |
+| **Fast, no browser** | A plain download. Quicker, but it misses content that JavaScript builds. |
+
+Below it, **Show the pictures** (ticked at the start) fetches the images a run finds and shows them in the Images table.
+
 ## The order
 
 | # | Demo | Shows | Time |
 | --- | --- | --- | --- |
-| 1 | One page, no settings | Auto-detect and the robots.txt check | 1 min |
+| 1 | One page, no settings | Chrome at work, auto-detect, the pictures | 2 min |
 | 2 | A product list over three pages | Your own selectors, following pages, export | 2 min |
 | 3 | A table | Table detection, Excel export | 1 min |
-| 4 | A page built by JavaScript | Chrome mode and the live preview | 2 min |
-| 5 | A page the site does not want scraped | The refusal, with the rule | 1 min |
-| 6 | Stop, recipes and history | Staying in control | 1 min |
+| 4 | A page built by JavaScript | Why Chrome matters | 2 min |
+| 5 | Chrome in its own window | The real browser, on screen | 1 min |
+| 6 | A page the site does not want scraped | The refusal, with the rule | 1 min |
+| 7 | Saving the files | The files themselves, and where they go | 1 min |
+| 8 | Stop, recipes and history | Staying in control | 1 min |
 
-If you only record one, record demo 4. If you record two, add demo 5.
+If you only record one, record demo 1. If you record two, add demo 6.
 
 ---
 
 ## Demo 1: one page, no settings
 
-**The idea:** paste an address and get data, without writing anything.
+**The idea:** paste an address, press one button, and watch the application do the rest.
 
 1. In **Page address**, paste `https://books.toscrape.com/`
 2. Press **Analyse**.
 
-**What appears**
+**What appears, in this order**
 
 - Next to the address: **✓ robots.txt allows this page**.
-- Four tabs after **Live preview**: Links (94 rows), Images (20), Headings (21), Metadata (6).
-- The activity log shows the robots.txt check first, then the page.
+- The **Live preview** tab comes into view by itself: pictures of Chrome loading the page, then scrolling down it.
+- When the page is read, the first table comes into view. There are four tabs after **Live preview**: Links (94 rows), Images (20), Headings (21), Metadata (6).
+- The status bar says **Saving files** and counts **File 1 of 20**, **File 2 of 20**…: the application is fetching the book covers.
+- The **Images** tab comes into view with the covers themselves in the first column, one per row.
 
-**Say:** "I pasted an address and pressed one button. Before it downloaded anything, the application read the site's robots.txt, the file where a site says what scrapers may visit. Then it found every link, image and heading on the page by itself."
+**Say:** "I pasted an address and pressed one button. Before it downloaded anything, the application read the site's robots.txt, the file where a site says what scrapers may visit. Then it opened the page in Chrome, which you saw here, found every link, image and heading by itself, and fetched the pictures."
 
-Click through the tabs slowly. End on **Links**.
+Click through the tabs slowly. End on **Images**.
 
 ---
 
@@ -68,6 +85,7 @@ Click through the tabs slowly. End on **Links**.
 
 **What appears**
 
+- In the **Live preview**, each page loads, scrolls, and then every book is outlined: those are the items your selector matched.
 - The status bar counts the pages and rows as they arrive.
 - A **Records** tab with 60 rows: the address of the page each row came from, then title, price and rating. The first row is *A Light in the Attic*, £51.77, `star-rating Three`.
 - The run ends as **Finished at the page limit**: the site has more pages, and the application stopped at the three you allowed.
@@ -99,9 +117,9 @@ Click through the tabs slowly. End on **Links**.
 
 ## Demo 4: a page built by JavaScript
 
-**The idea:** some pages are empty until a browser runs their code. The application can use a hidden Chrome for those, and shows you what that Chrome sees.
+**The idea:** some pages are empty until a browser runs their code. That is why the application uses Chrome.
 
-**Part one: without Chrome**
+**Part one: without a browser**
 
 1. **Page address:** `https://quotes.toscrape.com/js/`
 2. Choose **My selectors**.
@@ -113,7 +131,7 @@ Click through the tabs slowly. End on **Links**.
    | `quote` | `span.text` | |
    | `author` | `small.author` | |
 
-5. **Max pages:** `1`. Leave **Load pages with Chrome** unticked.
+5. **Max pages:** `1`. Under **HOW TO LOAD PAGES**, choose **Fast, no browser**.
 6. Press **Run**.
 
 **What appears:** the run finishes with 0 rows. Open **Live preview**, then **HTML**: the page that arrived holds a script and no quotes.
@@ -122,23 +140,39 @@ Click through the tabs slowly. End on **Links**.
 
 **Part two: with Chrome**
 
-7. Tick **Load pages with Chrome**.
+7. Under **HOW TO LOAD PAGES**, choose **Chrome, shown here**.
 8. **Next-page link:** `li.next a`, **Max pages:** `2`
-9. Click the **Live preview** tab so it is in view, then press **Run**.
+9. Press **Run**.
 
 **What appears**
 
-- The **● Live** badge comes on and pictures of the hidden browser arrive about three times a second: the page loading, then scrolling down, then each matched quote outlined.
+- The **Live preview** comes into view, the **● Live** badge comes on and pictures of the browser arrive about three times a second: the page loading, then scrolling down, then each matched quote outlined.
 - **Pages so far** fills with one small picture for each page.
 - A **Records** tab with 20 rows. The first quote is by Albert Einstein.
 
-**Say:** "Same settings, one tick. The application starts Chrome without a window, and this is what that Chrome sees, live. The outlines are the elements my selector matched, so I can check that I picked the right thing."
+**Say:** "Same settings, one choice changed. This is what Chrome sees, live. The outlines are the elements my selector matched, so I can check that I picked the right thing."
 
-This is the demo to slow down for. Let the scrolling and the outlines play in full.
+Let the scrolling and the outlines play in full.
 
 ---
 
-## Demo 5: a page the site does not want scraped
+## Demo 5: Chrome in its own window
+
+**The idea:** the browser is real, and you can watch it directly.
+
+1. Keep the settings of demo 4.
+2. Under **HOW TO LOAD PAGES**, choose **Chrome, in its own window**.
+3. Press **Run**.
+
+**What appears:** a Chrome window opens on the screen, loads the page, scrolls down it, outlines the quotes, goes to the next page, and closes when the run ends. The application shows the same pictures in the **Live preview** and ends with the same 20 rows.
+
+**Say:** "Nothing is hidden. This is an ordinary Chrome, driven by the application. It tells the site honestly what it is, and it follows the same rules as before."
+
+Leave the Chrome window alone while it works: the run reads the page that window shows.
+
+---
+
+## Demo 6: a page the site does not want scraped
 
 **The idea:** when a site says no, the application stops and shows you the rule.
 
@@ -155,7 +189,7 @@ This is the demo to slow down for. Let the scrolling and the outlines play in fu
   Disallow: /lessons/
   ```
 
-- The status bar says **Refused by robots.txt** and **Nothing downloaded**.
+- The status bar says **Refused by robots.txt** and **Nothing downloaded**. Chrome was never started.
 
 **Say:** "The site's robots.txt asks scrapers to stay out of this folder, so the application did not download the page. There is no setting to switch this off. It shows the exact rule, so I know why, and I can pick another page."
 
@@ -163,7 +197,22 @@ Press **View robots.txt** to open the file in your browser if you want to show w
 
 ---
 
-## Demo 6: stop, recipes and history
+## Demo 7: saving the files
+
+**The idea:** the application keeps the files themselves, not only their addresses.
+
+1. Run demo 1 again and wait for the covers to appear in the **Images** tab.
+2. Point at the first column: each row has its picture, and the column is called **file**.
+3. Press **CSV** and open the export: the **file** column holds the full path of each saved picture.
+4. Open the `scrapelab` folder in your home folder, then `downloads`: there is one folder for this run, named after the table and the time, with the 20 pictures in it.
+
+**Say:** "Every picture was fetched under the same rules as a page: robots.txt is asked for each file, files on another site are left alone, and there are limits on how many and how large. The export tells me which file belongs to which row."
+
+**The button:** **Save files**, to the right of the export buttons, does the same for any table that has a column of addresses, for example a table of links to PDF documents. A link that leads to an ordinary web page is skipped, because a page is scraped, not saved.
+
+---
+
+## Demo 8: stop, recipes and history
 
 **The idea:** you can stop at any moment, and you do not have to type settings twice.
 
@@ -202,14 +251,17 @@ uv run python main.py --headless https://books.toscrape.com/ --max-pages 3 --nex
 uv run python main.py --headless https://www.scrapethissite.com/lessons/
 ```
 
-The first prints four datasets with 141 rows. The second follows three pages. The third is refused and prints the rule.
+The first prints four datasets with 141 rows. The second follows three pages. The third is refused and prints the rule. The terminal version uses the plain download, without Chrome and without saving pictures.
 
 ## If something goes differently
 
 | What you see | Why | What to do |
 | --- | --- | --- |
 | "robots.txt could not be read" | The site did not answer, or you are offline. The application asks nothing of a site whose rules it cannot read. | Check the connection and run again. |
-| Chrome mode fails on the first run | The first run downloads the Chrome driver and needs the internet. | Run it once before recording. |
+| A run fails and the log says to choose "Fast, no browser" | Chrome could not be started: it is not installed, or its first-run driver download failed. | Install Google Chrome, or choose **Fast, no browser**. |
+| The first Chrome run is slow | It downloads the Chrome driver and needs the internet. | Run one page once before recording. |
+| No pictures in the Images table, and the status bar says some were skipped | The pictures are kept on another site than the page, and a run stays on one site. | Nothing: the addresses are still in the table. |
+| A row has a file but no picture | The file is not a picture the table can draw, for example an SVG drawing. | Nothing: the file is saved and its path is in the row. |
 | Fewer rows than written here | The practice sites change now and then. | The demo still works; say the number you see. |
-| A run takes long | The pause between pages. | Lower **Delay, seconds** to `1`, the shortest allowed. |
+| A run takes long | The pause between pages, and Chrome itself. | Lower **Delay, seconds** to `1`, the shortest allowed, or choose **Fast, no browser**. |
 | An address is refused as "another site" | A run stays on the site of the address you typed. | Start from a page on the site you want. |
