@@ -38,11 +38,15 @@ class FetchMode(Enum):
 
     Attributes:
         HTTP: Plain HTTP requests; fast, but sees only the HTML the server sends.
-        BROWSER: Headless Chrome; slower, but sees pages built by JavaScript.
+        BROWSER: Hidden (headless) Chrome; slower, but sees pages built by JavaScript,
+            and its pictures are shown in the live preview.
+        BROWSER_WINDOW: Chrome in its own window on the screen, where the user watches
+            it work; otherwise the same as ``BROWSER``.
     """
 
     HTTP = "http"
     BROWSER = "browser"
+    BROWSER_WINDOW = "browser_window"
 
 
 class ExtractMode(Enum):

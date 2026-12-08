@@ -194,6 +194,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/ui/run/signal_observer.py` | `SignalObserver` | Turns each report from the crawl into the matching Qt signal. |
 | `scrapelab/ui/run/download_runner.py` | `DownloadRunner` | Runs one file download at a time off the window's thread, the way `ScrapeRunner` runs a job, and announces its end through `RunSignals`. |
 | `scrapelab/ui/run/scrape_runner.py` | `ScrapeRunner` | Runs one job at a time on a worker thread so the window stays responsive. |
+| `scrapelab/ui/panels/thumbnail_cache.py` | `ThumbnailCache` | Makes and keeps the small pictures shown in tables: only raster picture files inside the downloads folder, decoded straight to thumbnail size and bounded in number and in source size. |
 | `scrapelab/ui/panels/dataset_table_model.py` | `DatasetTableModel` | Presents one dataset to a Qt table view. |
 | `scrapelab/ui/panels/url_bar.py` | `UrlBar` | Holds the page address field, the Analyse button and the robots.txt chip. |
 | `scrapelab/ui/panels/selector_fields_editor.py` | `SelectorFieldsEditor` | Lets the user edit the list of field names and selectors. Rows are as tall as the theme's text fields, and selector and attribute cells are shown and edited in the theme's monospace font. |
@@ -223,7 +224,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/models.py`
 - **Responsibility:** Names how pages are loaded for a job.
-- **Members:** `HTTP`, `BROWSER`
+- **Members:** `HTTP` (plain requests, no browser), `BROWSER` (Chrome, hidden, shown as pictures in the Live preview), `BROWSER_WINDOW` (Chrome in its own window on the screen; the pictures are taken as well)
 
 ### `ExtractMode`
 
@@ -603,7 +604,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `DriverFactory`
 - **File:** `scrapelab/core/sources/chrome_driver_factory.py`
-- **Responsibility:** Starts headless Chrome with the declared window size, also forced as the page area so pictures and scroll steps have that size, and the declared user agent, set to hand control back while a page is still loading. It returns a `GuardedChrome`. Every later command to the browser driver is sent once, never repeated, and may take at most `DRIVER_COMMAND_TIMEOUT_SECONDS`. On Windows the driver is started without a console window, so the packaged application shows none.
+- **Responsibility:** Created with `ChromeDriverFactory(show_window: bool = False)`: hidden (headless) by default, or with its window on the screen, where the user watches it work; everything else is the same in both. Starts Chrome with the declared window size, also forced as the page area so pictures and scroll steps have that size, and the declared user agent, set to hand control back while a page is still loading. It returns a `GuardedChrome`. Every later command to the browser driver is sent once, never repeated, and may take at most `DRIVER_COMMAND_TIMEOUT_SECONDS`. On Windows the driver is started without a console window, so the packaged application shows none.
 
 ### `GuardedChrome`
 
@@ -874,7 +875,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/crawl/job_planner.py`
-- **Responsibility:** Builds the policy, robots gate, page source, extractors and paginator a job asks for.
+- **Responsibility:** Builds the policy, robots gate, page source, extractors and paginator a job asks for. Created with `JobPlanner(session, driver_factory, window_driver_factory)`: the first factory serves `FetchMode.BROWSER`, the second `FetchMode.BROWSER_WINDOW`.
 - **Works with:** `ScrapeJob` (reads); `CrawlPlan` (creates); `UrlPolicy` (creates); `RobotsGate` (creates); `RobotsRuleFinder` (creates); `HttpPageSource` (creates); `BrowserPageSource` (creates); `FrameRecorder` (creates); `Extractor` (creates the ones the job asks for); `Paginator` (creates the one the job asks for); `DriverFactory` (passes on); `CancelFlag` (passes on)
 - **Public methods:**
   - `plan(job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan`: raises `UrlNotAllowedError` when the start address (or a `{page}` pattern) is refused, and `ExtractionError` when a selector or the `{page}` pattern cannot be used
@@ -1053,18 +1054,29 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `stop() -> None`: asks the current run to stop
   - `run() -> None`: the thread body, called by Qt
 
+### `ThumbnailCache`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/ui/panels/thumbnail_cache.py`
+- **Responsibility:** Makes and keeps the small pictures shown in tables. Only a file inside its root folder (the downloads folder) is read, only when its name ends in a raster picture type (`png`, `jpg`, `jpeg`, `gif`, `webp`, `bmp`), and only when its declared size is at most `MAX_THUMBNAIL_SOURCE_PIXELS`; it is decoded straight to `THUMBNAIL_HEIGHT`, never at full size, and at most `MAX_THUMBNAILS` are kept. Anything else, and a file that cannot be read as a picture, gives no picture and is remembered as such, so it is not tried again.
+- **Public methods:**
+  - `pixmap_for(path_text: str) -> QPixmap | None`: the small picture for a cell's text, or `None` when the text is not the path of a readable picture inside the root
+  - `clear() -> None`: forgets every picture
+
 ### `DatasetTableModel`
 
 - **Kind:** concrete class
 - **Inherits from:** `QAbstractTableModel`
 - **File:** `scrapelab/ui/panels/dataset_table_model.py`
-- **Responsibility:** Presents one dataset to a Qt table view.
-- **Works with:** `Dataset` (shows)
+- **Responsibility:** Presents one dataset to a Qt table view. A cell that holds the path of a saved picture is shown as that picture, small, with the file's name beside it and the full path as its tooltip; the dataset itself, and so every export, keeps the path.
+- **Works with:** `Dataset` (shows); `ThumbnailCache` (gets the small pictures from)
 - **Public methods:**
   - `set_dataset(dataset: Dataset) -> None`: replaces what the table shows
   - `rowCount(parent: ModelIndex = ROOT_INDEX) -> int`: number of rows
   - `columnCount(parent: ModelIndex = ROOT_INDEX) -> int`: number of columns
-  - `data(index: ModelIndex, role: int = DISPLAY_ROLE) -> object`: the text of one cell
+  - `data(index: ModelIndex, role: int = DISPLAY_ROLE) -> object`: the text of one cell, and for the decoration role the small picture of a cell that holds a saved picture
+  - `picture_columns() -> tuple[int, ...]`: the columns in which at least one cell is shown as a picture, so the view can give them room
   - `headerData(section: int, orientation: Qt.Orientation, role: int = DISPLAY_ROLE) -> object`: column names and row numbers
 
 ### `UrlBar`
@@ -1101,12 +1113,14 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QWidget`
 - **File:** `scrapelab/ui/panels/setup_panel.py`
-- **Responsibility:** Holds the left side of the workspace: what to extract, crawl options, Run and Stop.
+- **Responsibility:** Holds the left side of the workspace: what to extract, crawl options, how pages are loaded, Run and Stop. "How to load pages" is a clearly visible choice of three: "Chrome, shown here" (the default: the page appears in the Live preview while it loads), "Chrome, in its own window" and "Fast, no browser", each with one line saying what it means. A tick "Show the pictures", on by default, says whether the images a run finds are fetched and shown in the Images table.
 - **Works with:** `SelectorFieldsEditor` (contains); `ScrapeJob` (builds and shows); `BoundedSpinBox`, `BoundedDoubleSpinBox` (takes the page limit and the delay with); `ElidedLabel` (describes each kind in)
 - **Public methods:**
   - `job(start_url: str) -> ScrapeJob`: the job the controls describe; raises `ValueError` with a message for the user
   - `set_job(job: ScrapeJob) -> None`: sets every control from a job
   - `set_running(running: bool) -> None`: enables Run or Stop
+  - `fetch_mode() -> FetchMode`: how the user chose to load pages; Analyse uses it too
+  - `shows_pictures() -> bool`: whether the pictures a run finds are to be fetched and shown
 - **Public attributes:**
   - `run_requested: Signal()`: the user pressed Run
   - `stop_requested: Signal()`: the user pressed Stop
@@ -1129,7 +1143,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QWidget`
 - **File:** `scrapelab/ui/panels/results_panel.py`
-- **Responsibility:** Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons, which work only when there is data and no run is going, and the refusal message with its two buttons, "View robots.txt" and "Enter another address". Dataset tables show no row numbers.
+- **Responsibility:** Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons, which work only when there is data and no run is going, and the refusal message with its two buttons, "View robots.txt" and "Enter another address". Dataset tables show no row numbers. A table with saved pictures shows them: the picture column is moved to the front and its rows are made tall enough.
 - **Works with:** `DatasetTableModel` (fills tables with); `PreviewPanel` (contains); `Dataset` (shows); `RobotsVerdict` (explains)
 - **Public methods:**
   - `show_datasets(datasets: tuple[Dataset, ...]) -> None`: rebuilds the dataset tabs
@@ -1141,6 +1155,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `replace_dataset(dataset: Dataset) -> None`: shows a dataset in place of the one with the same name, as after its `file` column was added; raises `ValueError` when no dataset of that name is shown
   - `open_robots_txt() -> None`: opens the robots.txt of the refused address in the user's web browser
   - `open_in_browser(address: str) -> bool`: hands an http or https address to the web browser and says whether it did; a test overrides it to record the address instead
+  - `show_preview() -> None`: brings the Live preview tab into view
   - `clear() -> None`: empties the panel
 - **Public attributes:**
   - `export_requested: Signal(object)`: the `ExportFormat` the user chose
@@ -1295,7 +1310,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Responsibility:** Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data.
 - **Works with:** `MainWindow` (listens to); `UrlBar` (reads and updates); `SetupPanel` (reads and updates); `ResultsPanel` (updates); `PreviewPanel` (updates); `LogPanel` (updates); `RunStatusBar` (updates); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `UserDialogs` (asks the user through); `ExportService` (exports with); `DownloadService` (asks which columns hold addresses); `DownloadRunner` (starts and stops); `RecipeStore` (saves with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
 - **Public methods:**
-  - `analyse(url: str) -> None`: runs a one-page auto-detect job on the address
+  - `analyse(url: str) -> None`: runs a one-page auto-detect job on the address, loaded the way the setup panel says (`SetupPanel.fetch_mode()`)
   - `run() -> None`: runs the job the setup panel describes
   - `stop() -> None`: asks the current run, or the current download, to stop
   - `export(export_format: ExportFormat) -> None`: asks where to save, then exports what the results panel shows
@@ -1305,6 +1320,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `show_history() -> None`: shows the history dialog
   - `toggle_theme() -> None`: switches between light and dark
   - `shutdown() -> None`: hides the window at once, then stops the run and the download and waits for their threads, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
+- **Run in view:** when a run starts in one of the Chrome modes, the controller brings the Live preview into view (`ResultsPanel.show_preview()`); when it ends with data, the first table. When Chrome cannot be started, the message names the remedy: choose "Fast, no browser", or install Google Chrome.
+- **Pictures:** when a run ends as completed or at the page limit, `SetupPanel.shows_pictures()` is on and the result has an Images table with rows, the controller starts `DownloadRunner` for its `src` column by itself, as if the user had pressed "Save files" on it: same rules, same limits, same folder, Stop works. It does not do so after Stop, a refusal or a failure.
 
 ### `DesktopApp`
 
@@ -1328,7 +1345,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 8. `PageSource.close()` runs whenever `open()` did; a source that was never opened, because robots.txt refused the first address, is not closed. `ScrapeService.run()` returns a `ScrapeResult`.
 9. `SignalObserver` turns every report into a signal on `RunSignals`; `WorkspaceController` passes them to `LogPanel`, `RunStatusBar`, `UrlBar`, `PreviewPanel` and `ResultsPanel`, and adds a `RunRecord` to `HistoryStore`.
 10. When the user presses an export button, `UserDialogs.ask_export_path()` asks where to save, and `ExportService.export()` writes the datasets with the matching `Exporter` and returns the files created.
-11. When the user presses "Save files", `WorkspaceController.download_files()` takes the dataset in view and its address column (`DownloadService.address_columns()`, and `UserDialogs.choose_download_column()` when there are several) and starts `DownloadRunner`. `DownloadService.run()` makes a new folder under `~/scrapelab/downloads`, then for each different address in the column: `UrlPolicy` keeps it to the site of the dataset's first page, `RobotsGate` is asked, `FileFetcher.fetch()` saves the file, and the service waits `FILE_DELAY_SECONDS`. Another site, a refusal by robots.txt, a page, a file over `MAX_FILE_BYTES` and a failed download are counted and logged, and the loop goes on; Stop, `MAX_DOWNLOAD_FILES` and `MAX_DOWNLOAD_BYTES` end it. The `DownloadResult` carries the dataset with its new `file` column, which the results panel shows and every export then includes. A download is not a run: it is not written to the history.
+11. When a run ends well with an Images table and "Show the pictures" is on, or when the user presses "Save files", `WorkspaceController.download_files()` takes the dataset in view and its address column (`DownloadService.address_columns()`, and `UserDialogs.choose_download_column()` when there are several) and starts `DownloadRunner`. `DownloadService.run()` makes a new folder under `~/scrapelab/downloads`, then for each different address in the column: `UrlPolicy` keeps it to the site of the dataset's first page, `RobotsGate` is asked, `FileFetcher.fetch()` saves the file, and the service waits `FILE_DELAY_SECONDS`. Another site, a refusal by robots.txt, a page, a file over `MAX_FILE_BYTES` and a failed download are counted and logged, and the loop goes on; Stop, `MAX_DOWNLOAD_FILES` and `MAX_DOWNLOAD_BYTES` end it. The `DownloadResult` carries the dataset with its new `file` column, which the results panel shows and every export then includes. A download is not a run: it is not written to the history.
 
 ## Declared limits
 
@@ -1378,6 +1395,9 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `TASKKILL_TIMEOUT_SECONDS` | 10.0 | `scrapelab/core/sources/guarded_chrome.py` | Longest wait for a given-up browser's processes to end. |
 | `MAX_CAUSE_DEPTH` | 12 | `scrapelab/core/sources/request_failure_wording.py` | How far the chain of causes behind a failed request is followed. |
 | `MAX_COLUMNS_PER_DATASET` | 500 | `scrapelab/core/limits.py` | Columns one dataset may have, the page-address column included, on one page and united across pages; a wider table is not a table of data. |
+| `THUMBNAIL_HEIGHT` | 64 | `scrapelab/ui/panels/thumbnail_cache.py` | Height in pixels of a picture shown in a table; large enough to recognise, small enough for many rows. |
+| `MAX_THUMBNAILS` | 200 | `scrapelab/ui/panels/thumbnail_cache.py` | Small pictures kept; equal to `MAX_DOWNLOAD_FILES`, the most one download can save. |
+| `MAX_THUMBNAIL_SOURCE_PIXELS` | 40 000 000 | `scrapelab/ui/panels/thumbnail_cache.py` | Largest picture, in pixels, that is decoded for a thumbnail; a file that declares more is shown as a name only. |
 | `CONSOLE_PAGES` | 1 | `scrapelab/core/crawl/console_app.py` | Pages a command-line run scrapes unless `--max-pages` says otherwise. |
 | `FILE_NAME_PART_MAX_CHARS` | 64 | `scrapelab/core/exporters/csv_exporter.py` | Length of the dataset name used inside a CSV file name. |
 | `IDENTIFIER_MAX_CHARS` | 64 | `scrapelab/core/exporters/sqlite_exporter.py` | Length of a cleaned SQLite table or column name. |
