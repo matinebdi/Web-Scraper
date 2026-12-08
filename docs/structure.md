@@ -183,9 +183,10 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/core/crawl/dataset_merger.py` | `DatasetMerger` | Joins the datasets of every page into one dataset per name, within the declared row, column and dataset limits. |
 | `scrapelab/core/crawl/scrape_service.py` | `ScrapeService` | Runs one job as a loop of at most `max_pages` pages: robots check, fetch, extract, merge, wait, next page. robots.txt is asked about the first address before the page source is opened, so a refused address never starts a browser, and Stop is looked at before each extractor. |
 | `scrapelab/core/crawl/console_app.py` | `ConsoleApp` | Runs an auto-detect job from the command line, over one page or several, and prints the robots verdict and a summary of each dataset. It checks the page count and the way to the next page before anything is requested, so a bad value ends with the bad-input exit code and not with a failed run. |
-| `scrapelab/core/downloads/file_namer.py` | `FileNamer` | Gives each downloaded file a safe name that is unique within one download: the last part of its address reduced to letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never a Windows device name, with the extension of the address or else one that fits the content type, and a number when the name was already given. |
-| `scrapelab/core/downloads/file_fetcher.py` | `FileFetcher` | Downloads one file to disk under the same rules as a page: every redirect hop is checked by the policy and by robots.txt before it is requested, each hop is held to `FILE_TIMEOUT_SECONDS` and to Stop, and at most `MAX_FILE_BYTES` are written. An answer that is an HTML page is refused, because a page is scraped, not saved. The file is written under a temporary name and renamed when complete, so a stopped or failed download leaves nothing behind. |
-| `scrapelab/core/downloads/download_service.py` | `DownloadService` | Saves the files behind one column of a dataset as a bounded loop: at most `MAX_DOWNLOAD_FILES` files and `MAX_DOWNLOAD_BYTES` in all, a pause of `FILE_DELAY_SECONDS` between files, each address downloaded once however many rows hold it. The site is the one of the dataset's first page address; a file on another site is skipped and counted, like one robots.txt refuses. Each download gets its own new folder under `root`. A relative address in a cell is read against its row's page address. |
+| `scrapelab/core/downloads/file_namer.py` | `FileNamer` | Gives each downloaded file a safe name that is unique within one download: the last part of the address that finally answered, reduced to ASCII letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never starting or ending with a dot, with the extension of the address (one to eight letters or digits) or else one that fits the content type, or `bin`. A Windows device name gets an underscore in front (`_CON.png`), a name without a letter or digit becomes `file`, and a name already given, compared without regard to letter case, gets a number (`photo-2.png`). |
+| `scrapelab/core/downloads/file_fetcher.py` | `FileFetcher` | Downloads one file to disk under the same rules as a page: the address and every redirect hop are checked by the policy and by robots.txt before they are requested, each hop is held to `FILE_TIMEOUT_SECONDS` and to Stop, and at most `MAX_FILE_BYTES` are written, counted after decoding so a small compressed answer cannot unpack into more. An answer that is an HTML page is refused with `NotAFileError`, because a page is scraped, not saved. The file is written under a temporary name and renamed when complete, so a stopped or failed download leaves nothing behind. On Windows a saved file is marked as coming from the Internet, the way a browser marks what it downloads, so Windows warns before a saved program or document is opened. |
+| `scrapelab/core/downloads/download_tally.py` | `DownloadTally` | Keeps what one download has done so far: its folder, which rows hold which address, the saved files and the counts, so a download that ends early still reports everything. |
+| `scrapelab/core/downloads/download_service.py` | `DownloadService` | Saves the files behind one column of a dataset as a bounded loop: at most `MAX_DOWNLOAD_FILES` different addresses and `MAX_DOWNLOAD_BYTES` in all, a pause of `FILE_DELAY_SECONDS` between requested files, each address downloaded once however many rows hold it. The site is the one of the dataset's first page address; a file on another site is skipped and counted, like one robots.txt refuses, a page, and a file that is too large. Each download gets its own new folder under `root`, named after the dataset and the time (`Images_2026-12-08_14-30-05`), and a folder in which nothing was saved is removed again. A relative address in a cell is read against its row's page address. An unexpected error ends the download with what was saved so far and is written to Python's `logging`. The limits can be passed smaller than the declared ones, never larger, which is how the tests reach them quickly. |
 | `scrapelab/core/storage/job_codec.py` | `JobCodec` | Converts a job to and from plain JSON-ready values. |
 | `scrapelab/core/storage/recipe_store.py` | `RecipeStore` | Saves and loads recipes as JSON files in one folder. |
 | `scrapelab/core/storage/history_store.py` | `HistoryStore` | Keeps the last `MAX_HISTORY_RECORDS` runs in one JSON file. |
@@ -373,7 +374,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Works with:** `Dataset` (holds)
 - **Public attributes:**
   - `dataset: Dataset`: the dataset that was given, with one more column, `file` (`FILE_COLUMN`), holding the full path of each saved file and nothing where no file was saved; when the dataset already has a column of that name, the new one gets a number
-  - `folder: Path`: the folder the files are in
+  - `folder: Path`: the download's own folder when a file was saved, and the downloads folder itself otherwise
   - `saved: int`: files saved
   - `skipped: int`: addresses left alone: another site, refused by robots.txt, a page and not a file, too large, or beyond a limit
   - `failed: int`: addresses that could not be downloaded
@@ -449,6 +450,13 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `ScraperError`
 - **File:** `scrapelab/core/errors.py`
 - **Responsibility:** Reports a page that could not be downloaded.
+
+### `NotAFileError`
+
+- **Kind:** exception
+- **Inherits from:** `FetchError`
+- **File:** `scrapelab/core/errors.py`
+- **Responsibility:** Reports that an address to save answered with a web page instead of a file; the download counts it as skipped, not failed.
 
 ### `BrowserError`
 
@@ -909,7 +917,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/downloads/file_namer.py`
-- **Responsibility:** Gives each downloaded file a safe name that is unique within one download: the last part of its address reduced to letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never a Windows device name, with the extension of the address or else one that fits the content type, and a number when the name was already given.
+- **Responsibility:** Gives each downloaded file a safe name that is unique within one download: the last part of the address that finally answered, reduced to ASCII letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never starting or ending with a dot, with the extension of the address (one to eight letters or digits) or else one that fits the content type, or `bin`. A Windows device name gets an underscore in front (`_CON.png`), a name without a letter or digit becomes `file`, and a name already given, compared without regard to letter case, gets a number (`photo-2.png`).
 - **Public methods:**
   - `name_for(url: str, content_type: str) -> str`: the name for this address; a second call with the same address gives a new name
 
@@ -918,21 +926,46 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/downloads/file_fetcher.py`
-- **Responsibility:** Downloads one file to disk under the same rules as a page: every redirect hop is checked by the policy and by robots.txt before it is requested, each hop is held to `FILE_TIMEOUT_SECONDS` and to Stop, and at most `MAX_FILE_BYTES` are written. An answer that is an HTML page is refused, because a page is scraped, not saved. The file is written under a temporary name and renamed when complete, so a stopped or failed download leaves nothing behind.
+- **Responsibility:** Downloads one file to disk under the same rules as a page: the address and every redirect hop are checked by the policy and by robots.txt before they are requested, each hop is held to `FILE_TIMEOUT_SECONDS` and to Stop, and at most `MAX_FILE_BYTES` are written, counted after decoding so a small compressed answer cannot unpack into more. An answer that is an HTML page is refused with `NotAFileError`, because a page is scraped, not saved. The file is written under a temporary name and renamed when complete, so a stopped or failed download leaves nothing behind. On Windows a saved file is marked as coming from the Internet, the way a browser marks what it downloads, so Windows warns before a saved program or document is opened.
 - **Works with:** `UrlPolicy` (checks every hop with); `RobotsGate` (asks before every hop); `RequestGuard` (holds each hop to its deadline and to Stop with); `GuardedAdapter` (installs on the session); `CancelFlag` (stops on); `FileNamer` (names the file with); `RequestFailureWording` (words failures with)
 - **Public methods:**
-  - `fetch(url: str, folder: Path) -> Path`: saves the file in the folder and returns its path; raises `UrlNotAllowedError` for an address or redirect outside the site, `RobotsDisallowedError` or `RobotsUnavailableError` when robots.txt refuses or cannot be read, `DataLimitError` when the file is too large, `FetchError` when it cannot be downloaded or is a page, `ExportError` when it cannot be written, and `RunCancelledError` when the user stopped meanwhile
+  - `fetch(url: str, folder: Path, room_bytes: int | None = None) -> Path`: saves the file in the folder and returns its path; `room_bytes` is what is left of a limit on the whole download, and the smaller of it and `max_bytes` is the limit for this file; raises `UrlNotAllowedError` for an address or redirect outside the site, `RobotsDisallowedError` or `RobotsUnavailableError` when robots.txt refuses or cannot be read, `DataLimitError` when the file is too large, `NotAFileError` when the answer is a page, `FetchError` when it cannot be downloaded, `ExportError` when the folder is missing or the file cannot be written, and `RunCancelledError` when the user stopped meanwhile
+- **Public attributes:**
+  - `timeout_seconds: float`: longest time one request may take in all
+  - `max_bytes: int`: most bytes one file may have
+
+### `DownloadTally`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/downloads/download_tally.py`
+- **Responsibility:** Keeps what one download has done so far: its folder, which rows hold which address, the saved files and the counts, so a download that ends early still reports everything.
+- **Public methods:**
+  - `use_folder(folder: Path) -> None`: sets the download's folder, once
+  - `add_row(row: int, key: str) -> None`: notes the address a row holds
+  - `save(key: str, path: Path, size: int) -> None`: counts a saved file and its bytes
+  - `skip(count: int = 1) -> None`: counts addresses left alone
+  - `fail() -> None`: counts an address that could not be downloaded
+  - `mark_requested() -> None`: notes that a file was requested, so the next one waits first
+  - `mark_cancelled() -> None`: notes that the user stopped the download
+  - `cell(row: int) -> str`: the path of the row's saved file, or nothing
+- **Public attributes:**
+  - `folder: Path | None`: the download's folder, once made
+  - `saved: int`, `skipped: int`, `failed: int`: the counts
+  - `written_bytes: int`: bytes saved so far
+  - `requested: bool`: whether a file was requested yet
+  - `cancelled: bool`: whether the user stopped it
 
 ### `DownloadService`
 
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/downloads/download_service.py`
-- **Responsibility:** Saves the files behind one column of a dataset as a bounded loop: at most `MAX_DOWNLOAD_FILES` files and `MAX_DOWNLOAD_BYTES` in all, a pause of `FILE_DELAY_SECONDS` between files, each address downloaded once however many rows hold it. The site is the one of the dataset's first page address; a file on another site is skipped and counted, like one robots.txt refuses. Each download gets its own new folder under `root`. A relative address in a cell is read against its row's page address.
-- **Works with:** `FileFetcher` (creates one per download and saves each file with); `UrlPolicy`, `RobotsGate`, `RobotsRuleFinder`, `FileNamer` (creates one per download); `ExportFolder` (keeps the folder inside `root` with); `CrawlObserver` (reports progress and log lines to); `CancelFlag` (stops on); `Dataset` (reads); `DownloadResult` (returns)
+- **Responsibility:** Saves the files behind one column of a dataset as a bounded loop: at most `MAX_DOWNLOAD_FILES` different addresses and `MAX_DOWNLOAD_BYTES` in all, a pause of `FILE_DELAY_SECONDS` between requested files, each address downloaded once however many rows hold it. The site is the one of the dataset's first page address; a file on another site is skipped and counted, like one robots.txt refuses, a page, and a file that is too large. Each download gets its own new folder under `root`, named after the dataset and the time (`Images_2026-12-08_14-30-05`), and a folder in which nothing was saved is removed again. A relative address in a cell is read against its row's page address. An unexpected error ends the download with what was saved so far and is written to Python's `logging`. The limits can be passed smaller than the declared ones, never larger, which is how the tests reach them quickly.
+- **Works with:** `FileFetcher` (creates one per download and saves each file with); `DownloadTally` (creates one per download and counts in); `UrlPolicy`, `RobotsGate`, `RobotsRuleFinder`, `FileNamer` (creates one per download); `ExportFolder` (keeps the folder inside `root` with); `CrawlObserver` (reports progress and log lines to); `CancelFlag` (stops on); `Dataset` (reads); `DownloadResult` (returns)
 - **Public methods:**
   - `address_columns(dataset: Dataset) -> tuple[str, ...]`: the columns, other than the page address, in which at least one cell is an http or https address
-  - `run(dataset: Dataset, column: str, observer: CrawlObserver, cancel: CancelFlag) -> DownloadResult`: never raises a `ScraperError`; raises `ValueError` when the dataset has no such column
+  - `run(dataset: Dataset, column: str, observer: CrawlObserver, cancel: CancelFlag) -> DownloadResult`: never raises a `ScraperError`; raises `ValueError` when the dataset has no such column or it is the page address. When Stop or an unreadable robots.txt ends the download, the addresses not reached are not counted; when the limit on all bytes ends it, the file that would pass it and every address after it are counted as skipped
 - **Public attributes:**
   - `root: Path`: folder every download stays inside
 
@@ -1004,7 +1037,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Responsibility:** Runs one file download at a time off the window's thread, the way `ScrapeRunner` runs a job, and announces its end through `RunSignals`.
 - **Works with:** `DownloadService` (runs); `SignalObserver` (passes to the service); `RunSignals` (emits the end of the download on); `CancelFlag` (creates one per download)
 - **Public methods:**
-  - `start_download(dataset: Dataset, column: str) -> None`: starts saving the files of that column; raises `RuntimeError` when a download is already going
+  - `start_download(dataset: Dataset, column: str) -> None`: starts saving the files of that column; raises `RuntimeError` when a download is already going and `ValueError` when the dataset has no such column
   - `stop() -> None`: asks the download to stop
   - `run() -> None`: the thread's work; emits `download_completed`, or `run_failed` for an unexpected error
 
@@ -1104,8 +1137,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `datasets() -> tuple[Dataset, ...]`: what is currently shown, for export
   - `set_running(running: bool) -> None`: turns the export buttons and "Save files" off while a run or a download is going
   - `current_dataset() -> Dataset | None`: the dataset of the tab in view
-  - `set_download_columns(columns: tuple[str, ...]) -> None`: says which columns of the dataset in view hold addresses; "Save files" works only when there is one
-  - `replace_dataset(dataset: Dataset) -> None`: shows a dataset in place of the one with the same name, as after its `file` column was added
+  - `set_download_columns(columns: tuple[str, ...]) -> None`: says which columns of the dataset in view hold addresses; "Save files" works only when there is one, the dataset has rows and nothing is running; raises `ValueError` for a column the dataset does not have. The panel forgets the columns whenever the tab in view changes
+  - `replace_dataset(dataset: Dataset) -> None`: shows a dataset in place of the one with the same name, as after its `file` column was added; raises `ValueError` when no dataset of that name is shown
   - `open_robots_txt() -> None`: opens the robots.txt of the refused address in the user's web browser
   - `open_in_browser(address: str) -> bool`: hands an http or https address to the web browser and says whether it did; a test overrides it to record the address instead
   - `clear() -> None`: empties the panel
@@ -1113,6 +1146,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `export_requested: Signal(object)`: the `ExportFormat` the user chose
   - `new_address_requested: Signal()`: the user pressed "Enter another address" on the refusal
   - `download_requested: Signal()`: the user pressed "Save files" for the dataset shown
+  - `current_dataset_changed: Signal()`: the dataset in view may have changed: another tab, new datasets, a replaced dataset, the empty state or the refusal
 
 ### `ElidedLabel`
 
@@ -1176,8 +1210,10 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `show_rows(row_count: int) -> None`: updates the row count
   - `show_result(result: ScrapeResult) -> None`: shows how the run ended
   - `show_starting() -> None`: says "Starting…" between Run being pressed and the first report
+  - `show_saving() -> None`: says "Saving files" before the first file is reported, keeping the row count
   - `show_file_progress(file_number: int, file_count: int) -> None`: says "Saving files" with the bar and "File n of m"
-  - `show_download_result(result: DownloadResult) -> None`: shows how saving the files ended, with the folder in the note
+  - `show_download_result(result: DownloadResult) -> None`: shows how saving the files ended ("Files saved", "Stopped" or "No files saved"), the number of files saved, and the result's message with the folder in the note
+  - `show_download_failed(message: str) -> None`: says "Failed" after an unexpected error while files were saved
   - `show_idle() -> None`: resets to "Ready"
 
 ### `RecipeDialog`
@@ -1206,7 +1242,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Responsibility:** Asks the user the questions the controller needs answered, so the controller never opens a dialog itself and can be tested with a stand-in.
 - **Works with:** `RecipeDialog` (shows); `HistoryDialog` (shows); `RecipeStore` (passes on); `HistoryStore` (passes on); `ExportFormat` (names the file type by)
 - **Public methods:**
-  - `choose_download_column(columns: tuple[str, ...]) -> str | None`: asks which column's files to save when a dataset has several address columns; `None` when the user cancels
+  - `choose_download_column(columns: tuple[str, ...]) -> str | None`: asks which column's files to save when a dataset has several address columns, in a small list dialog titled "Save files"; `None` when the user cancels
   - `ask_export_path(export_format: ExportFormat, folder: Path) -> Path | None`: asks where to save an export, starting in the export folder; `None` when cancelled
   - `ask_recipe_name(suggestion: str) -> str | None`: asks for a recipe name; `None` when cancelled
   - `choose_recipe() -> Recipe | None`: shows the recipe dialog and returns the recipe to open
@@ -1265,7 +1301,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `export(export_format: ExportFormat) -> None`: asks where to save, then exports what the results panel shows
   - `open_recipe() -> None`: shows the recipe dialog and loads the choice into the panels
   - `save_recipe() -> None`: asks for a name and saves the current settings
-  - `download_files() -> None`: saves the files of the dataset in view, asking which column when there are several; while it runs the panels are in their running state and Stop stops it; at the end the results show the new `file` column
+  - `download_files() -> None`: saves the files of the dataset in view, asking which column when there are several; while it runs the panels are in their running state and Stop stops it; at the end the results show the new `file` column. It refuses, with a line in the log and the status bar, when no table with rows is in view, the table has no address column, or a run or a download is going; a run is refused the same way while files are being saved. A download is not written to the history and leaves the recipe name alone
   - `show_history() -> None`: shows the history dialog
   - `toggle_theme() -> None`: switches between light and dark
   - `shutdown() -> None`: hides the window at once, then stops the run and the download and waits for their threads, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
