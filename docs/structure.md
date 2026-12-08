@@ -45,6 +45,10 @@ UI mockup (artifact): <https://claude.ai/artifact/F6vMfPgi32tJDgAVgf775E>
 
 ![Classes in scrapelab/core/crawl](diagrams/scrapelab-core-crawl.svg)
 
+### `scrapelab/core/downloads`
+
+![Classes in scrapelab/core/downloads](diagrams/scrapelab-core-downloads.svg)
+
 ### `scrapelab/core/storage`
 
 ![Classes in scrapelab/core/storage](diagrams/scrapelab-core-storage.svg)
@@ -92,6 +96,7 @@ project-final/                  the repository root
 │   │   ├── paginators/         finding the next page
 │   │   ├── exporters/          writing datasets to files
 │   │   ├── crawl/              the bounded crawl loop and what it reports to
+│   │   ├── downloads/          saving the files behind a column of addresses
 │   │   └── storage/            recipes and run history on disk
 │   └── ui/                     PySide6 only
 │       ├── __init__.py
@@ -114,7 +119,7 @@ Files that hold a family of classes or no class at all:
 
 | File | Classes | Purpose |
 | --- | --- | --- |
-| `main.py` | - | Builds the shared objects (HTTP session, planner, service, exporters, stores), then runs `ConsoleApp` when `--headless URL` is given and `DesktopApp` otherwise. Declares where the application keeps its data: `~/scrapelab/recipes`, `~/scrapelab/history.json` and `~/scrapelab/exports`. |
+| `main.py` | - | Builds the shared objects (HTTP session, planner, service, exporters, download service, stores), then runs `ConsoleApp` when `--headless URL` is given and `DesktopApp` otherwise. Declares where the application keeps its data: `~/scrapelab/recipes`, `~/scrapelab/history.json`, `~/scrapelab/exports` and `~/scrapelab/downloads`. |
 | `scrapelab/__init__.py` | - | Marks the package. Empty. |
 | `scrapelab/core/__init__.py` | - | Marks the package. Empty, so importing it can never pull in Qt. |
 | `scrapelab/core/limits.py` | - | The one place where every limit, timeout and default is declared as a `Final` constant. |
@@ -124,8 +129,9 @@ Files that hold a family of classes or no class at all:
 | `tests/test_core_isolation.py` | `TestCoreIsolation` | Proves that importing `scrapelab.core` does not load PySide6. |
 | `tests/test_limits.py` | `TestLimits` | Proves the declared limits are consistent with each other. |
 | `tests/test_errors.py` | `TestErrors` | Proves every project exception derives from `ScraperError`. |
-| `tests/conftest.py` | - | Shared fixtures: the running sample site (`sample_site`) and the Qt application on the offscreen platform (`qapp_args`). |
+| `tests/conftest.py` | - | Shared fixtures: the running sample site (`sample_site`), the trickling server (`trickle_server`), the HTTP session (`http_session`) and the Qt application on the offscreen platform (`qapp_args`). One fixture, used by every test, fails a test in which `ScrapeService` logged a fault of the program; `expects_program_error` switches that off for the tests that provoke one. |
 | `tests/support/sample_site.py` and its helpers | `SampleSite`, `SampleSiteServer`, `SampleSiteHandler`, `SiteSettings`, `RobotsMode` | A website served from `tests/data/site/` on `127.0.0.1`, with routes for redirects, slow, failing and oversized answers, and a record of every request, so tests need no internet. |
+| `tests/support/trickle_server.py` and its helpers | `TrickleServer`, `TrickleHandler`, `TrickleMode` | A raw server on `127.0.0.1` that answers one byte at a time, floods `100 Continue`, stays silent or sends a slow body, and records when the client hangs up, to test deadlines and Stop. |
 | `tests/support/fake_*.py`, `recording_observer.py`, `site_pages.py` | `FakePageSource`, `FakeWebDriver`, `FakeDriverFactory`, `RecordingObserver`, `SitePages` | Stand-ins passed through the base classes instead of patching. |
 
 Every sub-package also has an empty `__init__.py`, and so do `tests/` and `tests/support/`. Test classes mirror the class they test (`tests/test_<file>.py`) and are not drawn on the diagram.
@@ -135,17 +141,23 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 <!-- files:start -->
 | File | Classes | Purpose |
 | --- | --- | --- |
-| `scrapelab/core/policy/url_policy.py` | `UrlPolicy` | Decides which addresses one run may request: http or https, no credentials, and only the host of the start address. |
+| `scrapelab/core/policy/url_policy.py` | `UrlPolicy` | Decides which addresses one run may request: http or https, no credentials, only the host, scheme and port of the start address, and no path written with a backslash or an encoded slash. |
 | `scrapelab/core/policy/robots_rule_finder.py` | `RobotsRuleFinder` | Finds the robots.txt lines that cover an address, for display only. |
 | `scrapelab/core/policy/robots_gate.py` | `RobotsGate` | Reads a site's robots.txt once per run and answers whether an address may be requested. The download is held to `REQUEST_TIMEOUT_SECONDS` in all unless a test builds the gate with a shorter time. |
 | `scrapelab/core/sources/page_source.py` | `PageSource` | Defines how a run gets its pages, one at a time. |
-| `scrapelab/core/sources/http_page_source.py` | `HttpPageSource` | Downloads pages with `requests`, following redirects one hop at a time so every hop is checked, and reading at most `MAX_RESPONSE_BYTES` of HTML or plain text. |
-| `scrapelab/core/sources/browser_page_source.py` | `BrowserPageSource` | Loads pages in headless Chrome so pages built by JavaScript can be read. It waits for each page in at most `MAX_LOADING_FRAMES` short steps and for at most `PAGE_LOAD_TIMEOUT_SECONDS` on a clock; each step reads the ready state, then checks the address the browser shows, then takes a picture. While a page loads, a command to the page may take at most `LOADING_STEP_TIMEOUT_SECONDS`, so Stop is answered within about one step even when the server has not answered yet. The pause between steps and the clock limit are the declared ones unless a test builds the source with shorter ones. A lost browser driver is reported as `BrowserError`; closing never raises, and a browser that will not quit is written to Python's `logging`, not to the activity log. |
+| `scrapelab/core/sources/http_page_source.py` | `HttpPageSource` | Downloads pages with `requests`, following redirects one hop at a time so every hop is checked, and reading at most `MAX_RESPONSE_BYTES` of HTML or plain text. Each hop, from sending it to its last byte, is held to the timeout and to Stop. A redirect or a character set that cannot be read is an ordinary `FetchError`; a declared character set is used only when it is a real text encoding, and UTF-8 otherwise. |
+| `scrapelab/core/sources/browser_page_source.py` | `BrowserPageSource` | Loads pages in headless Chrome so pages built by JavaScript can be read. It waits for each page in at most `MAX_LOADING_FRAMES` short steps and for at most `PAGE_LOAD_TIMEOUT_SECONDS` on a clock; each step reads the ready state, then checks the address the browser shows, then takes a picture. While a page loads, a command to the page may take at most `LOADING_STEP_TIMEOUT_SECONDS`, so Stop is answered within about one step even when the server has not answered yet. The pause between steps and the clock limit are the declared ones unless a test builds the source with shorter ones. A lost browser driver is reported as `BrowserError`, or as `RunCancelledError` when the user had already stopped the run; a page whose JavaScript keeps Chrome busy ends within `DRIVER_COMMAND_TIMEOUT_SECONDS`; closing never raises, and a browser that will not quit is written to Python's `logging`, not to the activity log. |
 | `scrapelab/core/sources/frame_recorder.py` | `FrameRecorder` | Takes pictures of the hidden browser and reports each one at once, which is what makes the preview live. |
 | `scrapelab/core/sources/driver_factory.py` | `DriverFactory` | Defines how a browser is started for one run. |
-| `scrapelab/core/sources/chrome_driver_factory.py` | `ChromeDriverFactory` | Starts headless Chrome with the declared window size, also forced as the page area so pictures and scroll steps have that size, and the declared user agent, set to hand control back while a page is still loading. Every later command to the browser driver may take at most `DRIVER_COMMAND_TIMEOUT_SECONDS`. On Windows the driver is started without a console window, so the packaged application shows none. |
+| `scrapelab/core/sources/chrome_driver_factory.py` | `ChromeDriverFactory` | Starts headless Chrome with the declared window size, also forced as the page area so pictures and scroll steps have that size, and the declared user agent, set to hand control back while a page is still loading. It returns a `GuardedChrome`. Every later command to the browser driver is sent once, never repeated, and may take at most `DRIVER_COMMAND_TIMEOUT_SECONDS`. On Windows the driver is started without a console window, so the packaged application shows none. |
+| `scrapelab/core/sources/guarded_chrome.py` | `GuardedChrome` | Chrome that gives up a browser its driver stopped answering for, and leaves no process behind. After one command that got no answer, every later command fails at once without being sent. Quitting a given-up browser on Windows ends the driver together with every process it started, because the driver cannot close a Chrome whose page is busy; on other systems only the driver is stopped. |
+| `scrapelab/core/sources/request_guard.py` | `RequestGuard` | Holds one HTTP request, from sending it to the last byte of its answer, to a deadline and to the run's Stop. A blocking request cannot be interrupted from Python, so a watcher thread cuts the connection when the time is up or Stop is pressed, and the request ends at once. Used as a context manager around one request. Looking up the name, connecting and the TLS handshake cannot be cut; the socket timeout bounds them. |
+| `scrapelab/core/sources/guarded_adapter.py` | `GuardedAdapter` | The transport adapter that lets a `RequestGuard` cut a request: the standard adapter, certificate checks included, with connection pools that show each connection to the active guard. A request sent without a guard behaves as usual. |
+| `scrapelab/core/sources/guarded_pool.py` | `GuardedPool` | A pool of plain HTTP connections that hands every connection it lends to the calling thread's active `RequestGuard`. |
+| `scrapelab/core/sources/guarded_tls_pool.py` | `GuardedTlsPool` | The same as `GuardedPool`, for https connections. |
+| `scrapelab/core/sources/request_failure_wording.py` | `RequestFailureWording` | Words why a request failed as a short phrase a non-programmer understands: the secure connection failed, the site could not be found, could not be reached, did not answer in time, broke off, or sent an answer that could not be read. It also says what an HTTP error status means; for 401 and 403, that the site refuses automated visitors and the program does not try to get around that. The technical detail goes to Python's `logging` only. |
 | `scrapelab/core/extractors/extractor.py` | `Extractor` | Defines how one page is turned into datasets. |
-| `scrapelab/core/extractors/table_extractor.py` | `TableExtractor` | Turns each HTML table on a page into one dataset. Repeated headers are numbered, and a table wider than `MAX_COLUMNS_PER_DATASET` is refused with `DataLimitError`. |
+| `scrapelab/core/extractors/table_extractor.py` | `TableExtractor` | Turns each HTML table on a page into one dataset, reading each table in one pass. Repeated headers are numbered. A table wider than `MAX_COLUMNS_PER_DATASET`, a page with more than `MAX_TABLES_PER_PAGE` tables or `MAX_TABLE_CELLS_PER_PAGE` cells, and a dataset over its row limit are refused with `DataLimitError`; tables nested deeper than `MAX_TABLE_DEPTH` are left out with a warning in Python's `logging`. |
 | `scrapelab/core/extractors/link_extractor.py` | `LinkExtractor` | Lists the text and absolute address of every link on a page. |
 | `scrapelab/core/extractors/image_extractor.py` | `ImageExtractor` | Lists the address and description of every image on a page. |
 | `scrapelab/core/extractors/heading_extractor.py` | `HeadingExtractor` | Lists the headings of a page, h1 to h6, in document order. |
@@ -156,25 +168,30 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/core/paginators/no_paginator.py` | `NoPaginator` | Ends every run after its first page. |
 | `scrapelab/core/paginators/next_link_paginator.py` | `NextLinkPaginator` | Follows the link the user's next-page selector matches. |
 | `scrapelab/core/paginators/url_pattern_paginator.py` | `UrlPatternPaginator` | Builds the next address by putting the next page number into the user's `{page}` pattern. |
-| `scrapelab/core/exporters/exporter.py` | `Exporter` | Defines how datasets are written to disk in one format. |
-| `scrapelab/core/exporters/csv_exporter.py` | `CsvExporter` | Writes one CSV file per dataset, escaping cells a spreadsheet would run as a formula. |
+| `scrapelab/core/exporters/exporter.py` | `Exporter` | Defines how datasets are written to disk in one format, and words a failed write as one plain reason. |
+| `scrapelab/core/exporters/csv_exporter.py` | `CsvExporter` | Writes one CSV file per dataset, every cell quoted, escaping cells a spreadsheet would run as a formula: a cell whose first character after leading whitespace is `=`, `+`, `-` or `@`, in ordinary or full-width form. The extra files of a multi-dataset export are confined to the target's folder. |
 | `scrapelab/core/exporters/json_exporter.py` | `JsonExporter` | Writes all datasets into one JSON file, each as a list of objects. |
 | `scrapelab/core/exporters/xlsx_exporter.py` | `XlsxExporter` | Writes one Excel workbook with a sheet per dataset, storing every cell as text. |
 | `scrapelab/core/exporters/sqlite_exporter.py` | `SqliteExporter` | Writes one SQLite database with a table per dataset, using cleaned identifiers and bound values. |
-| `scrapelab/core/exporters/export_service.py` | `ExportService` | Picks the exporter for a format after confirming the target is inside the export folder. |
+| `scrapelab/core/exporters/export_folder.py` | `ExportFolder` | Keeps every written file inside one folder: resolves a target, refuses one outside the folder, and creates missing sub-folders inside it. |
+| `scrapelab/core/exporters/export_service.py` | `ExportService` | Picks the exporter for a format after confirming the target is inside the export folder and creating its missing sub-folders there. |
 | `scrapelab/core/crawl/crawl_observer.py` | `CrawlObserver` | Defines what a run reports while it is going. |
 | `scrapelab/core/crawl/console_observer.py` | `ConsoleObserver` | Prints what a run reports as lines of text. |
 | `scrapelab/core/crawl/cancel_flag.py` | `CancelFlag` | Carries a stop request from the window to the running crawl. |
 | `scrapelab/core/crawl/crawl_plan.py` | `CrawlPlan` | Holds the objects built for one run. |
 | `scrapelab/core/crawl/job_planner.py` | `JobPlanner` | Builds the policy, robots gate, page source, extractors and paginator a job asks for. |
 | `scrapelab/core/crawl/dataset_merger.py` | `DatasetMerger` | Joins the datasets of every page into one dataset per name, within the declared row, column and dataset limits. |
-| `scrapelab/core/crawl/scrape_service.py` | `ScrapeService` | Runs one job as a loop of at most `max_pages` pages: robots check, fetch, extract, merge, wait, next page. |
+| `scrapelab/core/crawl/scrape_service.py` | `ScrapeService` | Runs one job as a loop of at most `max_pages` pages: robots check, fetch, extract, merge, wait, next page. robots.txt is asked about the first address before the page source is opened, so a refused address never starts a browser, and Stop is looked at before each extractor. |
 | `scrapelab/core/crawl/console_app.py` | `ConsoleApp` | Runs an auto-detect job from the command line, over one page or several, and prints the robots verdict and a summary of each dataset. It checks the page count and the way to the next page before anything is requested, so a bad value ends with the bad-input exit code and not with a failed run. |
+| `scrapelab/core/downloads/file_namer.py` | `FileNamer` | Gives each downloaded file a safe name that is unique within one download: the last part of its address reduced to letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never a Windows device name, with the extension of the address or else one that fits the content type, and a number when the name was already given. |
+| `scrapelab/core/downloads/file_fetcher.py` | `FileFetcher` | Downloads one file to disk under the same rules as a page: every redirect hop is checked by the policy and by robots.txt before it is requested, each hop is held to `FILE_TIMEOUT_SECONDS` and to Stop, and at most `MAX_FILE_BYTES` are written. An answer that is an HTML page is refused, because a page is scraped, not saved. The file is written under a temporary name and renamed when complete, so a stopped or failed download leaves nothing behind. |
+| `scrapelab/core/downloads/download_service.py` | `DownloadService` | Saves the files behind one column of a dataset as a bounded loop: at most `MAX_DOWNLOAD_FILES` files and `MAX_DOWNLOAD_BYTES` in all, a pause of `FILE_DELAY_SECONDS` between files, each address downloaded once however many rows hold it. The site is the one of the dataset's first page address; a file on another site is skipped and counted, like one robots.txt refuses. Each download gets its own new folder under `root`. A relative address in a cell is read against its row's page address. |
 | `scrapelab/core/storage/job_codec.py` | `JobCodec` | Converts a job to and from plain JSON-ready values. |
 | `scrapelab/core/storage/recipe_store.py` | `RecipeStore` | Saves and loads recipes as JSON files in one folder. |
 | `scrapelab/core/storage/history_store.py` | `HistoryStore` | Keeps the last `MAX_HISTORY_RECORDS` runs in one JSON file. |
 | `scrapelab/ui/run/run_signals.py` | `RunSignals` | Declares the Qt signals a run emits, so they arrive on the window's thread. |
 | `scrapelab/ui/run/signal_observer.py` | `SignalObserver` | Turns each report from the crawl into the matching Qt signal. |
+| `scrapelab/ui/run/download_runner.py` | `DownloadRunner` | Runs one file download at a time off the window's thread, the way `ScrapeRunner` runs a job, and announces its end through `RunSignals`. |
 | `scrapelab/ui/run/scrape_runner.py` | `ScrapeRunner` | Runs one job at a time on a worker thread so the window stays responsive. |
 | `scrapelab/ui/panels/dataset_table_model.py` | `DatasetTableModel` | Presents one dataset to a Qt table view. |
 | `scrapelab/ui/panels/url_bar.py` | `UrlBar` | Holds the page address field, the Analyse button and the robots.txt chip. |
@@ -182,15 +199,18 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/ui/panels/setup_panel.py` | `SetupPanel` | Holds the left side of the workspace: what to extract, crawl options, Run and Stop. |
 | `scrapelab/ui/panels/preview_panel.py` | `PreviewPanel` | Shows the live preview: the newest picture of the hidden browser, a strip with the last picture of each of the last `MAX_PREVIEW_PAGES` pages, and the retrieved HTML. |
 | `scrapelab/ui/panels/results_panel.py` | `ResultsPanel` | Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons, which work only when there is data and no run is going, and the refusal message with its two buttons, "View robots.txt" and "Enter another address". Dataset tables show no row numbers. |
+| `scrapelab/ui/panels/elided_label.py` | `ElidedLabel` | Shows one line of text shortened with "…" to the room there is, keeps the whole text in its tooltip, and never asks its window to grow. |
+| `scrapelab/ui/panels/bounded_spin_box.py` | `BoundedSpinBox` | A whole-number field that turns a typed number outside its range into the nearest allowed one, where Qt would drop the keystroke. |
+| `scrapelab/ui/panels/bounded_double_spin_box.py` | `BoundedDoubleSpinBox` | The same as `BoundedSpinBox`, for a decimal number. |
 | `scrapelab/ui/panels/log_panel.py` | `LogPanel` | Shows the activity log, keeping the last `MAX_LOG_LINES` lines. |
-| `scrapelab/ui/panels/run_status_bar.py` | `RunStatusBar` | Shows the state of the run: status word, progress bar, row count. |
+| `scrapelab/ui/panels/run_status_bar.py` | `RunStatusBar` | Shows the state of the run: status word, progress bar, row count, and a note that is shortened to the room there is. |
 | `scrapelab/ui/dialogs/recipe_dialog.py` | `RecipeDialog` | Lets the user pick a saved recipe to open or delete. |
 | `scrapelab/ui/dialogs/history_dialog.py` | `HistoryDialog` | Lists past runs, newest first. |
 | `scrapelab/ui/dialogs/user_dialogs.py` | `UserDialogs` | Asks the user the questions the controller needs answered, so the controller never opens a dialog itself and can be tested with a stand-in. |
 | `scrapelab/ui/app/theme.py` | `Theme` | Names the window's colour theme. |
 | `scrapelab/ui/app/theme_manager.py` | `ThemeManager` | Applies the Fusion style, the application font, and the light or dark palette and style sheet to the application. Its docstring lists the `role` and `tone` properties widgets are styled by. |
 | `scrapelab/ui/app/main_window.py` | `MainWindow` | Lays out the workspace: header buttons, address bar, setup panel, results panel, activity log and status bar. |
-| `scrapelab/ui/app/workspace_controller.py` | `WorkspaceController` | Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. |
+| `scrapelab/ui/app/workspace_controller.py` | `WorkspaceController` | Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data. |
 | `scrapelab/ui/app/desktop_app.py` | `DesktopApp` | Builds the Qt application, the window with its panels, the runner and the controller, then runs the event loop. |
 <!-- files:end -->
 
@@ -344,6 +364,22 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `png: bytes`: the picture, at most `MAX_SCREENSHOT_BYTES`
   - `matched_count: int`: elements outlined in the picture; 0 before the `MATCHED` stage
 
+### `DownloadResult`
+
+- **Kind:** dataclass
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/models.py`
+- **Responsibility:** Says how saving the files of one dataset ended.
+- **Works with:** `Dataset` (holds)
+- **Public attributes:**
+  - `dataset: Dataset`: the dataset that was given, with one more column, `file` (`FILE_COLUMN`), holding the full path of each saved file and nothing where no file was saved; when the dataset already has a column of that name, the new one gets a number
+  - `folder: Path`: the folder the files are in
+  - `saved: int`: files saved
+  - `skipped: int`: addresses left alone: another site, refused by robots.txt, a page and not a file, too large, or beyond a limit
+  - `failed: int`: addresses that could not be downloaded
+  - `cancelled: bool`: whether the user stopped it
+  - `message: str`: one sentence for the user about how it ended
+
 ### `ScrapeResult`
 
 - **Kind:** dataclass
@@ -478,9 +514,9 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/policy/url_policy.py`
-- **Responsibility:** Decides which addresses one run may request: http or https, no credentials, and only the host of the start address.
+- **Responsibility:** Decides which addresses one run may request: http or https, no credentials, only the host, scheme and port of the start address, and no path written with a backslash or an encoded slash.
 - **Public methods:**
-  - `check(url: str) -> str`: returns the address normalised (surrounding whitespace removed, scheme and host lower-cased, fragment removed, `.` and `..` path segments resolved, empty path written as `/`), so the address that is checked is exactly the address that is requested; raises `UrlNotAllowedError` for another scheme, credentials, an overlong address, another host, or another port or scheme than the start address (the only change allowed is from plain http on its default port to https on its default port)
+  - `check(url: str) -> str`: returns the address normalised (surrounding whitespace removed, scheme and host lower-cased, fragment removed, `.` and `..` path segments resolved, empty path written as `/`), so the address that is checked is exactly the address that is requested; raises `UrlNotAllowedError` for another scheme, credentials, an overlong address, another host, another port or scheme than the start address (the only change allowed is from plain http on its default port to https on its default port), or a path that holds a backslash, `%5C` or `%2F` in either letter case, because sites and browsers read those differently from robots.txt
   - `resolve(base_url: str, link: str) -> str`: joins a link found on a page to its page address and checks the result
 - **Public attributes:**
   - `start_url: str`: the address the user typed, normalised
@@ -501,9 +537,9 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/policy/robots_gate.py`
 - **Responsibility:** Reads a site's robots.txt once per run and answers whether an address may be requested. The download is held to `REQUEST_TIMEOUT_SECONDS` in all unless a test builds the gate with a shorter time.
-- **Works with:** `UrlPolicy` (locates robots.txt with); `RobotsRuleFinder` (finds the rule to show with); `RobotsVerdict` (returns)
+- **Works with:** `UrlPolicy` (locates robots.txt with); `RobotsRuleFinder` (finds the rule to show with); `RobotsVerdict` (returns); `RequestGuard` (holds each request to its deadline and to Stop with); `GuardedAdapter` (installs on the session); `CancelFlag` (stops on); `RequestFailureWording` (words failures with)
 - **Public methods:**
-  - `check(url: str) -> RobotsVerdict`: Protego decides; a missing robots.txt (4xx other than 429) allows; a server error, 429, an answer that takes longer than `REQUEST_TIMEOUT_SECONDS` in all, a connection error or a refused or endless redirect raises `RobotsUnavailableError`, and that failure is not kept for the next check; raises `UrlNotAllowedError` when the address itself is refused by the policy
+  - `check(url: str) -> RobotsVerdict`: Protego decides; a missing robots.txt (4xx other than 429) allows; a server error, 429, an answer that takes longer than `REQUEST_TIMEOUT_SECONDS` in all, a connection error or a refused or endless redirect raises `RobotsUnavailableError`, and that failure is not kept for the next check; raises `UrlNotAllowedError` when the address itself is refused by the policy, and `RunCancelledError` when the user stops the run while robots.txt is being read
 
 ### `PageSource`
 
@@ -522,8 +558,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `PageSource`
 - **File:** `scrapelab/core/sources/http_page_source.py`
-- **Responsibility:** Downloads pages with `requests`, following redirects one hop at a time so every hop is checked, and reading at most `MAX_RESPONSE_BYTES` of HTML or plain text.
-- **Works with:** `UrlPolicy` (checks every hop with); `RobotsGate` (checks every redirect hop with, before requesting it); `CancelFlag` (stops reading on)
+- **Responsibility:** Downloads pages with `requests`, following redirects one hop at a time so every hop is checked, and reading at most `MAX_RESPONSE_BYTES` of HTML or plain text. Each hop, from sending it to its last byte, is held to the timeout and to Stop. A redirect or a character set that cannot be read is an ordinary `FetchError`; a declared character set is used only when it is a real text encoding, and UTF-8 otherwise.
+- **Works with:** `UrlPolicy` (checks every hop with); `RobotsGate` (checks every redirect hop with, before requesting it); `CancelFlag` (stops on); `RequestGuard` (holds each hop to its deadline and to Stop with); `GuardedAdapter` (installs on the session); `RequestFailureWording` (words failures and error statuses with)
 - **Public attributes:**
   - `timeout_seconds: float`: longest time one request may take
 
@@ -532,7 +568,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `PageSource`
 - **File:** `scrapelab/core/sources/browser_page_source.py`
-- **Responsibility:** Loads pages in headless Chrome so pages built by JavaScript can be read. It waits for each page in at most `MAX_LOADING_FRAMES` short steps and for at most `PAGE_LOAD_TIMEOUT_SECONDS` on a clock; each step reads the ready state, then checks the address the browser shows, then takes a picture. While a page loads, a command to the page may take at most `LOADING_STEP_TIMEOUT_SECONDS`, so Stop is answered within about one step even when the server has not answered yet. The pause between steps and the clock limit are the declared ones unless a test builds the source with shorter ones. A lost browser driver is reported as `BrowserError`; closing never raises, and a browser that will not quit is written to Python's `logging`, not to the activity log.
+- **Responsibility:** Loads pages in headless Chrome so pages built by JavaScript can be read. It waits for each page in at most `MAX_LOADING_FRAMES` short steps and for at most `PAGE_LOAD_TIMEOUT_SECONDS` on a clock; each step reads the ready state, then checks the address the browser shows, then takes a picture. While a page loads, a command to the page may take at most `LOADING_STEP_TIMEOUT_SECONDS`, so Stop is answered within about one step even when the server has not answered yet. The pause between steps and the clock limit are the declared ones unless a test builds the source with shorter ones. A lost browser driver is reported as `BrowserError`, or as `RunCancelledError` when the user had already stopped the run; a page whose JavaScript keeps Chrome busy ends within `DRIVER_COMMAND_TIMEOUT_SECONDS`; closing never raises, and a browser that will not quit is written to Python's `logging`, not to the activity log.
 - **Works with:** `DriverFactory` (starts Chrome with); `UrlPolicy` (checks the address before loading, at every loading step and after loading with); `RobotsGate` (checks the address the page ended on with); `FrameRecorder` (takes pictures with); `CancelFlag` (stops waiting on)
 ### `FrameRecorder`
 
@@ -542,8 +578,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Responsibility:** Takes pictures of the hidden browser and reports each one at once, which is what makes the preview live.
 - **Works with:** `CrawlObserver` (reports each frame to); `PreviewFrame` (creates); `FrameStage` (labels frames with); `CancelFlag` (stops scrolling on)
 - **Public methods:**
-  - `capture(driver: WebDriver, page_url: str, page_number: int, stage: FrameStage) -> None`: takes one picture and reports it; a picture over `MAX_SCREENSHOT_BYTES`, or one the browser refuses to take, is skipped with a log line; raises `BrowserError` when the browser driver cannot be reached
-  - `scan(driver: WebDriver, page_url: str, page_number: int, cancel: CancelFlag) -> None`: scrolls down the loaded page in at most `MAX_SCROLL_STEPS` steps, then outlines the matched elements, reporting a picture at each step, and removes the outline again; raises `BrowserError` when the browser cannot be scrolled, the outline cannot be removed or the browser driver cannot be reached, and `RunCancelledError` when the user stops the run between two scroll steps
+  - `capture(driver: WebDriver, page_url: str, page_number: int, stage: FrameStage, cancel: CancelFlag) -> None`: takes one picture and reports it; a picture over `MAX_SCREENSHOT_BYTES`, or one the browser refuses to take, is skipped with a log line; raises `BrowserError` when the browser driver cannot be reached, or `RunCancelledError` when that happens after the user stopped the run
+  - `scan(driver: WebDriver, page_url: str, page_number: int, cancel: CancelFlag) -> None`: scrolls down the loaded page in at most `MAX_SCROLL_STEPS` steps, then outlines the matched elements, reporting a picture at each step, and removes the outline again; raises `BrowserError` when the browser cannot be scrolled, the outline cannot be removed or the browser driver cannot be reached, and `RunCancelledError` when the user stops the run between two scroll steps or a command fails after Stop; once a command has failed, no further command is sent and the page is abandoned
 
 ### `DriverFactory`
 
@@ -559,7 +595,70 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `DriverFactory`
 - **File:** `scrapelab/core/sources/chrome_driver_factory.py`
-- **Responsibility:** Starts headless Chrome with the declared window size, also forced as the page area so pictures and scroll steps have that size, and the declared user agent, set to hand control back while a page is still loading. Every later command to the browser driver may take at most `DRIVER_COMMAND_TIMEOUT_SECONDS`. On Windows the driver is started without a console window, so the packaged application shows none.
+- **Responsibility:** Starts headless Chrome with the declared window size, also forced as the page area so pictures and scroll steps have that size, and the declared user agent, set to hand control back while a page is still loading. It returns a `GuardedChrome`. Every later command to the browser driver is sent once, never repeated, and may take at most `DRIVER_COMMAND_TIMEOUT_SECONDS`. On Windows the driver is started without a console window, so the packaged application shows none.
+
+### `GuardedChrome`
+
+- **Kind:** concrete class
+- **Inherits from:** `Chrome` (Selenium)
+- **File:** `scrapelab/core/sources/guarded_chrome.py`
+- **Responsibility:** Chrome that gives up a browser its driver stopped answering for, and leaves no process behind. After one command that got no answer, every later command fails at once without being sent. Quitting a given-up browser on Windows ends the driver together with every process it started, because the driver cannot close a Chrome whose page is busy; on other systems only the driver is stopped.
+- **Public methods:**
+  - `execute(driver_command: str | Generator[dict[str, Any], Any, Any], params: dict[str, Any] | None = None) -> Any`: sends one command; raises `ConnectionAbortedError` for a browser given up
+  - `stop_client() -> None`: Selenium's hook inside `quit()`; ends the process tree of a given-up browser and logs a failure to do so
+- **Public attributes:**
+  - `is_given_up: bool`: whether a command has already gone unanswered
+
+### `RequestGuard`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/sources/request_guard.py`
+- **Responsibility:** Holds one HTTP request, from sending it to the last byte of its answer, to a deadline and to the run's Stop. A blocking request cannot be interrupted from Python, so a watcher thread cuts the connection when the time is up or Stop is pressed, and the request ends at once. Used as a context manager around one request. Looking up the name, connecting and the TLS handshake cannot be cut; the socket timeout bounds them.
+- **Works with:** `CancelFlag` (watches); `GuardedPool`, `GuardedTlsPool` (receives connections from)
+- **Public methods:**
+  - `attach(connection: object) -> None`: takes a connection the request is using; raises `TypeError` for anything else
+- **Public attributes:**
+  - `tripped: bool`: whether the guard cut the request
+  - `expired: bool`: whether the time allowed has passed since the guard was entered
+
+### `GuardedAdapter`
+
+- **Kind:** concrete class
+- **Inherits from:** `HTTPAdapter` (requests)
+- **File:** `scrapelab/core/sources/guarded_adapter.py`
+- **Responsibility:** The transport adapter that lets a `RequestGuard` cut a request: the standard adapter, certificate checks included, with connection pools that show each connection to the active guard. A request sent without a guard behaves as usual.
+- **Works with:** `GuardedPool`, `GuardedTlsPool` (uses as its pools)
+- **Public methods:**
+  - `install(session: requests.Session) -> None`: mounts the adapter for http and https on a session (class method)
+  - `init_poolmanager(connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any) -> None`: builds the pool manager with the guarded pools
+  - `proxy_manager_for(proxy: str, **proxy_kwargs: Any) -> Any`: the same for connections through a proxy
+
+### `GuardedPool`
+
+- **Kind:** concrete class
+- **Inherits from:** `HTTPConnectionPool` (urllib3)
+- **File:** `scrapelab/core/sources/guarded_pool.py`
+- **Responsibility:** A pool of plain HTTP connections that hands every connection it lends to the calling thread's active `RequestGuard`.
+- **Works with:** `RequestGuard` (hands connections to)
+
+### `GuardedTlsPool`
+
+- **Kind:** concrete class
+- **Inherits from:** `HTTPSConnectionPool` (urllib3)
+- **File:** `scrapelab/core/sources/guarded_tls_pool.py`
+- **Responsibility:** The same as `GuardedPool`, for https connections.
+- **Works with:** `RequestGuard` (hands connections to)
+
+### `RequestFailureWording`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/sources/request_failure_wording.py`
+- **Responsibility:** Words why a request failed as a short phrase a non-programmer understands: the secure connection failed, the site could not be found, could not be reached, did not answer in time, broke off, or sent an answer that could not be read. It also says what an HTTP error status means; for 401 and 403, that the site refuses automated visitors and the program does not try to get around that. The technical detail goes to Python's `logging` only.
+- **Public methods:**
+  - `describe(address: str, error: BaseException) -> str`: the phrase for a failed request (static method)
+  - `describe_status(address: str, status: int, reason: str) -> str`: the sentence for an HTTP error status (static method)
 
 ### `Extractor`
 
@@ -576,7 +675,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `Extractor`
 - **File:** `scrapelab/core/extractors/table_extractor.py`
-- **Responsibility:** Turns each HTML table on a page into one dataset. Repeated headers are numbered, and a table wider than `MAX_COLUMNS_PER_DATASET` is refused with `DataLimitError`.
+- **Responsibility:** Turns each HTML table on a page into one dataset, reading each table in one pass. Repeated headers are numbered. A table wider than `MAX_COLUMNS_PER_DATASET`, a page with more than `MAX_TABLES_PER_PAGE` tables or `MAX_TABLE_CELLS_PER_PAGE` cells, and a dataset over its row limit are refused with `DataLimitError`; tables nested deeper than `MAX_TABLE_DEPTH` are left out with a warning in Python's `logging`.
 
 ### `LinkExtractor`
 
@@ -659,7 +758,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** abstract base class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/exporters/exporter.py`
-- **Responsibility:** Defines how datasets are written to disk in one format.
+- **Responsibility:** Defines how datasets are written to disk in one format, and words a failed write as one plain reason.
 - **Works with:** `Dataset` (writes)
 - **Public methods:**
   - `export(datasets: tuple[Dataset, ...], target: Path) -> tuple[Path, ...]`: writes the datasets and returns every file created; raises `ExportError`
@@ -669,7 +768,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `Exporter`
 - **File:** `scrapelab/core/exporters/csv_exporter.py`
-- **Responsibility:** Writes one CSV file per dataset, escaping cells a spreadsheet would run as a formula.
+- **Responsibility:** Writes one CSV file per dataset, every cell quoted, escaping cells a spreadsheet would run as a formula: a cell whose first character after leading whitespace is `=`, `+`, `-` or `@`, in ordinary or full-width form. The extra files of a multi-dataset export are confined to the target's folder.
 
 ### `JsonExporter`
 
@@ -692,13 +791,25 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **File:** `scrapelab/core/exporters/sqlite_exporter.py`
 - **Responsibility:** Writes one SQLite database with a table per dataset, using cleaned identifiers and bound values.
 
+### `ExportFolder`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/exporters/export_folder.py`
+- **Responsibility:** Keeps every written file inside one folder: resolves a target, refuses one outside the folder, and creates missing sub-folders inside it.
+- **Public methods:**
+  - `confine(target: Path) -> Path`: the resolved target; raises `ExportError` when it is outside the folder, is the folder itself, or is not a usable path
+  - `prepare(target: Path) -> Path`: `confine`, then creates the target's missing parent folders and checks again; raises `ExportError` when a folder cannot be created
+- **Public attributes:**
+  - `root: Path`: the folder
+
 ### `ExportService`
 
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/exporters/export_service.py`
-- **Responsibility:** Picks the exporter for a format after confirming the target is inside the export folder.
-- **Works with:** `Exporter` (writes with); `ExportFormat` (chooses by)
+- **Responsibility:** Picks the exporter for a format after confirming the target is inside the export folder and creating its missing sub-folders there.
+- **Works with:** `Exporter` (writes with); `ExportFormat` (chooses by); `ExportFolder` (confines the target with)
 - **Public methods:**
   - `export(datasets: tuple[Dataset, ...], export_format: ExportFormat, target: Path) -> tuple[Path, ...]`: returns the files written; a relative `target` is taken relative to `root`; raises `ExportError` for no datasets, too many datasets or rows, an unregistered format, and a target that resolves outside `root` or to `root` itself
 - **Public attributes:**
@@ -778,10 +889,10 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/crawl/scrape_service.py`
-- **Responsibility:** Runs one job as a loop of at most `max_pages` pages: robots check, fetch, extract, merge, wait, next page.
+- **Responsibility:** Runs one job as a loop of at most `max_pages` pages: robots check, fetch, extract, merge, wait, next page. robots.txt is asked about the first address before the page source is opened, so a refused address never starts a browser, and Stop is looked at before each extractor.
 - **Works with:** `JobPlanner` (builds the run with); `CrawlObserver` (reports to); `CancelFlag` (stops on); `DatasetMerger` (creates one per run and collects with); `ScrapeResult` (returns)
 - **Public methods:**
-  - `run(job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> ScrapeResult`: never raises a `ScraperError`; a failure ends the run with status `FAILED` and a message, except a page after the first that cannot be downloaded, which ends the listing with status `COMPLETED`
+  - `run(job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> ScrapeResult`: never raises; a failure ends the run with status `FAILED` and a message, except a page after the first that cannot be downloaded, which ends the listing with status `COMPLETED`. An error that is not a `ScraperError` is a fault in the program: the run still ends as `FAILED` with the rows gathered so far, and the error is written to Python's `logging` with its traceback, which the test suite turns into a failed test
 
 ### `ConsoleApp`
 
@@ -792,6 +903,38 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Works with:** `ScrapeService` (runs the job with); `ConsoleObserver` (prints with); `CancelFlag` (creates one per run); `UrlPolicy`, `NextLinkPaginator`, `UrlPatternPaginator` (checks the next-page value with)
 - **Public methods:**
   - `run(url: str, max_pages: int = CONSOLE_PAGES, next_page: str = NO_NEXT_PAGE) -> int`: returns the process exit code: 0 completed, 1 failed, 2 bad input, 3 blocked by robots.txt, 4 cancelled, 5 stopped at the page limit (the `EXIT_...` constants)
+
+### `FileNamer`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/downloads/file_namer.py`
+- **Responsibility:** Gives each downloaded file a safe name that is unique within one download: the last part of its address reduced to letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never a Windows device name, with the extension of the address or else one that fits the content type, and a number when the name was already given.
+- **Public methods:**
+  - `name_for(url: str, content_type: str) -> str`: the name for this address; a second call with the same address gives a new name
+
+### `FileFetcher`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/downloads/file_fetcher.py`
+- **Responsibility:** Downloads one file to disk under the same rules as a page: every redirect hop is checked by the policy and by robots.txt before it is requested, each hop is held to `FILE_TIMEOUT_SECONDS` and to Stop, and at most `MAX_FILE_BYTES` are written. An answer that is an HTML page is refused, because a page is scraped, not saved. The file is written under a temporary name and renamed when complete, so a stopped or failed download leaves nothing behind.
+- **Works with:** `UrlPolicy` (checks every hop with); `RobotsGate` (asks before every hop); `RequestGuard` (holds each hop to its deadline and to Stop with); `GuardedAdapter` (installs on the session); `CancelFlag` (stops on); `FileNamer` (names the file with); `RequestFailureWording` (words failures with)
+- **Public methods:**
+  - `fetch(url: str, folder: Path) -> Path`: saves the file in the folder and returns its path; raises `UrlNotAllowedError` for an address or redirect outside the site, `RobotsDisallowedError` or `RobotsUnavailableError` when robots.txt refuses or cannot be read, `DataLimitError` when the file is too large, `FetchError` when it cannot be downloaded or is a page, `ExportError` when it cannot be written, and `RunCancelledError` when the user stopped meanwhile
+
+### `DownloadService`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/downloads/download_service.py`
+- **Responsibility:** Saves the files behind one column of a dataset as a bounded loop: at most `MAX_DOWNLOAD_FILES` files and `MAX_DOWNLOAD_BYTES` in all, a pause of `FILE_DELAY_SECONDS` between files, each address downloaded once however many rows hold it. The site is the one of the dataset's first page address; a file on another site is skipped and counted, like one robots.txt refuses. Each download gets its own new folder under `root`. A relative address in a cell is read against its row's page address.
+- **Works with:** `FileFetcher` (creates one per download and saves each file with); `UrlPolicy`, `RobotsGate`, `RobotsRuleFinder`, `FileNamer` (creates one per download); `ExportFolder` (keeps the folder inside `root` with); `CrawlObserver` (reports progress and log lines to); `CancelFlag` (stops on); `Dataset` (reads); `DownloadResult` (returns)
+- **Public methods:**
+  - `address_columns(dataset: Dataset) -> tuple[str, ...]`: the columns, other than the page address, in which at least one cell is an http or https address
+  - `run(dataset: Dataset, column: str, observer: CrawlObserver, cancel: CancelFlag) -> DownloadResult`: never raises a `ScraperError`; raises `ValueError` when the dataset has no such column
+- **Public attributes:**
+  - `root: Path`: folder every download stays inside
 
 ### `JobCodec`
 
@@ -843,6 +986,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `page_scraped: Signal(object, object)`: a `FetchedPage` and its datasets
   - `run_completed: Signal(object)`: the `ScrapeResult`
   - `run_failed: Signal(str)`: an unexpected error, as text
+  - `download_completed: Signal(object)`: the `DownloadResult`
 
 ### `SignalObserver`
 
@@ -851,6 +995,18 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **File:** `scrapelab/ui/run/signal_observer.py`
 - **Responsibility:** Turns each report from the crawl into the matching Qt signal.
 - **Works with:** `RunSignals` (emits through)
+
+### `DownloadRunner`
+
+- **Kind:** concrete class
+- **Inherits from:** `QThread`
+- **File:** `scrapelab/ui/run/download_runner.py`
+- **Responsibility:** Runs one file download at a time off the window's thread, the way `ScrapeRunner` runs a job, and announces its end through `RunSignals`.
+- **Works with:** `DownloadService` (runs); `SignalObserver` (passes to the service); `RunSignals` (emits the end of the download on); `CancelFlag` (creates one per download)
+- **Public methods:**
+  - `start_download(dataset: Dataset, column: str) -> None`: starts saving the files of that column; raises `RuntimeError` when a download is already going
+  - `stop() -> None`: asks the download to stop
+  - `run() -> None`: the thread's work; emits `download_completed`, or `run_failed` for an unexpected error
 
 ### `ScrapeRunner`
 
@@ -946,13 +1102,17 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `show_datasets(datasets: tuple[Dataset, ...]) -> None`: rebuilds the dataset tabs
   - `show_refusal(verdict: RobotsVerdict) -> None`: explains that robots.txt blocks the address and shows the rule
   - `datasets() -> tuple[Dataset, ...]`: what is currently shown, for export
-  - `set_running(running: bool) -> None`: turns the export buttons off while a run is going
+  - `set_running(running: bool) -> None`: turns the export buttons and "Save files" off while a run or a download is going
+  - `current_dataset() -> Dataset | None`: the dataset of the tab in view
+  - `set_download_columns(columns: tuple[str, ...]) -> None`: says which columns of the dataset in view hold addresses; "Save files" works only when there is one
+  - `replace_dataset(dataset: Dataset) -> None`: shows a dataset in place of the one with the same name, as after its `file` column was added
   - `open_robots_txt() -> None`: opens the robots.txt of the refused address in the user's web browser
   - `open_in_browser(address: str) -> bool`: hands an http or https address to the web browser and says whether it did; a test overrides it to record the address instead
   - `clear() -> None`: empties the panel
 - **Public attributes:**
   - `export_requested: Signal(object)`: the `ExportFormat` the user chose
   - `new_address_requested: Signal()`: the user pressed "Enter another address" on the refusal
+  - `download_requested: Signal()`: the user pressed "Save files" for the dataset shown
 
 ### `ElidedLabel`
 
@@ -1010,12 +1170,14 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `QStatusBar`
 - **File:** `scrapelab/ui/panels/run_status_bar.py`
 - **Responsibility:** Shows the state of the run: status word, progress bar, row count, and a note that is shortened to the room there is.
-- **Works with:** `ScrapeResult` (summarises); `ElidedLabel` (shows the note in)
+- **Works with:** `ScrapeResult` (summarises); `DownloadResult` (summarises); `ElidedLabel` (shows the note in)
 - **Public methods:**
   - `show_progress(page_number: int, max_pages: int) -> None`: updates the bar and "Page n of m"
   - `show_rows(row_count: int) -> None`: updates the row count
   - `show_result(result: ScrapeResult) -> None`: shows how the run ended
   - `show_starting() -> None`: says "Starting…" between Run being pressed and the first report
+  - `show_file_progress(file_number: int, file_count: int) -> None`: says "Saving files" with the bar and "File n of m"
+  - `show_download_result(result: DownloadResult) -> None`: shows how saving the files ended, with the folder in the note
   - `show_idle() -> None`: resets to "Ready"
 
 ### `RecipeDialog`
@@ -1044,6 +1206,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Responsibility:** Asks the user the questions the controller needs answered, so the controller never opens a dialog itself and can be tested with a stand-in.
 - **Works with:** `RecipeDialog` (shows); `HistoryDialog` (shows); `RecipeStore` (passes on); `HistoryStore` (passes on); `ExportFormat` (names the file type by)
 - **Public methods:**
+  - `choose_download_column(columns: tuple[str, ...]) -> str | None`: asks which column's files to save when a dataset has several address columns; `None` when the user cancels
   - `ask_export_path(export_format: ExportFormat, folder: Path) -> Path | None`: asks where to save an export, starting in the export folder; `None` when cancelled
   - `ask_recipe_name(suggestion: str) -> str | None`: asks for a recipe name; `None` when cancelled
   - `choose_recipe() -> Recipe | None`: shows the recipe dialog and returns the recipe to open
@@ -1094,17 +1257,18 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `QObject`
 - **File:** `scrapelab/ui/app/workspace_controller.py`
 - **Responsibility:** Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data.
-- **Works with:** `MainWindow` (listens to); `UrlBar` (reads and updates); `SetupPanel` (reads and updates); `ResultsPanel` (updates); `PreviewPanel` (updates); `LogPanel` (updates); `RunStatusBar` (updates); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `UserDialogs` (asks the user through); `ExportService` (exports with); `RecipeStore` (saves with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
+- **Works with:** `MainWindow` (listens to); `UrlBar` (reads and updates); `SetupPanel` (reads and updates); `ResultsPanel` (updates); `PreviewPanel` (updates); `LogPanel` (updates); `RunStatusBar` (updates); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `UserDialogs` (asks the user through); `ExportService` (exports with); `DownloadService` (asks which columns hold addresses); `DownloadRunner` (starts and stops); `RecipeStore` (saves with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
 - **Public methods:**
   - `analyse(url: str) -> None`: runs a one-page auto-detect job on the address
   - `run() -> None`: runs the job the setup panel describes
-  - `stop() -> None`: asks the current run to stop
+  - `stop() -> None`: asks the current run, or the current download, to stop
   - `export(export_format: ExportFormat) -> None`: asks where to save, then exports what the results panel shows
   - `open_recipe() -> None`: shows the recipe dialog and loads the choice into the panels
   - `save_recipe() -> None`: asks for a name and saves the current settings
+  - `download_files() -> None`: saves the files of the dataset in view, asking which column when there are several; while it runs the panels are in their running state and Stop stops it; at the end the results show the new `file` column
   - `show_history() -> None`: shows the history dialog
   - `toggle_theme() -> None`: switches between light and dark
-  - `shutdown() -> None`: hides the window at once, then stops the run and waits for the thread, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
+  - `shutdown() -> None`: hides the window at once, then stops the run and the download and waits for their threads, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
 
 ### `DesktopApp`
 
@@ -1112,7 +1276,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** nothing
 - **File:** `scrapelab/ui/app/desktop_app.py`
 - **Responsibility:** Builds the Qt application, the window with its panels, the runner and the controller, then runs the event loop.
-- **Works with:** `MainWindow` (creates); `WorkspaceController` (creates); `ScrapeRunner` (creates); `ThemeManager` (creates); `UserDialogs` (creates); `ScrapeService` (passes on); `ExportService` (passes on); `RecipeStore` (passes on); `HistoryStore` (passes on)
+- **Works with:** `MainWindow` (creates); `WorkspaceController` (creates); `ScrapeRunner` (creates); `ThemeManager` (creates); `UserDialogs` (creates); `DownloadRunner` (creates); `ScrapeService` (passes on); `ExportService` (passes on); `DownloadService` (passes on); `RecipeStore` (passes on); `HistoryStore` (passes on)
 - **Public methods:**
   - `run() -> int`: shows the window and returns the process exit code
 
@@ -1120,14 +1284,15 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 
 1. `main()` creates one `requests.Session`, a `ChromeDriverFactory`, a `JobPlanner`, a `ScrapeService`, an `ExportService` with its four exporters, a `JobCodec`, a `RecipeStore` and a `HistoryStore`, then starts `ConsoleApp` with a `ConsoleObserver` (with `--headless URL`, and optionally `--max-pages N` and `--next SELECTOR_OR_PATTERN`) or `DesktopApp`.
 2. In the window, the user types an address and presses Analyse or Run. `WorkspaceController` asks `SetupPanel.job()` for a `ScrapeJob` and hands it to `ScrapeRunner.start_job()`, which runs `ScrapeService.run()` on a worker thread.
-3. `ScrapeService` asks `JobPlanner.plan()` for a `CrawlPlan`. The planner creates a `UrlPolicy` for the start address, and the address is refused here if it is not plain http or https.
+3. `ScrapeService` asks `JobPlanner.plan()` for a `CrawlPlan`. The planner creates a `UrlPolicy` for the start address, and the address is refused here if it is not plain http or https, or if its path is written with a backslash or an encoded slash.
 4. Before each page, `RobotsGate.check()` answers for that address. A blocked address ends the run with status `BLOCKED`; nothing is requested from the page, and the verdict with its rule goes to `CrawlObserver.robots_checked()`. The same question is asked for every redirect: `HttpPageSource` asks before it requests each hop, and `BrowserPageSource` asks about the address the page ended on before its HTML is read. A refused redirect raises `RobotsDisallowedError`, which ends the run with status `BLOCKED` in the same way.
 5. `PageSource.fetch()` downloads the page. With `BrowserPageSource`, `FrameRecorder.capture()` takes a picture every `PREVIEW_FRAME_INTERVAL_SECONDS` while the page loads, then `FrameRecorder.scan()` takes one at each scroll step and one with the matched elements outlined. Each `PreviewFrame` goes to `CrawlObserver.frame_captured()` at once, so the window shows the page live. The HTML is read after `scan()` has removed the outline, and the address is checked again. In Chrome mode the browser follows redirects by itself and loads the page's own scripts, images and fonts from wherever the page asks, like any browser: a redirect to another site is noticed at the next loading step, before a picture is taken, and its HTML is never read, but the request to it has been made. A page that moves itself with JavaScript in the instant between the address check and the picture can still appear in one picture; its HTML is never read either. robots.txt is asked about the address the page ended on when it differs from the one requested; a refused page may already have shown loading pictures, but it is never scrolled and its HTML is never read. Loading stops after `PAGE_LOAD_TIMEOUT_SECONDS` or when the user presses Stop (`RunCancelledError`, status `CANCELLED`), which is answered within about `LOADING_STEP_TIMEOUT_SECONDS`.
 6. Each `Extractor.extract()` turns the page into datasets, `DatasetMerger.add()` joins them to earlier pages, and `CrawlObserver.page_done()` reports the page.
 7. `Paginator.next_url()` gives the next address. The run ends with status `COMPLETED` when it returns `None` or an address already scraped in this run, or when a page after the first fails with `FetchError` (the usual end of a `{page}` pattern); with `PAGE_LIMIT` when `max_pages` pages were scraped and a next address was still there; with `CANCELLED` when `CancelFlag` was cancelled; and with `FAILED` for any other error, also on a later page. Between pages `CancelFlag.wait()` holds the politeness delay.
-8. `PageSource.close()` always runs. `ScrapeService.run()` returns a `ScrapeResult`.
+8. `PageSource.close()` runs whenever `open()` did; a source that was never opened, because robots.txt refused the first address, is not closed. `ScrapeService.run()` returns a `ScrapeResult`.
 9. `SignalObserver` turns every report into a signal on `RunSignals`; `WorkspaceController` passes them to `LogPanel`, `RunStatusBar`, `UrlBar`, `PreviewPanel` and `ResultsPanel`, and adds a `RunRecord` to `HistoryStore`.
 10. When the user presses an export button, `UserDialogs.ask_export_path()` asks where to save, and `ExportService.export()` writes the datasets with the matching `Exporter` and returns the files created.
+11. When the user presses "Save files", `WorkspaceController.download_files()` takes the dataset in view and its address column (`DownloadService.address_columns()`, and `UserDialogs.choose_download_column()` when there are several) and starts `DownloadRunner`. `DownloadService.run()` makes a new folder under `~/scrapelab/downloads`, then for each different address in the column: `UrlPolicy` keeps it to the site of the dataset's first page, `RobotsGate` is asked, `FileFetcher.fetch()` saves the file, and the service waits `FILE_DELAY_SECONDS`. Another site, a refusal by robots.txt, a page, a file over `MAX_FILE_BYTES` and a failed download are counted and logged, and the loop goes on; Stop, `MAX_DOWNLOAD_FILES` and `MAX_DOWNLOAD_BYTES` end it. The `DownloadResult` carries the dataset with its new `file` column, which the results panel shows and every export then includes. A download is not a run: it is not written to the history.
 
 ## Declared limits
 
@@ -1162,7 +1327,20 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `MAX_RECIPES` | 200 | `scrapelab/core/limits.py` | Recipes listed in the dialog. |
 | `MAX_HISTORY_RECORDS` | 500 | `scrapelab/core/limits.py` | Runs kept in the history file. |
 | `RUNNER_STOP_TIMEOUT_SECONDS` | 45.0 | `scrapelab/core/limits.py` | Longest the window waits for a run to stop when closing, and longest `start_job` waits for the thread of a run that has already ended. A stop is noticed within one loading step or one read, so this is a safety margin, not the usual wait. |
-| `DRIVER_COMMAND_TIMEOUT_SECONDS` | 60.0 | `scrapelab/core/limits.py` | Longest one command to the browser driver may take before the browser counts as failed. Starting the browser is the exception: Selenium gives that first command 120 s and offers no way to change it for Chrome. |
+| `DRIVER_COMMAND_TIMEOUT_SECONDS` | 15.0 | `scrapelab/core/limits.py` | Longest one command to the browser driver may take; it is sent once, and after one failure the browser is given up. Ordinary commands take well under a second, so this is how long a page with busy JavaScript can hold a run or delay Stop. Starting the browser is the exception: Selenium gives that first command 120 s and offers no way to change it for Chrome. |
+| `MAX_DOWNLOAD_FILES` | 200 | `scrapelab/core/limits.py` | Files one download may save; the rest are skipped and counted. |
+| `MAX_FILE_BYTES` | 20 000 000 | `scrapelab/core/limits.py` | Largest single file saved; a larger one is skipped. |
+| `MAX_DOWNLOAD_BYTES` | 500 000 000 | `scrapelab/core/limits.py` | Most bytes one download may write in all. |
+| `FILE_DELAY_SECONDS` | 0.5 | `scrapelab/core/limits.py` | Pause between two files. Shorter than between pages, because a browser showing the page would fetch them all at once. |
+| `FILE_TIMEOUT_SECONDS` | 60.0 | `scrapelab/core/limits.py` | Longest one file request may take from sending it to its last byte; each redirect hop gets its own. |
+| `FILE_NAME_MAX_CHARS` | 80 | `scrapelab/core/limits.py` | Longest file name given to a downloaded file. |
+| `MAX_TABLES_PER_PAGE` | 200 | `scrapelab/core/limits.py` | Tables one page may hold, nested ones included; counted before any is read. |
+| `MAX_TABLE_CELLS_PER_PAGE` | 1 000 000 | `scrapelab/core/limits.py` | Table cells read on one page. |
+| `MAX_TABLE_DEPTH` | 10 | `scrapelab/core/limits.py` | How deep tables inside tables are followed. |
+| `WATCH_STEP_SECONDS` | 0.05 | `scrapelab/core/sources/request_guard.py` | How often the guard of a request looks at the clock and at Stop. |
+| `WATCHER_JOIN_SECONDS` | 1.0 | `scrapelab/core/sources/request_guard.py` | Longest wait for the guard's watcher thread to end after its request. |
+| `TASKKILL_TIMEOUT_SECONDS` | 10.0 | `scrapelab/core/sources/guarded_chrome.py` | Longest wait for a given-up browser's processes to end. |
+| `MAX_CAUSE_DEPTH` | 12 | `scrapelab/core/sources/request_failure_wording.py` | How far the chain of causes behind a failed request is followed. |
 | `MAX_COLUMNS_PER_DATASET` | 500 | `scrapelab/core/limits.py` | Columns one dataset may have, the page-address column included, on one page and united across pages; a wider table is not a table of data. |
 | `CONSOLE_PAGES` | 1 | `scrapelab/core/crawl/console_app.py` | Pages a command-line run scrapes unless `--max-pages` says otherwise. |
 | `FILE_NAME_PART_MAX_CHARS` | 64 | `scrapelab/core/exporters/csv_exporter.py` | Length of the dataset name used inside a CSV file name. |
