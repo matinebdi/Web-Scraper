@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Final
 
 from scrapelab.core.limits import (
@@ -14,6 +15,7 @@ from scrapelab.core.limits import (
 )
 
 PAGE_URL_COLUMN: Final[str] = "page_url"
+FILE_COLUMN: Final[str] = "file"
 LOWEST_HTTP_STATUS: Final[int] = 100
 HIGHEST_HTTP_STATUS: Final[int] = 599
 UTF8_MAX_BYTES_PER_CHAR: Final[int] = 4
@@ -393,6 +395,45 @@ class ScrapeResult:
         names = [dataset.name for dataset in self.datasets]
         if len(set(names)) != len(names):
             raise ValueError(f"dataset names must be unique, got {names}")
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadResult:
+    """How saving the files behind one column of a dataset ended.
+
+    Attributes:
+        dataset: The dataset that was given, with one more column holding the full path of
+            each saved file and an empty cell where no file was saved. The column is named
+            ``FILE_COLUMN`` (``file``), with a number when the dataset already had that name.
+        folder: The folder the files are in.
+        saved: Files saved.
+        skipped: Addresses left alone: another site, refused by robots.txt, a page and not
+            a file, too large, or beyond a limit.
+        failed: Addresses that could not be downloaded.
+        cancelled: Whether the user stopped it.
+        message: One sentence for the user about how it ended. Must not be blank.
+    """
+
+    dataset: Dataset
+    folder: Path
+    saved: int
+    skipped: int
+    failed: int
+    cancelled: bool
+    message: str
+
+    def __post_init__(self) -> None:
+        """Reject counts below zero and a blank message.
+
+        Raises:
+            ValueError: If a count is negative or the message is blank.
+        """
+        counts = {"saved": self.saved, "skipped": self.skipped, "failed": self.failed}
+        for name, count in counts.items():
+            if count < 0:
+                raise ValueError(f"{name} must not be negative, got {count}")
+        if not self.message.strip():
+            raise ValueError("message must not be blank")
 
 
 @dataclass(frozen=True, slots=True)

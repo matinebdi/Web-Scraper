@@ -1,3 +1,4 @@
+import gzip
 import math
 from collections.abc import Mapping
 from http import HTTPStatus
@@ -51,14 +52,25 @@ DISGUISED_STAFF_REDIRECTS: Final[Mapping[str, str]] = MappingProxyType(
 HTML_TYPE: Final[str] = "text/html; charset=utf-8"
 TEXT_TYPE: Final[str] = "text/plain; charset=utf-8"
 BINARY_TYPE: Final[str] = "application/octet-stream"
+PNG_TYPE: Final[str] = "image/png"
 CONTENT_TYPES: Final[Mapping[str, str]] = MappingProxyType(
     {
         ".html": HTML_TYPE,
         ".txt": TEXT_TYPE,
         ".svg": "image/svg+xml",
         ".json": "application/json",
+        ".png": PNG_TYPE,
+        ".pdf": "application/pdf",
     }
 )
+PHOTO_PATH: Final[str] = "/files/photo.png"
+LEDGER_PATH: Final[str] = "/private/ledger.pdf"
+NAMED_FILE_PREFIX: Final[str] = "/files/named/"
+FILE_REDIRECTS: Final[Mapping[str, str]] = MappingProxyType(
+    {"/redirect/file": PHOTO_PATH, "/redirect/file-private": LEDGER_PATH}
+)
+BINARY_CHUNK: Final[bytes] = bytes(range(256)) * 256
+TRICKLE_FILE_PIECE: Final[bytes] = b"0123456789abcdef"
 BIG_CHUNK: Final[bytes] = b"<p>filler line for the big page</p>\n" * 2048
 NOT_HTML_BODY: Final[bytes] = bytes(range(64))
 STATUS_PAGE: Final[str] = (
@@ -123,6 +135,22 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
     - ``/big/unsized``: the same body without Content-Length; the connection close ends it.
     - ``/not-html``: a small ``application/octet-stream`` body.
 
+    Files to download (the static ones are ``/files/photo.png``, a small real PNG,
+    ``/files/report.pdf``, a PDF-like binary, and ``/private/ledger.pdf``, a file in the
+    folder robots.txt disallows):
+
+    - ``/files/named/<anything>``: the bytes of ``/files/photo.png`` as ``image/png``,
+      whatever the last part of the path says, for file names with unsafe characters,
+      without an extension, or the same as another file's.
+    - ``/files/big.bin``: a binary body of the configured big size with Content-Length;
+      ``/files/big-unsized.bin``: the same without it.
+    - ``/files/packed.bin``: that many zero bytes, sent gzip-compressed, so the
+      Content-Length is small and only the decoded size is over a limit.
+    - ``/files/trickle.bin``: a binary body that trickles like ``/trickle``.
+    - ``/redirect/file``: 302 to ``/files/photo.png``; ``/redirect/file-outside``: 302 to
+      it on host ``localhost``; ``/redirect/file-private``: 302 to ``/private/ledger.pdf``
+      (``FILE_REDIRECTS``).
+
     Any other path is a file below the site folder (``/`` and folders mean their
     ``index.html``); a path that leaves that folder, or names no file, gets 404.
     Location headers of redirects inside the site are relative paths. Every answer
@@ -179,6 +207,8 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
                 self._send_big(settings.big_bytes, with_length=False)
             case "/not-html":
                 self._send_body(HTTPStatus.OK, NOT_HTML_BODY, BINARY_TYPE)
+            case _ if path.startswith("/files/"):
+                self._send_file_route(path, server)
             case _ if path.startswith("/redirect/"):
                 self._send_named_redirect(path, server)
             case _ if path.startswith("/charset/"):
@@ -195,6 +225,10 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
         match path:
             case "/redirect/outside":
                 self._send_redirect(server.other_host_url(HOME_PATH))
+            case "/redirect/file-outside":
+                self._send_redirect(server.other_host_url(PHOTO_PATH))
+            case _ if path in FILE_REDIRECTS:
+                self._send_redirect(FILE_REDIRECTS[path])
             case "/redirect/private":
                 self._send_redirect(STAFF_PATH)
             case "/redirect/dot-private":
@@ -209,6 +243,39 @@ class SampleSiteHandler(BaseHTTPRequestHandler):
                 self._send_redirect(server.url(HOME_PATH).replace("http://", "https://"))
             case _:
                 self._send_static(path, server)
+
+    def _send_file_route(self, path: str, server: SampleSiteServer) -> None:
+        """Answer the dynamic files to download; any other ``/files/`` path is a static file."""
+        settings = server.settings
+        match path:
+            case _ if path.startswith(NAMED_FILE_PREFIX):
+                photo = (server.folder / PHOTO_PATH.lstrip("/")).read_bytes()
+                self._send_body(HTTPStatus.OK, photo, PNG_TYPE)
+            case "/files/big.bin":
+                self._send_binary(settings.big_bytes, with_length=True)
+            case "/files/big-unsized.bin":
+                self._send_binary(settings.big_bytes, with_length=False)
+            case "/files/packed.bin":
+                self._send_packed(settings.big_bytes)
+            case "/files/trickle.bin":
+                self._send_trickle(server, b"", TRICKLE_FILE_PIECE, b"", BINARY_TYPE)
+            case _:
+                self._send_static(path, server)
+
+    def _send_binary(self, size: int, with_length: bool) -> None:
+        """Send a binary body of exactly ``size`` bytes, in chunks."""
+        self.send_response(HTTPStatus.OK)
+        self._finish_headers(BINARY_TYPE, size if with_length else None)
+        for offset in range(0, size, len(BINARY_CHUNK)):
+            self.wfile.write(BINARY_CHUNK[: size - offset])
+
+    def _send_packed(self, size: int) -> None:
+        """Send ``size`` zero bytes gzip-compressed, with the compressed length declared."""
+        body = gzip.compress(bytes(size))
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Encoding", "gzip")
+        self._finish_headers(BINARY_TYPE, len(body))
+        self.wfile.write(body)
 
     def _send_charset_page(self, path: str, server: SampleSiteServer) -> None:
         """Answer the pages that test how a body's character set is found."""

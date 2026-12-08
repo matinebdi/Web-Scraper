@@ -23,6 +23,15 @@ class FetchError(ScraperError):
     """Raised when a page cannot be downloaded."""
 
 
+class NotAFileError(FetchError):
+    """Raised when an address to save answers with a web page instead of a file.
+
+    A page is scraped, not saved, so the download leaves it alone and counts it as
+    skipped rather than failed. It is a ``FetchError``, so a caller that does not tell
+    the two apart treats it as any download that did not succeed.
+    """
+
+
 class BrowserError(ScraperError):
     """Raised when headless Chrome cannot be started or driven."""
 
