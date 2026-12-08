@@ -16,6 +16,24 @@ DEVICE_MARK: Final[str] = "_"
 DEFAULT_STEM: Final[str] = "file"
 DEFAULT_EXTENSION: Final[str] = "bin"
 EXTENSION_MARK: Final[str] = "."
+# Extensions of data files that Windows opens with a viewer or an editor, never runs or
+# follows. Any other extension, such as exe, lnk, url, ini, scf or bat, is kept only as
+# part of the name, which then ends in an extension from this list or in .bin.
+SAFE_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {
+        # pictures
+        "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "tif", "tiff", "svg",
+        # documents
+        "pdf", "txt", "md", "csv", "tsv", "json", "xml", "yaml", "yml", "rtf",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "epub",
+        # archives
+        "zip", "gz", "tar", "tgz", "bz2", "xz", "7z", "rar",
+        # audio and video
+        "mp3", "m4a", "ogg", "wav", "flac", "mp4", "webm", "mov", "avi", "mkv",
+        # fonts
+        "woff", "woff2", "ttf", "otf",
+    }
+)
 CONTENT_TYPE_EXTENSIONS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "image/png": "png",
@@ -68,9 +86,13 @@ class FileNamer:
     with one, which Windows would drop. A result without a letter or digit becomes
     ``file``.
 
-    The extension is the address's own when it is one to eight ASCII letters or digits,
-    in lower case; otherwise the one ``CONTENT_TYPE_EXTENSIONS`` gives for the content
-    type; otherwise ``bin``. A name whose part before the first dot is a device name
+    The extension is the address's own, in lower case, when it is one to eight ASCII
+    letters or digits and in ``SAFE_EXTENSIONS``, the data files Windows never runs or
+    follows. Any other extension is not trusted: it stays in the name as text, and the
+    name ends in the extension ``CONTENT_TYPE_EXTENSIONS`` gives for the content type,
+    or else in ``bin`` (``evil.exe`` becomes ``evil.exe.bin``, ``desktop.ini`` becomes
+    ``desktop.ini.bin``). An address without an extension gets one the same way. A name
+    whose part before the first dot is a device name
     Windows reserves (``CON``, ``NUL``, ``COM1``...) gets an underscore in front. The
     whole name is at most ``FILE_NAME_MAX_CHARS`` long; a longer one is cut before its
     extension.
@@ -91,7 +113,8 @@ class FileNamer:
         Args:
             url: Absolute address the file was downloaded from.
             content_type: The answer's Content-Type header, possibly with parameters or
-                empty; used only when the address has no usable extension.
+                empty; used only when the address has no extension in
+                ``SAFE_EXTENSIONS``.
 
         Returns:
             A file name without any folder, unique within this namer. A second call with
@@ -104,7 +127,7 @@ class FileNamer:
             raise RuntimeError(f"a download names at most {MAX_NAMES} files")
         segment = self._last_segment(url)
         found = ADDRESS_EXTENSION.search(segment)
-        if found is not None:
+        if found is not None and found.group(1).lower() in SAFE_EXTENSIONS:
             stem, extension = segment[: found.start()], found.group(1).lower()
         else:
             stem, extension = segment, self._extension_for(content_type)
@@ -127,9 +150,10 @@ class FileNamer:
         return unquote(path.rsplit("/", 1)[-1])
 
     def _extension_for(self, content_type: str) -> str:
-        """The extension that fits a content type, or ``bin``."""
+        """The extension that fits a content type, when it is a safe one, or ``bin``."""
         media_type = content_type.split(";", 1)[0].strip().lower()
-        return CONTENT_TYPE_EXTENSIONS.get(media_type, DEFAULT_EXTENSION)
+        extension = CONTENT_TYPE_EXTENSIONS.get(media_type, DEFAULT_EXTENSION)
+        return extension if extension in SAFE_EXTENSIONS else DEFAULT_EXTENSION
 
     def _candidate(self, stem: str, extension: str, number: int) -> str:
         """Build the name with a number (from 2 on), cut to ``FILE_NAME_MAX_CHARS``.

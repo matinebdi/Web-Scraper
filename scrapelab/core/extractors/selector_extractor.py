@@ -3,10 +3,12 @@ from typing import Any, Final
 
 from cssselect import SelectorError, parse
 from cssselect.parser import CombinedSelector
-from parsel import Selector, css2xpath
+from parsel import Selector
 
 from scrapelab.core.errors import DataLimitError, ExtractionError
 from scrapelab.core.extractors.extractor import Extractor
+from scrapelab.core.extractors.linear_translator import LinearTranslator
+from scrapelab.core.extractors.selector_guard import SelectorGuard
 from scrapelab.core.limits import (
     MAX_FIELDS,
     MAX_ITEM_DEPTH,
@@ -58,6 +60,14 @@ class SelectorExtractor(Extractor):
     page have read more than ``MAX_RECORD_TEXT_CHARS`` characters of text and attribute
     values. Items, and the elements around them, are let go of deepest first (see
     ``Extractor._hold``).
+
+    Before any selector is evaluated, a ``SelectorGuard`` refuses with ``DataLimitError``
+    a page that the item selector or a field selector would take lxml too long on: a
+    page nested more than ``MAX_SELECTOR_DEPTH`` levels deep for a selector of several
+    steps, or one with an element of more than ``MAX_SELECTOR_SIBLINGS`` children for
+    ``:nth-child()`` and its relatives. A field selector is applied inside each item,
+    but the page as a whole is measured. Selectors are translated by
+    ``LinearTranslator``.
     """
 
     def __init__(self, item_selector: str, fields: tuple[FieldSpec, ...]) -> None:
@@ -82,6 +92,7 @@ class SelectorExtractor(Extractor):
             message = f"a field may not be named {PAGE_URL_COLUMN!r}: it holds the page address"
             raise ExtractionError(message)
         self._fields: Final[tuple[FieldSpec, ...]] = fields
+        self._translator: Final[LinearTranslator] = LinearTranslator()
         item_xpath = self._compile(item_selector, "item selector")
         self._items_xpath: Final[str] = ITEMS_TO_READ_XPATH.format(xpath=item_xpath)
         self._field_xpaths: Final[tuple[str, ...]] = tuple(
@@ -89,6 +100,10 @@ class SelectorExtractor(Extractor):
                 field.selector, self._compile(field.selector, f"selector of field {field.name!r}")
             )
             for field in fields
+        )
+        roles = tuple((f"selector of field {field.name!r}", field.selector) for field in fields)
+        self._guard: Final[SelectorGuard] = SelectorGuard(
+            (("item selector", item_selector), *roles)
         )
 
     def extract(self, page: FetchedPage) -> tuple[Dataset, ...]:
@@ -103,12 +118,16 @@ class SelectorExtractor(Extractor):
 
         Raises:
             ExtractionError: If the page cannot be parsed.
-            DataLimitError: If the item selector matches more than
+            DataLimitError: If the page is nested too deeply, or holds too many
+                children in one element, for a selector to be read safely; nothing is
+                evaluated then. Also if the item selector matches more than
                 ``MAX_ROWS_PER_DATASET`` items, the fields of nested items would search
                 more than ``MAX_NESTED_ITEM_NODES`` nodes, or the cells read more than
                 ``MAX_RECORD_TEXT_CHARS`` characters.
         """
-        items = self._parse(page).xpath(self._items_xpath)
+        document = self._parse(page)
+        self._guard.check(document, page.url)
+        items = document.xpath(self._items_xpath)
         found = len(items)
         roots: list[Any] = [item.root for item in items]
         held = self._hold(roots, page.url)
@@ -241,7 +260,7 @@ class SelectorExtractor(Extractor):
             ExtractionError: If the selector is blank or not valid CSS.
         """
         try:
-            xpath = css2xpath(css.strip())
+            xpath = self._translator.css_to_xpath(css.strip())
             Selector(text=PROBE_HTML, type="html").xpath(xpath)
         except (SelectorError, ValueError) as error:
             raise ExtractionError(f"the {role} {css!r} is not valid CSS: {error}") from error

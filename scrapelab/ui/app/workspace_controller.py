@@ -12,7 +12,11 @@ from scrapelab.core.crawl.dataset_merger import DatasetMerger
 from scrapelab.core.downloads.download_service import DownloadService
 from scrapelab.core.errors import DataLimitError, ExportError, RunInProgressError, StorageError
 from scrapelab.core.exporters.export_service import ExportService
-from scrapelab.core.limits import DEFAULT_DELAY_SECONDS, RUNNER_STOP_TIMEOUT_SECONDS
+from scrapelab.core.limits import (
+    DEFAULT_DELAY_SECONDS,
+    MAX_AUTO_PICTURES,
+    RUNNER_STOP_TIMEOUT_SECONDS,
+)
 from scrapelab.core.models import (
     Dataset,
     DatasetKind,
@@ -82,6 +86,9 @@ NO_ADDRESS_COLUMN_MESSAGE: Final[str] = (
 )
 DOWNLOAD_STARTED_MESSAGE: Final[str] = "Saving the files of the column “{column}” of “{name}”."
 PICTURES_MESSAGE: Final[str] = "Fetching the pictures of the Images table."
+PICTURES_LIMITED_MESSAGE: Final[str] = (
+    "Fetching the pictures of the Images table: at most {limit} of its {count} addresses."
+)
 PICTURE_COLUMN: Final[str] = "src"
 PICTURE_STATUSES: Final[frozenset[RunStatus]] = frozenset(
     {RunStatus.COMPLETED, RunStatus.PAGE_LIMIT}
@@ -90,6 +97,18 @@ CHROME_WORD: Final[str] = "chrome"
 CHROME_REMEDY: Final[str] = (
     "To load pages without Chrome, choose “Fast, no browser” under “How to load pages” "
     "on the left; or install Google Chrome and try again."
+)
+# What Selenium and ChromeDriver say when the browser's session or window has gone,
+# such as after the user closed the Chrome window; compared in lower case.
+CHROME_GONE_WORDS: Final[tuple[str, ...]] = (
+    "invalid session id",
+    "no such window",
+    "target window already closed",
+    "disconnected",
+    "not reachable",
+)
+CHROME_CLOSED_REMEDY: Final[str] = (
+    "The Chrome window was closed before the page was read. Press Run again to start over."
 )
 DOWNLOAD_STOP_MESSAGE: Final[str] = "Stopping: saving ends before the next file."
 DOWNLOAD_NOT_SHOWN_MESSAGE: Final[str] = "The column of saved files could not be shown: {error}."
@@ -183,18 +202,24 @@ class WorkspaceController(QObject):
 
     What is in view follows the run: a run started in one of the two Chrome modes brings
     the Live preview into view, and a run that ends with data while the Live preview is
-    in view brings its first table into view. A Chrome run that failed before its first
-    page, with Chrome named in its message, gets one more sentence in the status bar's
-    note and one warning line in the log: choose "Fast, no browser", or install Google
-    Chrome. When a run ends as completed or at the page limit, "Show the pictures" is
-    ticked and the run found an Images table with rows and a ``src`` column, the
-    controller saves that column's files by itself, through the same start as "Save
-    files" (same running state, Stop, end and refusals), after the run is in the history,
-    and brings the Images tab into view when it ends, so its pictures are seen.
+    in view brings its first table into view. A failed Chrome run whose message says the
+    browser's session or window has gone (``CHROME_GONE_WORDS``) gets one more sentence
+    in the status bar's note and one warning line in the log: the Chrome window was
+    closed, and Run starts over. Otherwise a Chrome run that failed before its first
+    page, with Chrome named in its message, gets instead: choose "Fast, no browser", or
+    install Google Chrome. When a run ends as completed or at the page limit, "Show the
+    pictures" is ticked and the run found an Images table with rows and a ``src``
+    column, the controller saves that column's files by itself, through the same start
+    as "Save files" (same running state, Stop, end and refusals) but on the smaller
+    picture service (at most ``MAX_AUTO_PICTURES`` files and ``MAX_AUTO_PICTURE_BYTES``),
+    after the run is in the history, and brings the Images tab into view when it ends,
+    so its pictures are seen.
 
     Closing the window hides it at once, then stops the run and the download and waits
     for their threads (see ``shutdown``), so a slow page or file never leaves a frozen
-    window on the screen.
+    window on the screen. From then on nothing starts: a run's end handled afterwards
+    is still shown and added to the history, but fetches no pictures, and Analyse, Run
+    and "Save files" start nothing.
     """
 
     def __init__(
@@ -212,6 +237,7 @@ class WorkspaceController(QObject):
         dialogs: UserDialogs,
         exports: ExportService,
         downloads: DownloadService,
+        picture_downloads: DownloadService,
         recipes: RecipeStore,
         history: HistoryStore,
         theme: ThemeManager,
@@ -232,7 +258,11 @@ class WorkspaceController(QObject):
             signals: The signals both runners' observers emit on.
             dialogs: Asks the user every question and shows every message box.
             exports: Writes the shown datasets to files inside the export folder.
-            downloads: Says which columns of a dataset hold addresses of files to save.
+            downloads: Says which columns of a dataset hold addresses of files to save,
+                and saves them when the user presses "Save files".
+            picture_downloads: Saves the pictures fetched by themselves after a run;
+                the same service with smaller limits
+                (``downloads.limited(MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES)``).
             recipes: Saves recipes.
             history: Records every ended run.
             theme: Switches the application between light and dark.
@@ -251,6 +281,7 @@ class WorkspaceController(QObject):
         self._dialogs: Final[UserDialogs] = dialogs
         self._exports: Final[ExportService] = exports
         self._downloads: Final[DownloadService] = downloads
+        self._picture_downloads: Final[DownloadService] = picture_downloads
         self._recipes: Final[RecipeStore] = recipes
         self._history: Final[HistoryStore] = history
         self._theme: Final[ThemeManager] = theme
@@ -263,6 +294,7 @@ class WorkspaceController(QObject):
         self._download: Dataset | None = None
         self._pictures_name: str = ""
         self._busy: bool = False
+        self._closing: bool = False
         self._starts: int = 0
         self._recipe: Recipe | None = None
         self._connect_requests()
@@ -345,8 +377,11 @@ class WorkspaceController(QObject):
         view, a dataset without an address column, and a start while a run or another
         download is going start nothing and are told in the status bar and the log. While
         the files are being saved the panels are in their running state and Stop stops
-        it; at the end the results show the dataset with its new ``file`` column.
+        it; at the end the results show the dataset with its new ``file`` column. Once
+        the window has closed (``shutdown``) nothing is asked and nothing starts.
         """
+        if self._closing:
+            return
         if self._job is not None:
             self._refuse_start(RUN_BEFORE_DOWNLOAD_MESSAGE)
             return
@@ -365,20 +400,25 @@ class WorkspaceController(QObject):
         if column is None:
             return
         started = DOWNLOAD_STARTED_MESSAGE.format(column=column, name=dataset.name)
-        self._start_download(dataset, column, (started,))
+        self._start_download(dataset, column, self._downloads, (started,))
 
-    def _start_download(self, dataset: Dataset, column: str, lines: tuple[str, ...]) -> bool:
+    def _start_download(
+        self, dataset: Dataset, column: str, service: DownloadService, lines: tuple[str, ...]
+    ) -> bool:
         """Hand a dataset's column to the download runner and put the panels in their running state.
 
-        This is the one way a download starts: from "Save files" and for the pictures
-        after a run. The log gets the separator, when it is not the first line, then
-        ``lines``.
+        This is the one way a download starts: from "Save files", on the full service,
+        and for the pictures after a run, on the picture service. The log gets the
+        separator, when it is not the first line, then ``lines``. Once the window has
+        closed nothing starts and nothing is told.
 
         Returns:
             Whether the runner accepted the download; a refusal has been told to the user.
         """
+        if self._closing:
+            return False
         try:
-            self._download_runner.start_download(dataset, column)
+            self._download_runner.start_download(dataset, column, service)
         except RuntimeError:
             self._refuse_start(DOWNLOAD_AGAIN_MESSAGE)
             return False
@@ -479,8 +519,12 @@ class WorkspaceController(QObject):
 
         The window disappears at once, so the wait never shows as a frozen window. Each
         thread is waited for at most ``RUNNER_STOP_TIMEOUT_SECONDS``; neither is ever
-        terminated. A thread still running after its wait is logged.
+        terminated. A thread still running after its wait is logged. From this call on
+        the controller is closing: no run and no download starts any more, whether asked
+        by a button or by a run's end handled afterwards, which is still shown and added
+        to the history. Calling it again changes nothing more.
         """
+        self._closing = True
         self._window.hide()
         self._runner.stop()
         self._download_runner.stop()
@@ -527,11 +571,14 @@ class WorkspaceController(QObject):
 
         The panels are reset after the runner accepted the job, so a refused start leaves
         the current run's display alone. The run's signals are queued, so none of them
-        is handled before this method returns.
+        is handled before this method returns. Once the window has closed nothing starts
+        and nothing is told.
 
         Returns:
             Whether the runner accepted the job; a refusal has been told to the user.
         """
+        if self._closing:
+            return False
         if self._download is not None:
             self._refuse_start(DOWNLOAD_IN_PROGRESS_MESSAGE)
             return False
@@ -632,21 +679,20 @@ class WorkspaceController(QObject):
         """Show how the run ended, end the live preview, re-enable Run and record the run.
 
         When the Live preview is in view and the run has data, the first table comes
-        into view. A Chrome run that failed before any page names the remedy in the
-        status bar and the log. After a good run the pictures of its Images table are
-        fetched (``_fetch_pictures``), once the run is in the history. A result for a job
-        other than the current one (a run that ended while the next was already
-        starting) is ignored.
+        into view. A failed Chrome run names its remedy (``_chrome_remedy``) in the status
+        bar and the log. After a good run the pictures of its Images table are fetched
+        (``_fetch_pictures``), once the run is in the history, unless the window has
+        closed meanwhile. A result for a job other than the current one (a run that
+        ended while the next was already starting) is ignored.
         """
         if result.job is not self._job:
             return
         self._job = None
         self._preview.end_run()
         self._status.clearMessage()
-        chrome_failed = self._chrome_failed(result)
-        if chrome_failed:
-            result_shown = replace(result, message=f"{result.message} {CHROME_REMEDY}")
-            self._status.show_result(result_shown)
+        remedy = self._chrome_remedy(result)
+        if remedy:
+            self._status.show_result(replace(result, message=f"{result.message} {remedy}"))
         else:
             self._status.show_result(result)
         verdict = self._blocking_verdict
@@ -658,29 +704,42 @@ class WorkspaceController(QObject):
             if result.datasets and self._results.current_dataset() is None:
                 self._results.select_dataset(result.datasets[0].name)
         self._set_running(False)
-        if chrome_failed:
-            self._log(LogLevel.WARNING, CHROME_REMEDY)
+        if remedy:
+            self._log(LogLevel.WARNING, remedy)
         self._record(result)
         self._fetch_pictures(result)
 
     @staticmethod
-    def _chrome_failed(result: ScrapeResult) -> bool:
-        """Whether a run in a Chrome mode failed, naming Chrome, before any page was scraped."""
-        return (
-            result.status is RunStatus.FAILED
-            and result.job.fetch_mode is not FetchMode.HTTP
-            and result.pages_scraped == 0
-            and CHROME_WORD in result.message.casefold()
-        )
+    def _chrome_remedy(result: ScrapeResult) -> str:
+        """The sentence that tells the user what to do after a failed Chrome run, or "".
+
+        A failure saying the browser's session or window has gone (``CHROME_GONE_WORDS``)
+        means the Chrome window was closed: Run starts over. A failure before any page
+        that names Chrome means Chrome could not be started: choose "Fast, no browser"
+        or install it. Any other run gets no sentence.
+        """
+        if result.status is not RunStatus.FAILED or result.job.fetch_mode is FetchMode.HTTP:
+            return ""
+        message = result.message.casefold()
+        if any(words in message for words in CHROME_GONE_WORDS):
+            return CHROME_CLOSED_REMEDY
+        if result.pages_scraped == 0 and CHROME_WORD in message:
+            return CHROME_REMEDY
+        return ""
 
     def _fetch_pictures(self, result: ScrapeResult) -> None:
         """Start saving the pictures of a good run's Images table, as "Save files" would.
 
-        Nothing happens unless the run ended as completed or at the page limit, "Show
-        the pictures" is ticked, and the result has an Images table with rows and a
-        ``src`` column. The Images tab comes into view when the download ends.
+        Nothing happens once the window has closed, nor unless the run ended as completed
+        or at the page limit, "Show the pictures" is ticked, and the result has an Images
+        table with rows and a ``src`` column. The pictures are saved by the picture
+        service, with its smaller limits; when the column holds more different addresses
+        than ``MAX_AUTO_PICTURES``, the log line says so. The Images tab comes into view
+        when the download ends.
         """
-        if result.status not in PICTURE_STATUSES or not self._setup.shows_pictures():
+        if self._closing or result.status not in PICTURE_STATUSES:
+            return
+        if not self._setup.shows_pictures():
             return
         images = next(
             (
@@ -695,8 +754,22 @@ class WorkspaceController(QObject):
         if images is None:
             return
         started = DOWNLOAD_STARTED_MESSAGE.format(column=PICTURE_COLUMN, name=images.name)
-        if self._start_download(images, PICTURE_COLUMN, (PICTURES_MESSAGE, started)):
+        lines = (self._pictures_line(images), started)
+        if self._start_download(images, PICTURE_COLUMN, self._picture_downloads, lines):
             self._pictures_name = images.name
+
+    @staticmethod
+    def _pictures_line(images: Dataset) -> str:
+        """The log line announcing the pictures, naming the limit when the table has more.
+
+        The different non-blank cells of the ``src`` column are counted, as an estimate
+        of the addresses the download will find.
+        """
+        position = images.columns.index(PICTURE_COLUMN)
+        addresses = {row[position].strip() for row in images.rows} - {""}
+        if len(addresses) <= MAX_AUTO_PICTURES:
+            return PICTURES_MESSAGE
+        return PICTURES_LIMITED_MESSAGE.format(limit=MAX_AUTO_PICTURES, count=len(addresses))
 
     def _on_download_completed(self, result: DownloadResult) -> None:
         """Show how saving the files ended and the dataset with its new column, then go idle.

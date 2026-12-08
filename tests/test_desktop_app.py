@@ -21,6 +21,12 @@ from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.exporters.csv_exporter import CsvExporter
 from scrapelab.core.exporters.export_service import ExportService
+from scrapelab.core.limits import (
+    MAX_AUTO_PICTURE_BYTES,
+    MAX_AUTO_PICTURES,
+    MAX_DOWNLOAD_BYTES,
+    MAX_DOWNLOAD_FILES,
+)
 from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, FetchMode, RunStatus
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.job_codec import JobCodec
@@ -265,6 +271,9 @@ class TestDesktopApp:
         built.controller.analyse(sample_site.url("/index.html"))
         qtbot.waitUntil(built.is_idle, timeout=RUN_TIMEOUT_MS)
         assert built.downloads.calls == [("Images", "src")]
+        picture_limits = (MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES)
+        assert built.downloads.limit_requests == [picture_limits]
+        assert built.downloads.limits_used == [picture_limits]
         assert built.status_word() == "Files saved"
         results = built.window.findChild(ResultsPanel)
         assert isinstance(results, ResultsPanel)
@@ -294,6 +303,7 @@ class TestDesktopApp:
         assert not built.is_idle()
         qtbot.waitUntil(built.is_idle, timeout=RUN_TIMEOUT_MS)
         assert built.downloads.calls == [("Images", "src")]
+        assert built.downloads.limits_used == [(MAX_DOWNLOAD_FILES, MAX_DOWNLOAD_BYTES)]
         assert results.datasets()[0].columns[-1] == "file"
         assert built.status_word() == "Files saved"
         assert built.history.records() == ()

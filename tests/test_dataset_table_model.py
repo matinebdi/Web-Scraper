@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QImage, QPixmap
 from pytestqt.qtbot import QtBot
 
 from scrapelab.core.models import Dataset, DatasetKind
-from scrapelab.ui.panels.dataset_table_model import DatasetTableModel
+from scrapelab.ui.panels.dataset_table_model import MAX_PICTURE_SAMPLE_CELLS, DatasetTableModel
 from scrapelab.ui.panels.thumbnail_cache import THUMBNAIL_HEIGHT, ThumbnailCache
 
 PAGE: Final[str] = "https://books.example.com/page-1.html"
@@ -30,13 +30,16 @@ ALIGNMENT_ROLE: Final[int] = int(Qt.ItemDataRole.TextAlignmentRole)
 DISPLAY_ROLE: Final[int] = int(Qt.ItemDataRole.DisplayRole)
 PICTURE_SIZE: Final[QSize] = QSize(90, 60)
 SRC: Final[str] = "https://books.example.com/cover.png"
+WIDE_ROWS: Final[int] = 500
+WIDE_COLUMNS: Final[int] = 20
 
 
 class CountingCache(ThumbnailCache):
-    """A real cache that counts how often a picture is asked for.
+    """A real cache that counts how often a picture, or the form of one, is asked for.
 
     Attributes:
         asked: Every text ``pixmap_for`` was given, in order.
+        checked: Every text ``may_be_picture`` was given, in order.
     """
 
     def __init__(self, root: Path) -> None:
@@ -47,6 +50,19 @@ class CountingCache(ThumbnailCache):
         """
         super().__init__(root)
         self.asked: list[str] = []
+        self.checked: list[str] = []
+
+    def may_be_picture(self, path_text: str) -> bool:
+        """Note the text, then answer as the real cache does.
+
+        Args:
+            path_text: The text of a cell.
+
+        Returns:
+            The real cache's answer.
+        """
+        self.checked.append(path_text)
+        return super().may_be_picture(path_text)
 
     def pixmap_for(self, path_text: str) -> QPixmap | None:
         """Note the text, then answer as the real cache does.
@@ -226,6 +242,71 @@ class TestDatasetTableModelPictures:
         assert model.data(model.index(0, 1)) == outside
         assert model.data(model.index(0, 1), DECORATION_ROLE) is None
         assert thumbnails.asked == []
+
+    def test_picture_path_in_another_column_is_plain_text(
+        self, model: DatasetTableModel, thumbnails: CountingCache, tmp_path: Path
+    ) -> None:
+        """Only a column named like the one a download adds is shown as pictures."""
+        dataset, path = self._saved(thumbnails, tmp_path)
+        renamed = Dataset(dataset.name, dataset.kind, ("page_url", "src", "alt", "picture"), dataset.rows)
+        model.set_dataset(renamed)
+        assert model.picture_columns() == ()
+        assert model.data(model.index(0, 3)) == path
+        assert thumbnails.checked == []
+
+    @pytest.mark.parametrize("name", ["file_2", "file_12"])
+    def test_numbered_file_column_holds_pictures(
+        self, model: DatasetTableModel, thumbnails: CountingCache, tmp_path: Path, name: str
+    ) -> None:
+        """A second download's ``file_<number>`` column is shown as pictures too."""
+        dataset, _ = self._saved(thumbnails, tmp_path)
+        renamed = Dataset(dataset.name, dataset.kind, ("page_url", "src", "file", name), dataset.rows)
+        model.set_dataset(renamed)
+        assert model.picture_columns() == (3,)
+
+    @pytest.mark.parametrize("name", ["files", "file_", "file_x", "profile", "FILE"])
+    def test_other_names_are_not_file_columns(
+        self, model: DatasetTableModel, thumbnails: CountingCache, tmp_path: Path, name: str
+    ) -> None:
+        """Names that only look like the download's column are not looked at."""
+        dataset, _ = self._saved(thumbnails, tmp_path)
+        renamed = Dataset(dataset.name, dataset.kind, ("page_url", "src", "alt", name), dataset.rows)
+        model.set_dataset(renamed)
+        assert model.picture_columns() == ()
+
+    def test_set_dataset_reads_no_cell_of_other_columns(
+        self, model: DatasetTableModel, thumbnails: CountingCache, tmp_path: Path
+    ) -> None:
+        """A wide table without a file column, even of picture paths, is shown unread."""
+        columns = ("page_url",) + tuple(f"c{number}" for number in range(WIDE_COLUMNS))
+        cell = str(tmp_path / "downloads" / "cover.png")
+        rows = tuple((PAGE,) + (cell,) * WIDE_COLUMNS for _ in range(WIDE_ROWS))
+        model.set_dataset(Dataset("Table 1", DatasetKind.TABLE, columns, rows))
+        assert model.picture_columns() == ()
+        assert thumbnails.checked == []
+
+    def test_only_the_first_non_empty_cells_are_looked_at(
+        self, model: DatasetTableModel, thumbnails: CountingCache, tmp_path: Path
+    ) -> None:
+        """Past ``MAX_PICTURE_SAMPLE_CELLS`` non-empty cells without a picture, none is looked for."""
+        dataset, path = self._saved(thumbnails, tmp_path)
+        empty = ((PAGE, SRC, "Missing", ""),) * WIDE_ROWS
+        others = ((PAGE, SRC, "Page", str(tmp_path / "page.html")),) * MAX_PICTURE_SAMPLE_CELLS
+        late = ((PAGE, SRC, "Cover", path),)
+        model.set_dataset(Dataset("Images", DatasetKind.IMAGES, dataset.columns, empty + others + late))
+        assert model.picture_columns() == ()
+        assert len(thumbnails.checked) == MAX_PICTURE_SAMPLE_CELLS
+
+    def test_a_picture_among_the_first_cells_is_found_after_empty_ones(
+        self, model: DatasetTableModel, thumbnails: CountingCache, tmp_path: Path
+    ) -> None:
+        """Empty cells do not count, so a picture right after the first few others is found."""
+        dataset, path = self._saved(thumbnails, tmp_path)
+        empty = ((PAGE, SRC, "Missing", ""),) * WIDE_ROWS
+        others = ((PAGE, SRC, "Page", str(tmp_path / "page.html")),) * (MAX_PICTURE_SAMPLE_CELLS - 1)
+        late = ((PAGE, SRC, "Cover", path),)
+        model.set_dataset(Dataset("Images", DatasetKind.IMAGES, dataset.columns, empty + others + late))
+        assert model.picture_columns() == (3,)
 
     def test_unreadable_picture_keeps_its_name(
         self, model: DatasetTableModel, thumbnails: CountingCache, tmp_path: Path

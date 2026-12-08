@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QApplication
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.downloads.download_service import DownloadService
 from scrapelab.core.exporters.export_service import ExportService
+from scrapelab.core.limits import MAX_AUTO_PICTURE_BYTES, MAX_AUTO_PICTURES
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.recipe_store import RecipeStore
 from scrapelab.ui.app.main_window import MainWindow
@@ -37,8 +38,11 @@ class DesktopApp:
     every object it needs for its lifetime: the panels, the run signals, the scrape
     runner, the download runner and the controller are its Qt children, and the
     controller keeps the theme manager and the dialogs. Both runners report through one
-    ``SignalObserver`` on the same ``RunSignals``. The results panel's tables show the
-    pictures saved inside the download service's folder through one ``ThumbnailCache``.
+    ``SignalObserver`` on the same ``RunSignals``. The pictures fetched by themselves
+    after a run are saved by ``downloads.limited(MAX_AUTO_PICTURES,
+    MAX_AUTO_PICTURE_BYTES)``, made here, on the same download runner; "Save files"
+    uses ``downloads`` itself. The results panel's tables show the pictures saved inside
+    the download service's folder through one ``ThumbnailCache``.
     """
 
     def __init__(
@@ -57,7 +61,9 @@ class DesktopApp:
             recipes: Saves and loads recipes.
             history: Records every ended run.
             downloads: Saves the files behind a column of addresses, on the download
-                runner's worker thread.
+                runner's worker thread; its limits must be at least
+                ``MAX_AUTO_PICTURES`` files and ``MAX_AUTO_PICTURE_BYTES``, since the
+                picture service is made from it with those.
         """
         self._service: Final[ScrapeService] = service
         self._exports: Final[ExportService] = exports
@@ -77,7 +83,8 @@ class DesktopApp:
         Raises:
             RuntimeError: If a Qt application of another kind than ``QApplication``
                 already exists, or Qt has no Fusion style.
-            ValueError: If the downloads folder cannot be resolved for the thumbnails.
+            ValueError: If the downloads folder cannot be resolved for the thumbnails,
+                or the download service's limits are below the automatic picture limits.
         """
         app = self._application()
         window, controller = self._build(app)
@@ -119,8 +126,10 @@ class DesktopApp:
 
         Raises:
             RuntimeError: If Qt has no Fusion style.
-            ValueError: If the downloads folder cannot be resolved for the thumbnails.
+            ValueError: If the downloads folder cannot be resolved for the thumbnails,
+                or the download service's limits are below the automatic picture limits.
         """
+        pictures = self._downloads.limited(MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES)
         theme = ThemeManager(app)
         url_bar = UrlBar()
         setup = SetupPanel(SelectorFieldsEditor())
@@ -148,6 +157,7 @@ class DesktopApp:
             dialogs,
             self._exports,
             self._downloads,
+            pictures,
             self._recipes,
             self._history,
             theme,

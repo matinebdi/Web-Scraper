@@ -16,8 +16,10 @@ from scrapelab.core.errors import (
     RunCancelledError,
     ScraperError,
 )
+from scrapelab.core.limits import MAX_DATASETS
 from scrapelab.core.models import (
     Dataset,
+    DatasetKind,
     FetchedPage,
     LogEntry,
     LogLevel,
@@ -71,6 +73,10 @@ class ScrapeService:
       on a later page any project error other than those above and ``FetchError``; or an
       unexpected error that is not a ``ScraperError`` comes from robots.txt, the page
       source, an extractor, the merge or the paginator.
+
+    Reaching ``MAX_DATASETS`` ends nothing: the merger keeps the page's other datasets
+    and as many of its tables as still fit, the rest is left out, one warning per page
+    says how many, and only the kept datasets go to ``CrawlObserver.page_done``.
 
     Whatever the ending, the datasets merged so far are kept in the result, a source that
     was opened is closed, and one log line at ``INFO``, ``WARNING`` or ``ERROR`` says how
@@ -267,7 +273,9 @@ class ScrapeService:
 
         Raises:
             ScraperError: If the page cannot be fetched or extracted, or the merged data
-                would pass a declared limit; nothing of the page is kept then.
+                would pass a declared limit on rows or columns; nothing of the page is
+                kept then. Datasets past ``MAX_DATASETS`` are not an error: they are left
+                out with one warning, and the page's other datasets are kept.
             RunCancelledError: If the run's flag is raised before an extractor runs;
                 nothing of the page is kept then.
         """
@@ -278,9 +286,14 @@ class ScrapeService:
                 raise RunCancelledError(f"the run was stopped while page {page_number} was read")
             datasets.extend(extractor.extract(page))
         found = tuple(datasets)
-        merger.add(found)
-        observer.page_done(page, found)
-        rows = sum(len(dataset.rows) for dataset in found)
+        left_out = merger.add(found)
+        if left_out:
+            warning = self._left_out_message(page_number, found, left_out)
+            self._log(observer, LogLevel.WARNING, warning)
+        dropped = {id(dataset) for dataset in left_out}
+        kept = tuple(dataset for dataset in found if id(dataset) not in dropped)
+        observer.page_done(page, kept)
+        rows = sum(len(dataset.rows) for dataset in kept)
         message = f"Page {page_number} scraped: {page.url} gave {self._rows(rows)}."
         self._log(observer, LogLevel.INFO, message)
         return page
@@ -353,6 +366,47 @@ class ScrapeService:
             LOGGER.exception("unexpected error while the page source was closed")
             message = self._sentence(f"The page source did not close cleanly: {error!r}")
             self._log(observer, LogLevel.WARNING, message)
+
+    def _left_out_message(
+        self, page_number: int, found: tuple[Dataset, ...], left_out: tuple[Dataset, ...]
+    ) -> str:
+        """The warning for a page whose new datasets did not all fit under ``MAX_DATASETS``.
+
+        Such as ``Page 1 has 57 tables; the first 35 are kept and 22 are left out, because
+        a run holds at most 40 tables and lists.``
+        """
+        reason = f"because a run holds at most {MAX_DATASETS} tables and lists"
+        tables = [dataset for dataset in found if dataset.kind is DatasetKind.TABLE]
+        dropped = {id(dataset) for dataset in left_out}
+        kept = [id(dataset) not in dropped for dataset in tables]
+        others = [dataset.name for dataset in left_out if dataset.kind is not DatasetKind.TABLE]
+        lists = f"the list {others[0]} is" if len(others) == 1 else ""
+        if len(others) > 1:
+            lists = f"the lists {', '.join(others[:-1])} and {others[-1]} are"
+        if all(kept):
+            return f"On page {page_number}, {lists} left out, {reason}."
+        count = "1 table" if len(tables) == 1 else f"{len(tables)} tables"
+        text = f"Page {page_number} has {count}; {self._kept_tables(kept)}"
+        if others:
+            text = f"{text}, and {lists} left out too"
+        return f"{text}, {reason}."
+
+    def _kept_tables(self, kept: list[bool]) -> str:
+        """How many of a page's tables were kept and left out, such as ``the first 3 are kept``.
+
+        Args:
+            kept: For each table of the page in order, whether it was kept; at least one
+                was left out.
+        """
+        held = sum(kept)
+        dropped = len(kept) - held
+        out = "1 is left out" if dropped == 1 else f"{dropped} are left out"
+        if held == 0:
+            return "none is kept" if dropped == 1 else f"none is kept and all {out}"
+        if not all(kept[:held]):
+            return f"{held} {'is' if held == 1 else 'are'} kept and {out}"
+        first = "the first is" if held == 1 else f"the first {held} are"
+        return f"{first} kept and {out}"
 
     def _completed_message(self, scraped: int, merger: DatasetMerger) -> str:
         """The message for a listing that has no further page."""

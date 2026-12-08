@@ -12,6 +12,7 @@ from scrapelab.core.downloads.file_fetcher import FileFetcher
 from scrapelab.core.downloads.file_namer import FileNamer
 from scrapelab.core.errors import (
     DataLimitError,
+    DownloadFullError,
     ExportError,
     FetchError,
     NotAFileError,
@@ -213,11 +214,43 @@ class TestFileFetcher:
     ) -> None:
         """``room_bytes`` below ``max_bytes`` is the limit for this one file."""
         fetcher = self._fetcher(sample_site, http_session)
-        with pytest.raises(DataLimitError):
+        with pytest.raises(DownloadFullError, match=f"only {len(PHOTO_BYTES) - 1} are left"):
             fetcher.fetch(sample_site.url(PHOTO_PATH), tmp_path, room_bytes=len(PHOTO_BYTES) - 1)
         assert self._entries(tmp_path) == []
         with pytest.raises(ValueError, match="room_bytes"):
             fetcher.fetch(sample_site.url(PHOTO_PATH), tmp_path, room_bytes=-1)
+
+    @pytest.mark.parametrize("path", ["/files/big.bin", "/files/big-unsized.bin"])
+    def test_file_over_the_file_limit_is_too_large_whatever_the_room(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path, path: str
+    ) -> None:
+        """A file over ``max_bytes`` is plain ``DataLimitError``, even with little room left.
+
+        So the caller can skip it instead of ending the whole download.
+        """
+        sample_site.set_big_bytes(BIG_FILE_BYTES)
+        fetcher = self._fetcher(sample_site, http_session, max_bytes=SMALL_LIMIT_BYTES)
+        with pytest.raises(DataLimitError) as raised:
+            fetcher.fetch(sample_site.url(path), tmp_path, room_bytes=SMALL_LIMIT_BYTES // 2)
+        assert not isinstance(raised.value, DownloadFullError)
+        assert f"{SMALL_LIMIT_BYTES} are allowed" in str(raised.value) or (
+            f"larger than the {SMALL_LIMIT_BYTES} bytes" in str(raised.value)
+        )
+        assert self._entries(tmp_path) == []
+
+    @pytest.mark.parametrize("path", ["/files/big.bin", "/files/big-unsized.bin"])
+    def test_file_within_the_file_limit_but_not_the_room_is_download_full(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path, path: str
+    ) -> None:
+        """A file within ``max_bytes`` that passes ``room_bytes`` raises ``DownloadFullError``.
+
+        Without a Content-Length the body is read on, unwritten, to tell the two apart.
+        """
+        sample_site.set_big_bytes(BIG_FILE_BYTES)
+        fetcher = self._fetcher(sample_site, http_session, max_bytes=BIG_FILE_BYTES)
+        with pytest.raises(DownloadFullError, match=f"only {SMALL_LIMIT_BYTES} are left"):
+            fetcher.fetch(sample_site.url(path), tmp_path, room_bytes=SMALL_LIMIT_BYTES)
+        assert self._entries(tmp_path) == []
 
     def test_endless_redirect_ends_after_the_declared_hops(
         self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path

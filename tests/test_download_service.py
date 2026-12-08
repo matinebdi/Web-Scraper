@@ -15,6 +15,8 @@ from scrapelab.core.limits import (
     MAX_DELAY_SECONDS,
     MAX_DOWNLOAD_BYTES,
     MAX_DOWNLOAD_FILES,
+    MAX_DOWNLOADS_FOLDER_BYTES,
+    MAX_DOWNLOADS_FOLDER_ENTRIES,
     MAX_FILE_BYTES,
 )
 from scrapelab.core.models import Dataset, DatasetKind, DownloadResult, LogLevel
@@ -42,6 +44,8 @@ PROMPT_END_SECONDS: Final[float] = 1.5
 SMALL_LIMIT_BYTES: Final[int] = 1_000
 BIG_FILE_BYTES: Final[int] = 5_000
 FAILING_PROGRESS_CALL: Final[int] = 2
+MANY_REFUSED: Final[int] = 5_000
+SMALL_FOLDER_ENTRIES: Final[int] = 3
 
 
 class FailingObserver(RecordingObserver):
@@ -214,9 +218,10 @@ class TestDownloadService:
         assert LEDGER_PATH not in sample_site.hits
         assert "/files/named/elsewhere.png" not in sample_site.hits
         assert sample_site.hits.count(PHOTO_PATH) == 1
-        assert observer.progress_calls[-1] == (9, 9)
+        assert observer.progress_calls[-1] == (7, 7)
         warnings = "\n".join(observer.messages_at(LogLevel.WARNING))
-        assert f"Skipped {cells[1]}: it is not on this site" in warnings
+        refused = f"Skipped 2 addresses that are not on this site, such as {cells[1]} ("
+        assert refused in warnings
         assert f"Skipped {cells[2]}: robots.txt does not allow it (" in warnings
         assert "Disallow: /private/" in warnings
         assert f"Skipped {cells[3]}: it is a web page, not a file." in warnings
@@ -225,7 +230,7 @@ class TestDownloadService:
         assert f"Skipped {cells[5]}: it is too large (" in warnings
         assert f"Skipped {cells[6]}: it redirects off this site (" in warnings
         assert f"Skipped {cells[7]}: it redirects to {sample_site.url(LEDGER_PATH)}" in warnings
-        assert "Skipped mailto:shop@example.com: it is not on this site" in warnings
+        assert "mailto:" not in warnings
 
     def test_addresses_beyond_the_file_limit_are_skipped(
         self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
@@ -241,9 +246,79 @@ class TestDownloadService:
         result = service.run(self._dataset(sample_site, cells), "src", observer, CancelFlag())
         assert (result.saved, result.skipped) == (2, 1)
         assert "/files/named/third.png" not in sample_site.hits
-        assert "Only the first 2 different addresses are tried; 1 more is skipped." in (
-            observer.messages
+        message = "Only the first 2 different addresses on this site are tried; 1 more is skipped."
+        assert message in observer.messages
+        assert result.message == f"Saved 2 files to {result.folder}; 1 skipped."
+
+    def test_refused_addresses_do_not_use_up_the_file_limit(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """Addresses on other sites are skipped first; the file limit counts the others only."""
+        others = tuple(
+            sample_site.other_host_url(f"/files/named/other-{index}.png") for index in range(5)
         )
+        cells = (*others, sample_site.url(PHOTO_PATH), sample_site.url(REPORT_PATH))
+        observer = RecordingObserver()
+        service = self._service(http_session, tmp_path, max_files=2)
+        result = service.run(self._dataset(sample_site, cells), "src", observer, CancelFlag())
+        assert (result.saved, result.skipped, result.failed) == (2, 5, 0)
+        assert result.message == f"Saved 2 files to {result.folder}; 5 skipped."
+        assert sample_site.hits == (ROBOTS_PATH, PHOTO_PATH, REPORT_PATH)
+        assert observer.progress_calls == ((1, 2), (2, 2))
+
+    def test_many_refused_addresses_are_reported_in_one_line(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """Thousands of addresses on other sites give one warning, naming the first."""
+        cells = tuple(f"https://elsewhere.test/{index}.png" for index in range(MANY_REFUSED))
+        observer = RecordingObserver()
+        result = self._run(sample_site, http_session, tmp_path, cells, observer)
+        assert (result.saved, result.skipped, result.failed) == (0, MANY_REFUSED, 0)
+        warnings = observer.messages_at(LogLevel.WARNING)
+        refused = [line for line in warnings if "not on this site" in line]
+        assert len(refused) == 1
+        assert refused[0].startswith(
+            f"Skipped {MANY_REFUSED} addresses that are not on this site, such as {cells[0]} ("
+        )
+        assert result.message == f"No file was saved; {MANY_REFUSED} skipped."
+        assert sample_site.hits == ()
+        assert not (tmp_path / "downloads").exists()
+
+    def test_one_refused_address_is_named(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """A single address on another site is named in the line, without "such as"."""
+        cells = (sample_site.other_host_url("/files/named/x.png"), sample_site.url(PHOTO_PATH))
+        observer = RecordingObserver()
+        result = self._run(sample_site, http_session, tmp_path, cells, observer)
+        assert (result.saved, result.skipped) == (1, 1)
+        expected = f"Skipped 1 address that is not on this site: {cells[0]} ("
+        assert any(line.startswith(expected) for line in observer.messages)
+
+    @pytest.mark.parametrize("big_path", ["/files/big.bin", "/files/big-unsized.bin"])
+    def test_too_large_file_with_little_room_left_is_skipped_not_final(
+        self,
+        sample_site: SampleSite,
+        http_session: requests.Session,
+        tmp_path: Path,
+        big_path: str,
+    ) -> None:
+        """A file over the file limit is skipped as too large even when little room is left.
+
+        The download goes on, and a later file that fits the room is still saved.
+        """
+        sample_site.set_big_bytes(BIG_FILE_BYTES)
+        cells = (
+            sample_site.url(PHOTO_PATH), sample_site.url(big_path), sample_site.url(REPORT_PATH)
+        )
+        observer = RecordingObserver()
+        total = len(PHOTO_BYTES) + len(REPORT_BYTES) + 1
+        service = self._service(
+            http_session, tmp_path, max_file_bytes=SMALL_LIMIT_BYTES, max_total_bytes=total
+        )
+        result = service.run(self._dataset(sample_site, cells), "src", observer, CancelFlag())
+        assert (result.saved, result.skipped, result.failed) == (2, 1, 0)
+        assert f"Skipped {cells[1]}: it is too large (" in "\n".join(observer.messages)
         assert result.message == f"Saved 2 files to {result.folder}; 1 skipped."
 
     def test_total_size_limit_ends_the_download(
@@ -537,6 +612,142 @@ class TestDownloadService:
         """Every limit must lie within the declared one."""
         with pytest.raises(ValueError, match="must be"):
             DownloadService(http_session, tmp_path, *counts, *seconds)
+
+    def test_limited_service_keeps_everything_but_the_two_limits(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """``limited`` gives a service on the same root that tries fewer files."""
+        service = self._service(http_session, tmp_path)
+        smaller = service.limited(1, len(PHOTO_BYTES) + len(REPORT_BYTES))
+        assert smaller is not service
+        assert smaller.root == service.root
+        cells = (sample_site.url(PHOTO_PATH), sample_site.url(REPORT_PATH))
+        observer = RecordingObserver()
+        result = smaller.run(self._dataset(sample_site, cells), "src", observer, CancelFlag())
+        assert (result.saved, result.skipped) == (1, 1)
+        assert result.folder.parent == (tmp_path / "downloads").resolve()
+
+    def test_limited_service_holds_the_total_it_was_given(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """The byte limit of a limited service ends its download like the service's own."""
+        smaller = self._service(http_session, tmp_path).limited(2, len(PHOTO_BYTES))
+        cells = (sample_site.url(PHOTO_PATH), sample_site.url(REPORT_PATH))
+        result = smaller.run(
+            self._dataset(sample_site, cells), "src", RecordingObserver(), CancelFlag()
+        )
+        assert (result.saved, result.skipped) == (1, 1)
+        assert result.message.startswith(f"Stopped at {cells[1]}: it would take the download")
+
+    @pytest.mark.parametrize(
+        ("max_files", "max_total_bytes"),
+        [(0, 1), (3, 1), (1, 0), (1, SMALL_LIMIT_BYTES + 1)],
+    )
+    def test_limited_service_cannot_go_beyond_its_parent(
+        self, http_session: requests.Session, tmp_path: Path, max_files: int, max_total_bytes: int
+    ) -> None:
+        """Each limit of ``limited`` must lie within the service's own."""
+        service = self._service(
+            http_session, tmp_path, max_files=2, max_total_bytes=SMALL_LIMIT_BYTES
+        )
+        with pytest.raises(ValueError, match="must be between 1 and"):
+            service.limited(max_files, max_total_bytes)
+
+    def test_full_downloads_folder_ends_the_download_unrequested(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """A root holding ``max_folder_bytes`` refuses the download; not even robots.txt is read."""
+        root = tmp_path / "downloads"
+        (root / "Old_2026-01-01_00-00-00").mkdir(parents=True)
+        (root / "Old_2026-01-01_00-00-00" / "old.bin").write_bytes(b"x" * SMALL_LIMIT_BYTES)
+        service = DownloadService(
+            http_session,
+            root,
+            timeout_seconds=TEST_TIMEOUT_SECONDS,
+            max_folder_bytes=SMALL_LIMIT_BYTES,
+        )
+        observer = RecordingObserver()
+        cells = (sample_site.url(PHOTO_PATH),)
+        result = service.run(self._dataset(sample_site, cells), "src", observer, CancelFlag())
+        assert sample_site.hits == ()
+        assert result.saved == 0
+        assert result.folder == root
+        assert result.message == (
+            f"The downloads folder {root} is full: it holds 1.0 KB, and a download may start "
+            "only while it holds less than 1.0 KB. Delete the folders you no longer need "
+            "from it, then try again."
+        )
+        assert observer.entries[-1].level is LogLevel.ERROR
+        assert sorted(entry.name for entry in root.iterdir()) == ["Old_2026-01-01_00-00-00"]
+
+    def test_downloads_folder_just_under_its_limit_is_used(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """One byte below ``max_folder_bytes`` the download goes ahead."""
+        root = tmp_path / "downloads"
+        root.mkdir()
+        (root / "old.bin").write_bytes(b"x" * (SMALL_LIMIT_BYTES - 1))
+        service = DownloadService(
+            http_session,
+            root,
+            timeout_seconds=TEST_TIMEOUT_SECONDS,
+            max_folder_bytes=SMALL_LIMIT_BYTES,
+        )
+        cells = (sample_site.url(PHOTO_PATH),)
+        result = service.run(
+            self._dataset(sample_site, cells), "src", RecordingObserver(), CancelFlag()
+        )
+        assert result.saved == 1
+
+    def test_downloads_folder_with_too_many_entries_is_full(
+        self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
+    ) -> None:
+        """More files and folders than the walk may look at count as a full folder."""
+        root = tmp_path / "downloads"
+        root.mkdir()
+        for index in range(SMALL_FOLDER_ENTRIES + 1):
+            (root / f"{index}.bin").write_bytes(b"")
+        service = DownloadService(
+            http_session,
+            root,
+            timeout_seconds=TEST_TIMEOUT_SECONDS,
+            max_folder_entries=SMALL_FOLDER_ENTRIES,
+        )
+        cells = (sample_site.url(PHOTO_PATH),)
+        result = service.run(
+            self._dataset(sample_site, cells), "src", RecordingObserver(), CancelFlag()
+        )
+        assert sample_site.hits == ()
+        assert result.message == (
+            f"The downloads folder {root} is full: it holds more than {SMALL_FOLDER_ENTRIES} "
+            "files and folders, the most it may hold. Delete the folders you no longer need "
+            "from it, then try again."
+        )
+
+    @pytest.mark.parametrize(
+        ("max_folder_bytes", "max_folder_entries"),
+        [
+            (0, 1),
+            (MAX_DOWNLOADS_FOLDER_BYTES + 1, 1),
+            (1, 0),
+            (1, MAX_DOWNLOADS_FOLDER_ENTRIES + 1),
+        ],
+    )
+    def test_unusable_folder_limits_are_refused(
+        self,
+        http_session: requests.Session,
+        tmp_path: Path,
+        max_folder_bytes: int,
+        max_folder_entries: int,
+    ) -> None:
+        """The folder limits may be lowered for tests, never raised."""
+        with pytest.raises(ValueError, match="must be between"):
+            DownloadService(
+                http_session,
+                tmp_path,
+                max_folder_bytes=max_folder_bytes,
+                max_folder_entries=max_folder_entries,
+            )
 
     def _service(
         self,

@@ -14,6 +14,7 @@ from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.downloads.file_namer import FileNamer
 from scrapelab.core.errors import (
     DataLimitError,
+    DownloadFullError,
     ExportError,
     FetchError,
     NotAFileError,
@@ -62,7 +63,12 @@ class FileFetcher:
     because a page is scraped, not saved. An HTTP error status is worded by
     ``RequestFailureWording``. A Content-Length over the limit is refused before the
     body is read; the body itself is counted after decoding (gzip and the like), so a
-    small compressed answer cannot unpack into more than the limit.
+    small compressed answer cannot unpack into more than the limit. A file larger than
+    ``max_bytes`` is refused with ``DataLimitError``; a file within ``max_bytes`` that
+    does not fit in the room the caller has left is refused with ``DownloadFullError``,
+    so the caller can tell the two apart. To tell them apart without a Content-Length,
+    the body is read on without being written once it passes the room, until its end
+    or until it passes ``max_bytes``.
 
     The body is written to a temporary file in the target folder (a name starting with
     ``TEMPORARY_PREFIX``, which no saved file has) and renamed to the name the
@@ -153,7 +159,9 @@ class FileFetcher:
                 redirect hop; that address is never requested.
             RobotsUnavailableError: If robots.txt has not been read yet and cannot be read.
             NotAFileError: If the answer is an HTML or XHTML page.
-            DataLimitError: If the declared or the received size is over the limit.
+            DownloadFullError: If the declared or received size is within ``max_bytes``
+                but over ``room_bytes``.
+            DataLimitError: If the declared or the received size is over ``max_bytes``.
             FetchError: If the request fails or cannot connect, takes longer than
                 ``timeout_seconds`` in all, the status is an error or not usable, a
                 redirect has no target, or there are more than ``MAX_REDIRECTS`` redirects.
@@ -164,7 +172,7 @@ class FileFetcher:
             raise ValueError(f"room_bytes must not be negative, got {room_bytes}")
         if not folder.is_dir():
             raise ExportError(f"the folder {folder} does not exist")
-        limit = self._max_bytes if room_bytes is None else min(self._max_bytes, room_bytes)
+        room = self._max_bytes if room_bytes is None else min(self._max_bytes, room_bytes)
         address = self._policy.check(url)
         for _ in range(MAX_REDIRECTS + 1):
             self._stop_if_cancelled(address)
@@ -172,7 +180,7 @@ class FileFetcher:
             guard = RequestGuard(self._cancel, self._timeout_seconds)
             with guard, self._request(address, guard) as response:
                 if response.status_code not in REDIRECT_STATUSES:
-                    return self._save(address, response, guard, folder, limit)
+                    return self._save(address, response, guard, folder, room)
                 address = self._next_hop(address, response)
         raise FetchError(f"{url} redirects more than {MAX_REDIRECTS} times")
 
@@ -260,9 +268,11 @@ class FileFetcher:
         response: requests.Response,
         guard: RequestGuard,
         folder: Path,
-        limit: int,
+        room: int,
     ) -> Path:
         """Check a final answer, write its body to a temporary file, then name it.
+
+        ``room`` is the most bytes the file may have, at most ``max_bytes``.
 
         Returns:
             The path of the saved file.
@@ -271,10 +281,10 @@ class FileFetcher:
             ScraperError: As ``fetch`` describes; the temporary file is gone then.
         """
         content_type = self._checked_type(address, response)
-        self._check_declared_size(address, response, limit)
+        self._check_declared_size(address, response, room)
         temporary = self._temporary(folder)
         try:
-            self._copy(address, response, guard, temporary, limit)
+            self._copy(address, response, guard, temporary, room)
             target = folder / self._namer.name_for(address, content_type)
             self._rename(temporary, target)
             self._mark_from_web(target)
@@ -301,15 +311,31 @@ class FileFetcher:
             raise NotAFileError(message)
         return content_type
 
-    def _check_declared_size(self, address: str, response: requests.Response, limit: int) -> None:
-        """Refuse a body whose Content-Length is already over the limit.
+    def _check_declared_size(self, address: str, response: requests.Response, room: int) -> None:
+        """Refuse a body whose Content-Length is already over ``max_bytes`` or the room.
 
         Raises:
-            DataLimitError: If the declared size is over the limit.
+            DataLimitError: If the declared size is over ``max_bytes``.
+            DownloadFullError: If it is within ``max_bytes`` but over ``room``.
         """
         declared = response.headers.get("Content-Length", "")
-        if declared.isascii() and declared.isdigit() and int(declared) > limit:
-            message = f"{address} declares {declared} bytes; at most {limit} are allowed"
+        if not (declared.isascii() and declared.isdigit()):
+            return
+        if int(declared) > self._max_bytes:
+            message = f"{address} declares {declared} bytes; at most {self._max_bytes} are allowed"
+            raise DataLimitError(f"{message} for one file")
+        if int(declared) > room:
+            message = f"{address} declares {declared} bytes; only {room} are left"
+            raise DownloadFullError(message)
+
+    def _check_size(self, address: str, size: int) -> None:
+        """Refuse a file over ``max_bytes``.
+
+        Raises:
+            DataLimitError: If ``size`` is over ``max_bytes``.
+        """
+        if size > self._max_bytes:
+            message = f"{address} is larger than the {self._max_bytes} bytes allowed for one file"
             raise DataLimitError(message)
 
     def _temporary(self, folder: Path) -> Path:
@@ -333,33 +359,37 @@ class FileFetcher:
         response: requests.Response,
         guard: RequestGuard,
         temporary: Path,
-        limit: int,
+        room: int,
     ) -> None:
-        """Write the decoded body to the temporary file in small steps, within the limit.
+        """Write the decoded body to the temporary file in small steps, within the room.
 
         Each step reads what has arrived, at most ``READ_CHUNK_BYTES``, so the clock and
         the stop request are looked at between steps; a step that waits too long is cut
-        by the guard.
+        by the guard. Once the body passes ``room`` nothing more is written, but it is
+        read on to its end or past ``max_bytes``, to know which of the two it passes.
 
         Raises:
-            DataLimitError: If the body is larger than ``limit``.
+            DataLimitError: If the body is larger than ``max_bytes``.
+            DownloadFullError: If it is within ``max_bytes`` but larger than ``room``.
             FetchError: If the connection fails or the guard's time runs out.
             RunCancelledError: If the stop request is raised meanwhile.
             ExportError: If the file cannot be written.
         """
-        written = 0
+        received = 0
         with self._open(temporary) as handle:
             # Every step but the last adds at least one byte, so this bound is never reached.
-            for _ in range(limit + 2):
+            for _ in range(self._max_bytes + 2):
                 self._stop_if_interrupted(address, guard)
                 chunk = self._read_chunk(address, response, guard)
                 if not chunk:
                     break
-                written += len(chunk)
-                if written > limit:
-                    raise DataLimitError(f"{address} is larger than the {limit} bytes allowed")
-                self._write(handle, chunk, temporary)
+                received += len(chunk)
+                self._check_size(address, received)
+                if received <= room:
+                    self._write(handle, chunk, temporary)
         self._stop_if_interrupted(address, guard)
+        if received > room:
+            raise DownloadFullError(f"{address} has {received} bytes; only {room} are left")
 
     def _open(self, temporary: Path) -> BinaryIO:
         """Open the temporary file for writing.

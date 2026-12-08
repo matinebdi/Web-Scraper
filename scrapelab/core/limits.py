@@ -40,6 +40,12 @@ MAX_JSON_LD_NODES: Final[int] = 5_000
 # JSON-LD blocks read on one page; a page describes itself in a handful.
 MAX_JSON_LD_BLOCKS: Final[int] = 1_000
 MAX_LOG_LINES: Final[int] = 2_000
+# Levels of nesting a page may have for a selector of several steps; real pages nest well
+# under 100, and lxml's work for such a selector grows with the cube of the depth.
+MAX_SELECTOR_DEPTH: Final[int] = 256
+# Elements directly inside one element for :nth-child() and its relatives, which count the
+# siblings of every candidate.
+MAX_SELECTOR_SIBLINGS: Final[int] = 1_000
 
 PREVIEW_WINDOW_WIDTH: Final[int] = 1_280
 PREVIEW_WINDOW_HEIGHT: Final[int] = 800
@@ -61,5 +67,12 @@ MAX_DOWNLOAD_BYTES: Final[int] = 500_000_000
 FILE_DELAY_SECONDS: Final[float] = 0.5
 FILE_TIMEOUT_SECONDS: Final[float] = 60.0
 FILE_NAME_MAX_CHARS: Final[int] = 80
+# What the automatic fetch of a run's pictures may save: less than a download the user asks for.
+MAX_AUTO_PICTURES: Final[int] = 100
+MAX_AUTO_PICTURE_BYTES: Final[int] = 100_000_000
+# The downloads folder as a whole; a download is refused once the folder holds this much.
+MAX_DOWNLOADS_FOLDER_BYTES: Final[int] = 2_000_000_000
+# Entries looked at while the downloads folder is measured; more counts as full.
+MAX_DOWNLOADS_FOLDER_ENTRIES: Final[int] = 100_000
 
 RUNNER_STOP_TIMEOUT_SECONDS: Final[float] = 45.0

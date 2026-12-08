@@ -43,8 +43,16 @@ class ExtractionError(ScraperError):
 class DataLimitError(ScraperError):
     """Raised when a declared size limit is reached.
 
-    The limit can be the response size, the rows of a dataset, the number of datasets or the
-    size of a preview picture.
+    The limit can be the response size, the rows of a dataset, the size of a file to save,
+    how deeply a page nests its elements, or the size of a preview picture.
+    """
+
+
+class DownloadFullError(DataLimitError):
+    """Raised when a file within the limit on one file does not fit in what a download has left.
+
+    The file itself is not too large: the download as a whole would pass its limit on
+    bytes, so the download ends instead of skipping the file.
     """
 
 

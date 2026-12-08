@@ -151,11 +151,15 @@ class TestTableExtractor:
         """The empty page gives an empty tuple, not an empty dataset."""
         assert TableExtractor().extract(PAGES.page("empty.html")) == ()
 
-    def test_too_many_tables_raise_data_limit_error(self) -> None:
-        """More than ``MAX_DATASETS`` tables on one page is refused."""
+    def test_more_tables_than_a_run_holds_are_all_read(self) -> None:
+        """More than ``MAX_DATASETS`` tables on one page are all given, in page order.
+
+        Which of them a run keeps is the merger's decision, not a failure of the page.
+        """
         html = "<table><tr><td>x</td></tr></table>" * (MAX_DATASETS + 1)
-        with pytest.raises(DataLimitError, match="tables"):
-            TableExtractor().extract(PAGES.inline(html))
+        tables = TableExtractor().extract(PAGES.inline(html))
+        names = [dataset.name for dataset in tables]
+        assert names == [f"Table {number}" for number in range(1, MAX_DATASETS + 2)]
 
     def test_text_nodes_of_a_cell_are_joined_with_spaces(self) -> None:
         """Text around child elements and comments is read in order, a space between parts."""

@@ -2,6 +2,7 @@ import csv
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Final
 
@@ -34,7 +35,13 @@ from scrapelab.core.exporters.export_service import ExportService
 from scrapelab.core.exporters.json_exporter import JsonExporter
 from scrapelab.core.exporters.sqlite_exporter import SqliteExporter
 from scrapelab.core.exporters.xlsx_exporter import XlsxExporter
-from scrapelab.core.limits import MIN_DELAY_SECONDS
+from scrapelab.core.limits import (
+    MAX_AUTO_PICTURE_BYTES,
+    MAX_AUTO_PICTURES,
+    MAX_DOWNLOAD_BYTES,
+    MAX_DOWNLOAD_FILES,
+    MIN_DELAY_SECONDS,
+)
 from scrapelab.core.models import (
     Dataset,
     DatasetKind,
@@ -57,6 +64,8 @@ from scrapelab.ui.app.main_window import NO_RECIPE_TEXT, MainWindow
 from scrapelab.ui.app.theme import Theme
 from scrapelab.ui.app.theme_manager import ThemeManager
 from scrapelab.ui.app.workspace_controller import (
+    CHROME_CLOSED_REMEDY,
+    CHROME_GONE_WORDS,
     CHROME_REMEDY,
     DOWNLOAD_IN_PROGRESS_MESSAGE,
     DOWNLOAD_SEPARATOR_TEXT,
@@ -66,6 +75,7 @@ from scrapelab.ui.app.workspace_controller import (
     NO_TABLE_MESSAGE,
     RUN_BEFORE_DOWNLOAD_MESSAGE,
     NOTHING_TO_EXPORT_TITLE,
+    PICTURES_LIMITED_MESSAGE,
     PICTURES_MESSAGE,
     RUN_IN_PROGRESS_MESSAGE,
     SAVE_FAILED_TITLE,
@@ -162,6 +172,20 @@ PRODUCTS: Final[Dataset] = Dataset(
 SAVE_BUTTON: Final[str] = "saveFilesButton"
 DOWNLOAD_EXPORT_NAME: Final[str] = "saved.csv"
 LAST_FILE_TEXT: Final[str] = f"File {len(PICTURES)} of {len(PICTURES)}"
+MANY_PICTURES: Final[int] = MAX_AUTO_PICTURES + 5
+MANY_IMAGES: Final[Dataset] = Dataset(
+    "Images",
+    DatasetKind.IMAGES,
+    ("page_url", "src", "alt"),
+    tuple(
+        (GALLERY, f"https://example.com/p{number}.png", f"Picture {number}")
+        for number in range(MANY_PICTURES)
+    ),
+)
+SESSION_GONE_MESSAGE: Final[str] = (
+    "BrowserError: Chrome could not run the preview script: invalid session id"
+)
+NO_CHROME_MESSAGE: Final[str] = "BrowserError: Chrome could not be started"
 
 
 class FailsOnceService(ScrapeService):
@@ -194,6 +218,43 @@ class FailsOnceService(ScrapeService):
             self._failures_left -= 1
             raise KeyError(BUG_TEXT)
         return super().run(job, observer, cancel)
+
+
+class PreparedService(ScrapeService):
+    """A service that ends every job at once as the test prepared, contacting no one.
+
+    Attributes:
+        status: How each run ends.
+        datasets: What each run found.
+        pages: How many pages each run says it scraped.
+        message: The sentence each run ends with.
+    """
+
+    def __init__(self, planner: JobPlanner) -> None:
+        """Create a service whose runs end as completed, with nothing found.
+
+        Args:
+            planner: Passed on to the real class; never used.
+        """
+        super().__init__(planner)
+        self.status: RunStatus = RunStatus.COMPLETED
+        self.datasets: tuple[Dataset, ...] = ()
+        self.pages: int = 1
+        self.message: str = "Finished."
+
+    def run(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> ScrapeResult:
+        """End the job as prepared.
+
+        Args:
+            job: What the test asks for.
+            observer: Not told anything.
+            cancel: Not looked at.
+
+        Returns:
+            The prepared ending of this job.
+        """
+        now = datetime.now().astimezone()
+        return ScrapeResult(job, self.status, self.datasets, self.pages, self.message, now, now)
 
 
 class WaitWatchingRunner(ScrapeRunner):
@@ -371,6 +432,8 @@ class Workspace:
         signals: The run's signals.
         runner: The real runner.
         downloads: The stand-in download service, which saves nothing.
+        picture_downloads: The stand-in's limited copy for the pictures after a run,
+            which answers through ``downloads``.
         download_runner: The real download runner.
         dialogs: The stand-in asker.
         exports: The export service, rooted in the test's folder.
@@ -409,6 +472,7 @@ class Workspace:
         self.signals = RunSignals(self.window)
         self.runner = self._new_runner(service)
         self.downloads = downloads
+        self.picture_downloads = downloads.limited(MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES)
         self.download_runner = DownloadRunner(downloads, SignalObserver(self.signals), self.signals)
         self.recipes = RecipeStore(folder / "recipes", JobCodec())
         self.history = HistoryStore(folder / "history.json")
@@ -437,6 +501,7 @@ class Workspace:
             self.dialogs,
             self.exports,
             self.downloads,
+            self.picture_downloads,
             self.recipes,
             self.history,
             self.theme,
@@ -485,6 +550,14 @@ class Workspace:
         """
         threads_ended = not self.runner.isRunning() and not self.download_runner.isRunning()
         return self._button("runButton").isEnabled() and threads_ended
+
+    def history_written(self) -> bool:
+        """Tell whether at least one run is in the history.
+
+        Returns:
+            True once the end of a run has been handled and recorded.
+        """
+        return bool(self.history.records())
 
     def has_results(self) -> bool:
         """Tell whether the results panel shows at least one dataset.
@@ -760,6 +833,45 @@ def failing_workspace(
     service = FailsOnceService(DriverFactories().planner(http_session))
     downloads = FakeDownloadService(http_session, tmp_path / "downloads")
     built = Workspace(service, downloads, tmp_path, app_look)
+    yield built
+    built.close()
+
+
+@pytest.fixture
+def prepared_service(http_session: requests.Session) -> PreparedService:
+    """Hand a test a service whose runs end as the test prepares them.
+
+    Args:
+        http_session: Session of the planner the real class is given; never used.
+
+    Returns:
+        A service whose runs end as completed, with nothing found.
+    """
+    return PreparedService(DriverFactories().planner(http_session))
+
+
+@pytest.fixture
+def prepared_workspace(
+    prepared_service: PreparedService,
+    http_session: requests.Session,
+    tmp_path: Path,
+    app_look: QApplication,
+    qtbot: QtBot,
+) -> Iterator[Workspace]:
+    """Hand a test a workspace whose runs end as ``prepared_service`` says.
+
+    Args:
+        prepared_service: The service of the workspace, which the test prepares.
+        http_session: Session the stand-in download service is given; never used.
+        tmp_path: The test's own folder for exports, recipes and history.
+        app_look: The application, whose look is restored afterwards.
+        qtbot: pytest-qt's helper; asking for it makes sure the application exists.
+
+    Yields:
+        The workspace, idle.
+    """
+    downloads = FakeDownloadService(http_session, tmp_path / "downloads")
+    built = Workspace(prepared_service, downloads, tmp_path, app_look)
     yield built
     built.close()
 
@@ -1427,6 +1539,7 @@ class TestSaveFiles:
         qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
         assert workspace.dialogs.column_questions == []
         assert workspace.downloads.calls == [("Images", "src")]
+        assert workspace.downloads.limits_used == [(MAX_DOWNLOAD_FILES, MAX_DOWNLOAD_BYTES)]
 
     def test_several_address_columns_ask_which_one(
         self, workspace: Workspace, qtbot: QtBot
@@ -1668,6 +1781,76 @@ class TestRunInView:
         assert (factories.window.create_count, factories.hidden.create_count) == (1, 0)
         assert CHROME_REMEDY in workspace.note()
 
+    def test_closed_chrome_window_says_so_instead_of_install(
+        self, prepared_workspace: Workspace, prepared_service: PreparedService, qtbot: QtBot
+    ) -> None:
+        """A first page lost because the Chrome window was closed names Run, not installing."""
+        prepared_service.status = RunStatus.FAILED
+        prepared_service.pages = 0
+        prepared_service.message = SESSION_GONE_MESSAGE
+        prepared_workspace.choose_fetch_mode(FetchMode.BROWSER_WINDOW)
+        prepared_workspace.controller.analyse(GALLERY)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert prepared_workspace.note().endswith(CHROME_CLOSED_REMEDY)
+        assert CHROME_REMEDY not in prepared_workspace.note()
+        lines = prepared_workspace.log_text().splitlines()
+        assert "WARNING" in lines[-1] and lines[-1].endswith(CHROME_CLOSED_REMEDY)
+        assert CHROME_REMEDY not in prepared_workspace.log_text()
+
+    @pytest.mark.parametrize("words", CHROME_GONE_WORDS)
+    def test_every_gone_word_means_a_closed_window(
+        self,
+        prepared_workspace: Workspace,
+        prepared_service: PreparedService,
+        qtbot: QtBot,
+        words: str,
+    ) -> None:
+        """Each of the declared words, in any letter case, gives the closed-window advice."""
+        prepared_service.status = RunStatus.FAILED
+        prepared_service.pages = 0
+        prepared_service.message = f"BrowserError: Chrome failed: {words.upper()}"
+        prepared_workspace.choose_fetch_mode(FetchMode.BROWSER)
+        prepared_workspace.controller.analyse(GALLERY)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert prepared_workspace.note().endswith(CHROME_CLOSED_REMEDY)
+
+    def test_chrome_that_cannot_start_still_names_the_install_advice(
+        self, prepared_workspace: Workspace, prepared_service: PreparedService, qtbot: QtBot
+    ) -> None:
+        """A Chrome failure without any of the gone words keeps "Fast, no browser" or install."""
+        prepared_service.status = RunStatus.FAILED
+        prepared_service.pages = 0
+        prepared_service.message = NO_CHROME_MESSAGE
+        prepared_workspace.choose_fetch_mode(FetchMode.BROWSER)
+        prepared_workspace.controller.analyse(GALLERY)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert prepared_workspace.note().endswith(CHROME_REMEDY)
+        assert CHROME_CLOSED_REMEDY not in prepared_workspace.log_text()
+
+    def test_window_closed_on_a_later_page_says_so_too(
+        self, prepared_workspace: Workspace, prepared_service: PreparedService, qtbot: QtBot
+    ) -> None:
+        """Closing the Chrome window after the first page gives the closed-window advice."""
+        prepared_service.status = RunStatus.FAILED
+        prepared_service.pages = 1
+        prepared_service.message = SESSION_GONE_MESSAGE
+        prepared_workspace.choose_fetch_mode(FetchMode.BROWSER_WINDOW)
+        prepared_workspace.controller.analyse(GALLERY)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert prepared_workspace.note().endswith(CHROME_CLOSED_REMEDY)
+
+    def test_gone_words_without_chrome_give_no_advice(
+        self, prepared_workspace: Workspace, prepared_service: PreparedService, qtbot: QtBot
+    ) -> None:
+        """A "Fast, no browser" run failing with such words is not blamed on a Chrome window."""
+        prepared_service.status = RunStatus.FAILED
+        prepared_service.pages = 0
+        prepared_service.message = "FetchError: the server disconnected"
+        prepared_workspace.controller.analyse(GALLERY)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert CHROME_CLOSED_REMEDY not in prepared_workspace.note()
+        assert CHROME_REMEDY not in prepared_workspace.note()
+
     def test_plain_http_failure_names_no_chrome_remedy(
         self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
     ) -> None:
@@ -1727,6 +1910,7 @@ class TestPicturesAfterARun:
         workspace.controller.analyse(sample_site.url(HOME_PATH))
         qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
         assert workspace.downloads.calls == [("Images", "src")]
+        assert workspace.downloads.limits_used == [(MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES)]
         shown = workspace.results.current_dataset()
         assert shown is not None and shown.name == "Images"
         assert shown.columns[-1] == "file"
@@ -1818,6 +2002,74 @@ class TestPicturesAfterARun:
         qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
         assert workspace.status_word() == STATUS_WORDS[RunStatus.CANCELLED]
         assert workspace.downloads.calls == []
+
+    def test_more_pictures_than_the_limit_are_announced(
+        self, prepared_workspace: Workspace, prepared_service: PreparedService, qtbot: QtBot
+    ) -> None:
+        """An Images table with more addresses than the limit says it fetches at most that many."""
+        prepared_service.datasets = (MANY_IMAGES,)
+        prepared_workspace.show_pictures(True)
+        prepared_workspace.controller.analyse(GALLERY)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        line = PICTURES_LIMITED_MESSAGE.format(limit=MAX_AUTO_PICTURES, count=MANY_PICTURES)
+        assert line in prepared_workspace.log_text()
+        assert PICTURES_MESSAGE not in prepared_workspace.log_text()
+        limits = prepared_workspace.downloads.limits_used
+        assert limits == [(MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES)]
+
+    def test_save_files_after_the_pictures_keeps_the_full_limits(
+        self, prepared_workspace: Workspace, prepared_service: PreparedService, qtbot: QtBot
+    ) -> None:
+        """"Save files" on the same table after the automatic fetch runs on the full service."""
+        prepared_service.datasets = (MANY_IMAGES,)
+        prepared_workspace.show_pictures(True)
+        prepared_workspace.controller.analyse(GALLERY)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        prepared_workspace.dialogs.download_column = "src"
+        prepared_workspace.click(SAVE_BUTTON)
+        qtbot.waitUntil(prepared_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert prepared_workspace.downloads.limits_used == [
+            (MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES),
+            (MAX_DOWNLOAD_FILES, MAX_DOWNLOAD_BYTES),
+        ]
+
+    def test_nothing_is_fetched_once_the_window_has_closed(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A run whose end is handled after the window closed is recorded and fetches nothing.
+
+        The run's thread ends, but its queued end has not been handled yet when the
+        window closes; the event loop then handles it, as it does after ``closeEvent``.
+        """
+        workspace.show_pictures(True)
+        workspace.downloads.hold = True
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        assert workspace.runner.wait(RUN_TIMEOUT_MS)
+        workspace.controller.shutdown()
+        hits_at_close = len(sample_site.hits)
+        qtbot.waitUntil(workspace.history_written, timeout=RUN_TIMEOUT_MS)
+        QCoreApplication.processEvents()
+        assert workspace.downloads.calls == []
+        assert not workspace.download_runner.isRunning()
+        assert len(sample_site.hits) == hits_at_close
+        assert PICTURES_MESSAGE not in workspace.log_text()
+        assert [record.status for record in workspace.history.records()] == [RunStatus.COMPLETED]
+
+    def test_no_run_or_download_starts_once_the_window_has_closed(
+        self, workspace: Workspace, sample_site: SampleSite
+    ) -> None:
+        """After ``shutdown`` neither Analyse, Run nor "Save files" starts anything."""
+        workspace.results.show_datasets((IMAGES,))
+        workspace.controller.shutdown()
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        workspace.url_bar.set_url(sample_site.url(HOME_PATH))
+        workspace.controller.run()
+        workspace.controller.download_files()
+        assert not workspace.runner.isRunning()
+        assert not workspace.download_runner.isRunning()
+        assert workspace.downloads.calls == []
+        assert sample_site.hits == ()
+        assert workspace.dialogs.column_questions == []
 
     def test_nothing_is_fetched_after_a_failure(
         self, failing_workspace: Workspace, sample_site: SampleSite, qtbot: QtBot

@@ -88,13 +88,55 @@ class TestDatasetMerger:
             merger.add((self._links(PAGE_ONE, half), self._links(PAGE_ONE, half)))
         assert merger.merged() == ()
 
-    def test_names_past_the_limit_raise_and_keep_earlier_datasets(self) -> None:
-        """A page that would bring more than ``MAX_DATASETS`` names adds nothing."""
+    def test_names_past_the_limit_are_left_out_and_held_names_still_grow(self) -> None:
+        """A new name past ``MAX_DATASETS`` is left out; a held name still receives rows."""
+        merger = DatasetMerger()
+        assert merger.add(tuple(self._table(f"T{index}") for index in range(MAX_DATASETS))) == ()
+        extra = self._table("One too many")
+        left_out = merger.add((self._table("T0"), extra))
+        assert left_out == (extra,)
+        merged = merger.merged()
+        assert len(merged) == MAX_DATASETS
+        assert [dataset.name for dataset in merged] == [f"T{n}" for n in range(MAX_DATASETS)]
+        assert len(merged[0].rows) == 2
+        assert merger.row_count == MAX_DATASETS + 1
+
+    def test_tables_give_way_to_every_other_kind_on_a_full_page(self) -> None:
+        """Other kinds are kept first, then the tables that fit, in page order."""
+        tables = tuple(self._table(f"Table {n}") for n in range(1, MAX_DATASETS + 6))
+        links = self._links(PAGE_ONE, 3)
+        merger = DatasetMerger()
+        left_out = merger.add((links, *tables))
+        assert left_out == tables[MAX_DATASETS - 1 :]
+        names = [dataset.name for dataset in merger.merged()]
+        assert names == ["Links", *(f"Table {n}" for n in range(1, MAX_DATASETS))]
+
+    def test_other_kinds_after_the_tables_on_the_page_still_fit(self) -> None:
+        """A list found after the tables takes its place before them; tab order is page order."""
+        tables = tuple(self._table(f"Table {n}") for n in range(1, MAX_DATASETS + 2))
+        links = self._links(PAGE_ONE, 1)
+        merger = DatasetMerger()
+        left_out = merger.add((*tables, links))
+        assert left_out == tables[MAX_DATASETS - 1 :]
+        names = [dataset.name for dataset in merger.merged()]
+        assert names[-1] == "Links"
+        assert names[:-1] == [f"Table {n}" for n in range(1, MAX_DATASETS)]
+
+    def test_new_list_on_a_later_page_is_left_out_when_the_run_is_full(self) -> None:
+        """Once ``MAX_DATASETS`` names are held, a new list of any kind is left out too."""
         merger = DatasetMerger()
         merger.add(tuple(self._table(f"T{index}") for index in range(MAX_DATASETS)))
-        with pytest.raises(DataLimitError, match=str(MAX_DATASETS)):
-            merger.add((self._table("T0"), self._table("One too many")))
-        assert len(merger.merged()) == MAX_DATASETS
+        links = self._links(PAGE_TWO, 2)
+        assert merger.add((links, self._table("T1"))) == (links,)
+        assert "Links" not in {dataset.name for dataset in merger.merged()}
+        assert merger.row_count == MAX_DATASETS + 1
+
+    def test_left_out_datasets_are_not_checked_against_the_row_limit(self) -> None:
+        """A left-out dataset cannot make the page fail the row or column limits."""
+        merger = DatasetMerger()
+        merger.add(tuple(self._table(f"T{index}") for index in range(MAX_DATASETS)))
+        huge = self._table("Huge", MAX_ROWS_PER_DATASET + 1)
+        assert merger.add((huge,)) == (huge,)
         assert merger.row_count == MAX_DATASETS
 
     def test_columns_united_past_the_limit_raise_and_keep_earlier_data(self) -> None:

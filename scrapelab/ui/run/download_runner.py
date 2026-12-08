@@ -25,9 +25,14 @@ class DownloadRunner(QThread):
     ``RunSignals.download_completed`` (the ``DownloadResult``, however it ended) or
     ``RunSignals.run_failed`` (the text of an unexpected error).
 
+    Each download runs on the service it is given, or on the runner's own service when
+    none is given; so the pictures fetched after a run can use a service with smaller
+    limits than "Save files", on the same single thread.
+
     Hand-over between threads: ``start_download()`` and ``stop()`` are called on the
     window's thread, ``run()`` on the worker thread. The dataset, the column, the
-    download's ``CancelFlag`` and the mark that a download is going are read and written
+    service, the download's ``CancelFlag`` and the mark that a download is going are
+    read and written
     only while holding one ``threading.Lock``, so neither thread sees a half-made change.
     They are set before ``QThread.start()`` and never replaced while the mark is set, so
     the worker reads the same values for the whole download. The flag itself is
@@ -49,7 +54,7 @@ class DownloadRunner(QThread):
         """Create a runner that is not running.
 
         Args:
-            service: Saves the files of each download.
+            service: Saves the files of each download that is given no other service.
             observer: Receives the progress and log lines of each download, on the
                 worker thread.
             signals: Where the end of each download is announced.
@@ -62,10 +67,13 @@ class DownloadRunner(QThread):
         self._lock: Final[threading.Lock] = threading.Lock()
         self._dataset: Dataset | None = None
         self._column: str = ""
+        self._current: DownloadService = service
         self._cancel: CancelFlag = CancelFlag()
         self._busy: bool = False
 
-    def start_download(self, dataset: Dataset, column: str) -> None:
+    def start_download(
+        self, dataset: Dataset, column: str, service: DownloadService | None = None
+    ) -> None:
         """Start saving the files of one column on the worker thread and return at once.
 
         A fresh ``CancelFlag`` is made for each download, so a ``stop()`` meant for an
@@ -76,6 +84,8 @@ class DownloadRunner(QThread):
         Args:
             dataset: The dataset whose files are wanted.
             column: The column of the dataset that holds the addresses.
+            service: Saves the files of this download, such as one with smaller limits;
+                ``None`` means the runner's own service.
 
         Raises:
             ValueError: If the dataset has no column of that name.
@@ -91,6 +101,7 @@ class DownloadRunner(QThread):
                 raise RuntimeError("the thread of the previous download has not ended")
             self._dataset = dataset
             self._column = column
+            self._current = self._service if service is None else service
             self._cancel = CancelFlag()
             self._busy = True
         self.start()
@@ -129,7 +140,7 @@ class DownloadRunner(QThread):
         self._signals.download_completed.emit(result)
 
     def _run_download(self) -> DownloadResult:
-        """Run the dataset, column and flag handed over by ``start_download()``.
+        """Run the dataset, column, service and flag handed over by ``start_download()``.
 
         Raises:
             RuntimeError: If the thread was started without ``start_download()``.
@@ -137,14 +148,16 @@ class DownloadRunner(QThread):
         with self._lock:
             dataset = self._dataset
             column = self._column
+            service = self._current
             cancel = self._cancel
         if dataset is None:
             raise RuntimeError("the thread was started without a dataset; use start_download()")
-        return self._service.run(dataset, column, self._observer, cancel)
+        return service.run(dataset, column, self._observer, cancel)
 
     def _end_download(self) -> None:
-        """Forget the dataset and mark the download as ended, so the next one may start."""
+        """Forget the dataset and the service, and mark the download as ended."""
         with self._lock:
             self._dataset = None
             self._column = ""
+            self._current = self._service
             self._busy = False

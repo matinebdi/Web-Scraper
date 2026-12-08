@@ -15,7 +15,12 @@ from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.errors import BrowserError
 from scrapelab.core.extractors.extractor import Extractor
-from scrapelab.core.limits import MAX_COLUMNS_PER_DATASET, MAX_PAGES, MIN_DELAY_SECONDS
+from scrapelab.core.limits import (
+    MAX_COLUMNS_PER_DATASET,
+    MAX_DATASETS,
+    MAX_PAGES,
+    MIN_DELAY_SECONDS,
+)
 from scrapelab.core.models import (
     DatasetKind,
     Dataset,
@@ -79,6 +84,8 @@ DISGUISED_FORMS: Final[tuple[tuple[str, str, str], ...]] = (
     ("/listing/..\\private\\staff.html", "backslash", "/redirect/backslash"),
 )
 AMBIGUOUS_PATH_REFUSAL: Final[str] = "backslash or an encoded slash"
+MANY_TABLES: Final[int] = 57
+SECOND_PAGE_TABLES: Final[tuple[str, ...]] = ("Extra 1", "Extra 2", "Extra 3", "Table 1", "Table 2")
 
 
 class FakeSourcePlanner(JobPlanner):
@@ -665,6 +672,65 @@ class TestScrapeService:
         assert source.fetched_urls == (first, second)
         assert observer.entries[-1].level is LogLevel.ERROR
 
+    def test_page_with_more_tables_than_a_run_holds_completes(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """A page of 57 tables keeps every list and the first tables that fit, with a warning.
+
+        The run is not failed: it ends ``COMPLETED`` with its normal message, and the
+        observer is given only the datasets that were kept.
+        """
+        url = sample_site.url("/many-tables.html")
+        source = FakePageSource({url: self._tables_page(self._numbered("Table", MANY_TABLES), "")})
+        observer = RecordingObserver()
+        result = self._run_fake(http_session, source, self._auto_job(url), observer)
+        assert result.status is RunStatus.COMPLETED
+        assert result.message.startswith("Done: 1 page scraped")
+        names = [dataset.name for dataset in result.datasets]
+        others = [name for name in names if not name.startswith("Table ")]
+        assert set(others) == {"Links", "Headings", "Metadata"}
+        kept_tables = MAX_DATASETS - len(others)
+        assert len(names) == MAX_DATASETS
+        tables = [name for name in names if name.startswith("Table ")]
+        assert tables == [f"Table {n}" for n in range(1, kept_tables + 1)]
+        warnings = [e.message for e in observer.entries if e.level is LogLevel.WARNING]
+        assert warnings == [
+            f"Page 1 has {MANY_TABLES} tables; the first {kept_tables} are kept and "
+            f"{MANY_TABLES - kept_tables} are left out, because a run holds at most "
+            f"{MAX_DATASETS} tables and lists."
+        ]
+        ((_, shown),) = observer.pages
+        assert [dataset.name for dataset in shown] == names
+
+    def test_later_page_tables_fill_held_names_and_new_ones_are_left_out(
+        self, sample_site: SampleSite, http_session: requests.Session
+    ) -> None:
+        """Across pages a held table keeps receiving rows; a new one past the limit is left out."""
+        first = sample_site.url("/tables-1.html")
+        second = sample_site.url("/tables-2.html")
+        source = FakePageSource(
+            {
+                first: self._tables_page(self._numbered("Table", MANY_TABLES), "tables-2.html"),
+                second: self._tables_page(SECOND_PAGE_TABLES, ""),
+            }
+        )
+        observer = RecordingObserver()
+        job = self._auto_job(first, next_page="a.next")
+        result = self._run_fake(http_session, source, job, observer)
+        assert result.status is RunStatus.COMPLETED
+        assert result.pages_scraped == 2
+        assert len(result.datasets) == MAX_DATASETS
+        names = {dataset.name for dataset in result.datasets}
+        assert not any(name.startswith("Extra") for name in names)
+        table_one = next(d for d in result.datasets if d.name == "Table 1")
+        assert [row[0] for row in table_one.rows] == [first, second]
+        warnings = [e.message for e in observer.entries if e.level is LogLevel.WARNING]
+        assert len(warnings) == 2
+        assert warnings[1] == (
+            "Page 2 has 5 tables; 2 are kept and 3 are left out, because a run holds at "
+            f"most {MAX_DATASETS} tables and lists."
+        )
+
     def test_stop_during_a_slow_download_cancels_promptly(
         self, sample_site: SampleSite, http_session: requests.Session
     ) -> None:
@@ -798,6 +864,22 @@ class TestScrapeService:
         return (
             f'<html><body><table id="wide"><tr>{header}</tr><tr>{cells}</tr></table>'
             f"{link}</body></html>"
+        )
+
+    def _numbered(self, prefix: str, count: int) -> tuple[str, ...]:
+        """``count`` names ``<prefix> 1``, ``<prefix> 2``, and so on."""
+        return tuple(f"{prefix} {number}" for number in range(1, count + 1))
+
+    def _tables_page(self, captions: tuple[str, ...], next_link: str) -> str:
+        """A page with a title, a heading, a link and one small table per caption."""
+        tables = "".join(
+            f"<table><caption>{caption}</caption><tr><td>{caption}</td></tr></table>"
+            for caption in captions
+        )
+        link = f'<a class="next" href="{next_link}">Next</a>' if next_link else ""
+        return (
+            "<html><head><title>Many tables</title></head><body><h1>Tables</h1>"
+            f'<a href="other.html">Other</a>{link}{tables}</body></html>'
         )
 
     def _run(

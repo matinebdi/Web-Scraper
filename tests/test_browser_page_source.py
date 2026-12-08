@@ -40,6 +40,7 @@ from tests.support.fake_driver_factory import FakeDriverFactory
 from tests.support.fake_web_driver import PNG_SIGNATURE, FakeWebDriver
 from tests.support.recording_observer import RecordingObserver
 from tests.support.sample_site import SampleSite
+from tests.support.wandering_web_driver import WanderingWebDriver
 
 START_URL: Final[str] = "http://127.0.0.1:8765/index.html"
 OTHER_SITE_URL: Final[str] = "http://localhost:8765/index.html"
@@ -98,7 +99,7 @@ def scraped(
     """
     observer = RecordingObserver()
     policy = UrlPolicy(sample_site_session.url("/"))
-    recorder = FrameRecorder(observer, (CARD_SELECTOR,))
+    recorder = FrameRecorder(observer, (CARD_SELECTOR,), policy)
     with requests.Session() as session:
         robots = RobotsGate(session, policy, RobotsRuleFinder())
         source = BrowserPageSource(ChromeDriverFactory(), policy, robots, recorder, CancelFlag())
@@ -192,6 +193,23 @@ class TestBrowserPageSourceWithoutChrome:
         assert driver.screenshot_count == 2
         assert driver.page_source_reads == 0
 
+    def test_page_that_leaves_the_site_while_scanned_is_never_pictured_there(
+        self, http_session: requests.Session
+    ) -> None:
+        """A page that moves to another site after loading gets no scan picture, and is refused.
+
+        The loading step reads the address three times (the page source, the recorder,
+        the error-page check); from the fourth read on the browser shows another site.
+        """
+        observer = RecordingObserver()
+        driver = WanderingWebDriver(3, OTHER_SITE_URL)
+        source = self._source(FakeDriverFactory(driver), http_session, observer)
+        with pytest.raises(UrlNotAllowedError, match="localhost"):
+            self._fetch_once(source, START_URL)
+        assert [frame.stage for frame in observer.frames] == [FrameStage.LOADING]
+        assert [frame.page_url for frame in observer.frames] == [START_URL]
+        assert driver.screenshot_count == 1
+
     def test_page_that_never_loads_gives_up_after_the_frame_limit(
         self, http_session: requests.Session
     ) -> None:
@@ -211,8 +229,8 @@ class TestBrowserPageSourceWithoutChrome:
     ) -> None:
         """The clock ends the wait before the frame limit when the steps are slow."""
         driver = FakeWebDriver(ready_state="loading")
-        recorder = FrameRecorder(RecordingObserver(), ())
         policy = UrlPolicy(START_URL)
+        recorder = FrameRecorder(RecordingObserver(), (), policy)
         robots = RobotsGate(http_session, policy, RobotsRuleFinder())
         source = BrowserPageSource(
             FakeDriverFactory(driver),
@@ -339,7 +357,7 @@ class TestBrowserPageSourceWithoutChrome:
         """The wait for a page is positive and at most ``PAGE_LOAD_TIMEOUT_SECONDS``."""
         policy = UrlPolicy(START_URL)
         robots = RobotsGate(http_session, policy, RobotsRuleFinder())
-        recorder = FrameRecorder(RecordingObserver(), ())
+        recorder = FrameRecorder(RecordingObserver(), (), policy)
         with pytest.raises(ValueError, match="load_timeout_seconds"):
             BrowserPageSource(
                 FakeDriverFactory(None), policy, robots, recorder, CancelFlag(), 0.1, seconds
@@ -362,8 +380,8 @@ class TestBrowserPageSourceWithoutChrome:
         cancel: CancelFlag | None = None,
     ) -> BrowserPageSource:
         """Build a page source for ``START_URL`` that waits only briefly between pictures."""
-        recorder = FrameRecorder(observer or RecordingObserver(), (CARD_SELECTOR,))
         policy = UrlPolicy(START_URL)
+        recorder = FrameRecorder(observer or RecordingObserver(), (CARD_SELECTOR,), policy)
         robots = RobotsGate(session, policy, RobotsRuleFinder())
         return BrowserPageSource(
             factory, policy, robots, recorder, cancel or CancelFlag(), interval
@@ -428,7 +446,7 @@ class TestBrowserPageSourceRobots:
         """Build a page source for the sample site around a browser stand-in."""
         policy = UrlPolicy(sample_site.url("/"))
         robots = RobotsGate(session, policy, RobotsRuleFinder())
-        recorder = FrameRecorder(observer, (CARD_SELECTOR,))
+        recorder = FrameRecorder(observer, (CARD_SELECTOR,), policy)
         factory = FakeDriverFactory(driver)
         return BrowserPageSource(
             factory, policy, robots, recorder, CancelFlag(), QUICK_INTERVAL_SECONDS
@@ -560,7 +578,7 @@ class TestBrowserPageSourceFailures:
         """Build a Chrome page source for a run that starts at an address."""
         policy = UrlPolicy(start_url)
         robots = RobotsGate(session, policy, RobotsRuleFinder())
-        recorder = FrameRecorder(observer, (CARD_SELECTOR,))
+        recorder = FrameRecorder(observer, (CARD_SELECTOR,), policy)
         return BrowserPageSource(ChromeDriverFactory(), policy, robots, recorder, cancel)
 
 
@@ -607,7 +625,7 @@ class TestBrowserPageSourceBusyPage:
             cancel = CancelFlag()
             policy = UrlPolicy(site.url("/"))
             robots = RobotsGate(session, policy, RobotsRuleFinder())
-            recorder = FrameRecorder(RecordingObserver(), ("h1",))
+            recorder = FrameRecorder(RecordingObserver(), ("h1",), policy)
             source = BrowserPageSource(FakeDriverFactory(driver), policy, robots, recorder, cancel)
             source.open()
             timer = threading.Timer(stop_after or 0.0, cancel.cancel)

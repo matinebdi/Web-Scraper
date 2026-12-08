@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, Qt, QThread
 from PySide6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
 
+from scrapelab.core.limits import MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_FILES
 from scrapelab.core.models import FILE_COLUMN, Dataset, DatasetKind, DownloadResult, LogEntry
 from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
@@ -38,6 +39,8 @@ LOG_EVENT: Final[str] = "log"
 PROGRESS_EVENT: Final[str] = "progress"
 COMPLETED_EVENT: Final[str] = "completed"
 FAILED_EVENT: Final[str] = "failed"
+SMALL_FILES: Final[int] = 2
+SMALL_BYTES: Final[int] = 1_000
 
 
 class DownloadRecorder(QObject):
@@ -293,6 +296,22 @@ class TestDownloadRunner:
             runner.start_download(IMAGES, "src")
         assert len(recorder.results) == 2
         assert service.calls == [("Images", "src"), ("Images", "src")]
+
+    def test_a_download_runs_on_the_service_it_is_given(
+        self,
+        runner: DownloadRunner,
+        signals: RunSignals,
+        service: FakeDownloadService,
+        qtbot: QtBot,
+    ) -> None:
+        """A service given to one download runs it; the next one is back on the runner's own."""
+        small = service.limited(SMALL_FILES, SMALL_BYTES)
+        with qtbot.waitSignal(signals.download_completed, timeout=RUN_TIMEOUT_MS):
+            runner.start_download(IMAGES, "src", small)
+        with qtbot.waitSignal(signals.download_completed, timeout=RUN_TIMEOUT_MS):
+            runner.start_download(IMAGES, "src")
+        expected = [(SMALL_FILES, SMALL_BYTES), (MAX_DOWNLOAD_FILES, MAX_DOWNLOAD_BYTES)]
+        assert service.limits_used == expected
 
     def test_unknown_column_is_refused_before_starting(
         self, runner: DownloadRunner, service: FakeDownloadService

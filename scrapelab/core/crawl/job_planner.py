@@ -180,5 +180,5 @@ class JobPlanner:
             factory = self._window_driver_factory
         else:
             raise ValueError(f"unknown fetch mode: {job.fetch_mode!r}")
-        recorder = FrameRecorder(observer, self._highlight_selectors(job))
+        recorder = FrameRecorder(observer, self._highlight_selectors(job), policy)
         return BrowserPageSource(factory, policy, robots, recorder, cancel)

@@ -38,7 +38,7 @@ class Extractor(ABC):
         Raises:
             ExtractionError: If the page or a selector cannot be used.
             DataLimitError: If one dataset would hold more than ``MAX_ROWS_PER_DATASET``
-                rows, or the page would give more than ``MAX_DATASETS`` datasets.
+                rows, or the page is past another limit the extractor declares.
         """
 
     def _parse(self, page: FetchedPage) -> Selector:

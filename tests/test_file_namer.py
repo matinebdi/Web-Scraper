@@ -2,7 +2,12 @@ from typing import Final
 
 import pytest
 
-from scrapelab.core.downloads.file_namer import MAX_NAMES, FileNamer
+from scrapelab.core.downloads.file_namer import (
+    CONTENT_TYPE_EXTENSIONS,
+    MAX_NAMES,
+    SAFE_EXTENSIONS,
+    FileNamer,
+)
 from scrapelab.core.limits import FILE_NAME_MAX_CHARS
 from scrapelab.core.models import RESERVED_FILE_NAMES
 
@@ -54,7 +59,64 @@ class TestFileNamer:
         """A hidden-looking name loses its leading dots."""
         namer = FileNamer()
         assert namer.name_for(f"{SITE}/..config.json", "") == "config.json"
-        assert namer.name_for(f"{SITE}/.hidden", "text/plain") == "file.hidden"
+        assert namer.name_for(f"{SITE}/.hidden", "text/plain") == "hidden.txt"
+
+    @pytest.mark.parametrize(
+        ("last_part", "expected"),
+        [
+            ("evil.exe", "evil.exe.bin"),
+            ("shortcut.lnk", "shortcut.lnk.bin"),
+            ("file.url", "file.url.bin"),
+            ("desktop.ini", "desktop.ini.bin"),
+            ("x.scf", "x.scf.bin"),
+            ("x.library-ms", "x.library-ms.bin"),
+            ("run.BAT", "run.BAT.bin"),
+            ("setup.msi", "setup.msi.bin"),
+            ("script.ps1", "script.ps1.bin"),
+            ("page.hta", "page.hta.bin"),
+            ("photo.png%3Aevil.exe", "photo.png_evil.exe.bin"),
+            ("evil.exe.", "evil.exe.bin"),
+            ("CON.exe", "_CON.exe.bin"),
+        ],
+    )
+    def test_extensions_off_the_safe_list_end_in_bin(self, last_part: str, expected: str) -> None:
+        """An extension Windows might run or follow stays in the name as text, before ``.bin``."""
+        assert FileNamer().name_for(f"{SITE}/files/{last_part}", "") == expected
+
+    def test_untrusted_extension_takes_a_safe_one_from_the_content_type(self) -> None:
+        """When the content type names a safe extension, it ends the name instead of ``.bin``."""
+        namer = FileNamer()
+        assert namer.name_for(f"{SITE}/evil.exe", "image/png") == "evil.exe.png"
+        assert namer.name_for(f"{SITE}/desktop.ini", "text/plain; charset=utf-8") == (
+            "desktop.ini.txt"
+        )
+        assert namer.name_for(f"{SITE}/shortcut.lnk", "application/x-msdownload") == (
+            "shortcut.lnk.bin"
+        )
+
+    def test_safe_extensions_are_kept_in_lower_case(self) -> None:
+        """Every extension on the list is kept from the address as it is today."""
+        namer = FileNamer()
+        for extension in sorted(SAFE_EXTENSIONS):
+            name = namer.name_for(f"{SITE}/f/data.{extension.upper()}", "")
+            assert name.endswith(f".{extension}")
+            assert name.count(".") == 1
+
+    def test_every_content_type_extension_is_on_the_safe_list(self) -> None:
+        """The content-type table never gives an extension the allow-list would refuse."""
+        assert set(CONTENT_TYPE_EXTENSIONS.values()) <= SAFE_EXTENSIONS
+
+    def test_hostile_names_differing_in_case_are_still_unique(self) -> None:
+        """``EVIL.EXE`` and ``evil.exe`` would be one file on Windows, so they differ here."""
+        namer = FileNamer()
+        assert namer.name_for(f"{SITE}/evil.exe", "") == "evil.exe.bin"
+        assert namer.name_for(f"{SITE}/x/EVIL.EXE", "") == "EVIL.EXE-2.bin"
+
+    def test_long_hostile_name_is_cut_and_still_ends_in_bin(self) -> None:
+        """The length limit holds, and the safe ending survives the cut."""
+        name = FileNamer().name_for(f"{SITE}/{'x' * 300}.exe", "")
+        assert len(name) <= FILE_NAME_MAX_CHARS
+        assert name.endswith(".bin")
 
     def test_empty_last_part_becomes_file(self) -> None:
         """An address that ends in a slash, or holds only unsafe characters, is named ``file``."""

@@ -13,7 +13,6 @@ from scrapelab.core.extractors.metadata_extractor import METADATA_DATASET_NAME
 from scrapelab.core.extractors.selector_extractor import RECORDS_DATASET_NAME
 from scrapelab.core.limits import (
     MAX_COLUMNS_PER_DATASET,
-    MAX_DATASETS,
     MAX_RESPONSE_BYTES,
     MAX_TABLE_CELLS_PER_PAGE,
     MAX_TABLE_DEPTH,
@@ -82,7 +81,9 @@ class TableExtractor(Extractor):
     ``MAX_TABLES_PER_PAGE`` tables (nested ones included) is refused before any is read;
     reading stops with ``DataLimitError`` once the page's tables have given more than
     ``MAX_TABLE_CELLS_PER_PAGE`` cells, or one table more than ``MAX_ROWS_PER_DATASET``
-    data rows. A table nested more than ``MAX_TABLE_DEPTH`` tables deep is not read: it
+    data rows. Every table with data gives a dataset, also past ``MAX_DATASETS``: which of
+    them a run keeps is decided when the pages are merged (``DatasetMerger``). A table
+    nested more than ``MAX_TABLE_DEPTH`` tables deep is not read: it
     gives no dataset, and a warning naming how many were skipped goes to Python's
     ``logging`` (logger ``scrapelab.core.extractors.table_extractor``).
     """
@@ -99,11 +100,10 @@ class TableExtractor(Extractor):
 
         Raises:
             ExtractionError: If the page cannot be parsed.
-            DataLimitError: If the page has more than ``MAX_TABLES_PER_PAGE`` tables, more
-                than ``MAX_DATASETS`` tables with data, or more than
-                ``MAX_TABLE_CELLS_PER_PAGE`` cells in its tables, or a table has more than
-                ``MAX_ROWS_PER_DATASET`` rows or would give a dataset of more than
-                ``MAX_COLUMNS_PER_DATASET`` columns.
+            DataLimitError: If the page has more than ``MAX_TABLES_PER_PAGE`` tables or
+                more than ``MAX_TABLE_CELLS_PER_PAGE`` cells in its tables, or a table has
+                more than ``MAX_ROWS_PER_DATASET`` rows or would give a dataset of more
+                than ``MAX_COLUMNS_PER_DATASET`` columns.
         """
         document = self._parse(page)
         self._check_table_count(document, page.url)
@@ -120,8 +120,6 @@ class TableExtractor(Extractor):
             header, body, cells_left = self._split_rows(table.root, name, cells_left, page.url)
             if not body:
                 continue
-            if len(datasets) >= MAX_DATASETS:
-                raise DataLimitError(f"{page.url} has more than {MAX_DATASETS} tables")
             unique = self._unique(name, used_names, next_suffixes)
             datasets.append(self._table_dataset(page, unique, header, body))
         if too_deep:

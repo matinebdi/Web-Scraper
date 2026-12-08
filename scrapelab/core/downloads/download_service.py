@@ -13,8 +13,10 @@ from scrapelab.core.crawl.crawl_observer import CrawlObserver
 from scrapelab.core.downloads.download_tally import DownloadTally
 from scrapelab.core.downloads.file_fetcher import FileFetcher
 from scrapelab.core.downloads.file_namer import FileNamer
+from scrapelab.core.downloads.folder_meter import FolderMeter
 from scrapelab.core.errors import (
     DataLimitError,
+    DownloadFullError,
     ExportError,
     FetchError,
     NotAFileError,
@@ -31,6 +33,8 @@ from scrapelab.core.limits import (
     MAX_DELAY_SECONDS,
     MAX_DOWNLOAD_BYTES,
     MAX_DOWNLOAD_FILES,
+    MAX_DOWNLOADS_FOLDER_BYTES,
+    MAX_DOWNLOADS_FOLDER_ENTRIES,
     MAX_FILE_BYTES,
 )
 from scrapelab.core.models import (
@@ -57,6 +61,7 @@ RULE_LINE_SEPARATOR: Final[str] = "; "
 SENTENCE_ENDINGS: Final[tuple[str, ...]] = (".", "!", "?")
 KILOBYTE: Final[int] = 1_000
 MEGABYTE: Final[int] = 1_000_000
+GIGABYTE: Final[int] = 1_000_000_000
 LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
@@ -69,24 +74,31 @@ class DownloadService:
     download's ``CancelFlag``. The column's cells are read in row order; a blank cell is
     ignored and a relative address is read against its row's page address. Each
     different address, as the policy normalises it, is downloaded once however many
-    rows hold it, and at most ``max_files`` of them are tried; the rest are skipped,
-    counted and announced in one log line.
+    rows hold it. The addresses the policy refuses (another site, another scheme...)
+    are all skipped and counted, and announced together in one log line that names
+    the first as an example, so a column of thousands costs one line. Of the others,
+    at most ``max_files`` are tried; the rest are skipped, counted and announced in one
+    log line.
 
+    Before a download makes its folder, ``root`` as a whole is measured with a
+    ``FolderMeter``; when it holds ``max_folder_bytes`` or more, or more than
+    ``max_folder_entries`` files and folders, the download ends at once with an error
+    that names the folder and the limit, and nothing is requested, not even robots.txt.
     Each download gets a new folder under ``root``, named after the dataset and the
     time, such as ``Images_2026-12-08_14-30-05``, with ``-2``, ``-3``... when that name
     is taken; ``ExportFolder`` keeps it inside ``root`` whatever the dataset is called.
     A folder in which nothing was saved is removed again.
 
     For each address in turn: Stop ends the loop; ``CrawlObserver.progress`` reports it;
-    the policy keeps it to the site; robots.txt is asked; after the first requested
-    file the service waits ``delay_seconds``; the fetcher saves it. One log line says
-    what happened to it: saved, with its size; skipped because it is on another site,
-    redirects there, robots.txt refuses it or a redirect it leads to, it is a page,
-    or it is too large; or failed, with the reason in plain words. The loop goes on
+    robots.txt is asked; after the first requested file the service waits
+    ``delay_seconds``; the fetcher saves it. One log line says what happened to it:
+    saved, with its size; skipped because it redirects to another site, robots.txt
+    refuses it or a redirect it leads to, it is a page, or it is larger than
+    ``max_file_bytes``; or failed, with the reason in plain words. The loop goes on
     after each of these. It ends early when the user presses Stop (also during a
-    file, which then leaves nothing behind), when the next file would take the bytes
-    written past ``max_total_bytes``, and when robots.txt cannot be read, in which
-    case nothing more is requested.
+    file, which then leaves nothing behind), when the next file is within
+    ``max_file_bytes`` but would take the bytes written past ``max_total_bytes``, and
+    when robots.txt cannot be read, in which case nothing more is requested.
 
     ``run`` never raises a ``ScraperError``. An error that is not a ``ScraperError`` is
     a programming error: it ends the download with what was saved so far and is
@@ -107,6 +119,8 @@ class DownloadService:
         max_total_bytes: int = MAX_DOWNLOAD_BYTES,
         delay_seconds: float = FILE_DELAY_SECONDS,
         timeout_seconds: float = FILE_TIMEOUT_SECONDS,
+        max_folder_bytes: int = MAX_DOWNLOADS_FOLDER_BYTES,
+        max_folder_entries: int = MAX_DOWNLOADS_FOLDER_ENTRIES,
     ) -> None:
         """Keep the session to download with and the folder to save under.
 
@@ -124,6 +138,10 @@ class DownloadService:
                 ``MAX_DELAY_SECONDS``.
             timeout_seconds: Longest time one file request may take in all, in seconds,
                 more than 0 and at most ``FILE_TIMEOUT_SECONDS``.
+            max_folder_bytes: A download is refused once ``root`` holds this many bytes,
+                from 1 to ``MAX_DOWNLOADS_FOLDER_BYTES``.
+            max_folder_entries: Most files and folders looked at while ``root`` is
+                measured; more counts as full. From 1 to ``MAX_DOWNLOADS_FOLDER_ENTRIES``.
 
         Raises:
             ValueError: If a limit is out of its range or ``root`` cannot be resolved.
@@ -138,6 +156,9 @@ class DownloadService:
             raise ValueError(f"delay_seconds must be between 0 and {MAX_DELAY_SECONDS}")
         if not (math.isfinite(timeout_seconds) and 0 < timeout_seconds <= FILE_TIMEOUT_SECONDS):
             raise ValueError(f"timeout_seconds must be in (0, {FILE_TIMEOUT_SECONDS}]")
+        if not 1 <= max_folder_bytes <= MAX_DOWNLOADS_FOLDER_BYTES:
+            message = f"max_folder_bytes must be between 1 and {MAX_DOWNLOADS_FOLDER_BYTES}"
+            raise ValueError(message)
         self._session: Final[requests.Session] = session
         self._root: Final[Path] = root
         self._folder_rule: Final[ExportFolder] = ExportFolder(root)
@@ -146,11 +167,48 @@ class DownloadService:
         self._max_total_bytes: Final[int] = max_total_bytes
         self._delay_seconds: Final[float] = delay_seconds
         self._timeout_seconds: Final[float] = timeout_seconds
+        self._max_folder_bytes: Final[int] = max_folder_bytes
+        self._meter: Final[FolderMeter] = FolderMeter(max_folder_entries)
 
     @property
     def root(self) -> Path:
         """Folder every download stays inside."""
         return self._root
+
+    def limited(self, max_files: int, max_total_bytes: int) -> "DownloadService":
+        """A service like this one, held to smaller limits on files and bytes.
+
+        The window uses it for the automatic fetch of a run's pictures, which may save
+        less than a download the user asks for.
+
+        Args:
+            max_files: Most different addresses one download of the new service tries,
+                from 1 to this service's own ``max_files``.
+            max_total_bytes: Most bytes one download of the new service may write in all,
+                from 1 to this service's own ``max_total_bytes``.
+
+        Returns:
+            A new service on the same session and root, with these two limits and every
+            other setting of this one.
+
+        Raises:
+            ValueError: If a limit is not within this service's own.
+        """
+        if not 1 <= max_files <= self._max_files:
+            raise ValueError(f"max_files must be between 1 and {self._max_files}")
+        if not 1 <= max_total_bytes <= self._max_total_bytes:
+            raise ValueError(f"max_total_bytes must be between 1 and {self._max_total_bytes}")
+        return DownloadService(
+            self._session,
+            self._root,
+            max_files=max_files,
+            max_file_bytes=self._max_file_bytes,
+            max_total_bytes=max_total_bytes,
+            delay_seconds=self._delay_seconds,
+            timeout_seconds=self._timeout_seconds,
+            max_folder_bytes=self._max_folder_bytes,
+            max_folder_entries=self._meter.max_entries,
+        )
 
     def address_columns(self, dataset: Dataset) -> tuple[str, ...]:
         """Find the columns whose cells are addresses of files to save.
@@ -251,12 +309,19 @@ class DownloadService:
         except UrlNotAllowedError as error:
             return LogLevel.ERROR, self._sentence(f"The download could not start: {error}")
         refusals = self._collect(dataset, position, policy, tally)
-        addresses = tuple(refusals)
-        if not addresses:
+        if not refusals:
             column = dataset.columns[position]
             return LogLevel.WARNING, f"The column {column} holds no address to save."
-        tried = addresses[: self._max_files]
-        self._announce(observer, len(addresses), len(tried), tally)
+        self._log(observer, LogLevel.INFO, f"Found {self._addresses(len(refusals))} to save.")
+        self._skip_refused(observer, refusals, tally)
+        allowed = tuple(address for address, refusal in refusals.items() if not refusal)
+        tried = allowed[: self._max_files]
+        self._skip_beyond(observer, len(allowed), len(tried), tally)
+        if not tried:
+            return self._finished(tally)
+        full = self._full_folder_message()
+        if full:
+            return LogLevel.ERROR, full
         try:
             tally.use_folder(self._new_folder(dataset.name))
         except ExportError as error:
@@ -265,7 +330,7 @@ class DownloadService:
         namer = FileNamer()
         timeout, max_bytes = self._timeout_seconds, self._max_file_bytes
         fetcher = FileFetcher(self._session, policy, robots, namer, cancel, timeout, max_bytes)
-        return self._loop(tried, refusals, robots, fetcher, observer, cancel, tally)
+        return self._loop(tried, robots, fetcher, observer, cancel, tally)
 
     def _collect(
         self, dataset: Dataset, position: int, policy: UrlPolicy, tally: DownloadTally
@@ -298,23 +363,71 @@ class DownloadService:
         except UrlNotAllowedError as error:
             return joined, str(error)
 
-    def _announce(
-        self, observer: CrawlObserver, found: int, tried: int, tally: DownloadTally
+    def _skip_refused(
+        self, observer: CrawlObserver, refusals: dict[str, str], tally: DownloadTally
     ) -> None:
-        """Log how many addresses were found and count the ones beyond ``max_files``."""
-        message = f"Found {self._addresses(found)} to save."
-        self._log(observer, LogLevel.INFO, message)
-        if found > tried:
-            beyond = found - tried
-            tally.skip(beyond)
-            rest = "1 more is" if beyond == 1 else f"{beyond} more are"
-            message = f"Only the first {self._addresses(tried)} are tried; {rest} skipped."
-            self._log(observer, LogLevel.WARNING, message)
+        """Count every address the policy refuses as skipped, and say so in one log line.
+
+        A column can hold many thousands of addresses of other sites, so they are not
+        listed one by one: the line names how many there are and the first as an example.
+        """
+        refused = [(address, refusal) for address, refusal in refusals.items() if refusal]
+        if not refused:
+            return
+        tally.skip(len(refused))
+        address, refusal = refused[0]
+        if len(refused) == 1:
+            text = f"Skipped 1 address that is not on this site: {address} ({refusal})"
+        else:
+            text = (
+                f"Skipped {len(refused)} addresses that are not on this site, such as "
+                f"{address} ({refusal})"
+            )
+        self._log(observer, LogLevel.WARNING, self._sentence(text))
+
+    def _skip_beyond(
+        self, observer: CrawlObserver, allowed: int, tried: int, tally: DownloadTally
+    ) -> None:
+        """Count the addresses on this site beyond ``max_files`` as skipped, in one log line."""
+        if allowed <= tried:
+            return
+        beyond = allowed - tried
+        tally.skip(beyond)
+        rest = "1 more is" if beyond == 1 else f"{beyond} more are"
+        first = self._addresses(tried)
+        message = f"Only the first {first} on this site are tried; {rest} skipped."
+        self._log(observer, LogLevel.WARNING, message)
+
+    def _full_folder_message(self) -> str:
+        """Measure ``root``; the message that ends the download when it is full, or empty.
+
+        Returns:
+            An empty string when ``root`` holds less than ``max_folder_bytes`` in at most
+            ``max_folder_entries`` entries; otherwise the message for the user.
+        """
+        remedy = "Delete the folders you no longer need from it, then try again."
+        try:
+            held = self._meter.measure(self._root)
+        except DataLimitError:
+            entries = self._meter.max_entries
+            return (
+                f"The downloads folder {self._root} is full: it holds more than {entries} "
+                f"files and folders, the most it may hold. {remedy}"
+            )
+        except ExportError as error:
+            text = f"The download could not start: the downloads folder cannot be measured: {error}"
+            return self._sentence(text)
+        if held < self._max_folder_bytes:
+            return ""
+        return (
+            f"The downloads folder {self._root} is full: it holds {self._size(held)}, and a "
+            f"download may start only while it holds less than "
+            f"{self._size(self._max_folder_bytes)}. {remedy}"
+        )
 
     def _loop(
         self,
         addresses: tuple[str, ...],
-        refusals: dict[str, str],
         robots: RobotsGate,
         fetcher: FileFetcher,
         observer: CrawlObserver,
@@ -331,9 +444,8 @@ class DownloadService:
             if cancel.is_cancelled:
                 return self._stopped(tally)
             observer.progress(number, total)
-            refusal = refusals[address]
             try:
-                full = self._attempt(address, refusal, robots, fetcher, observer, cancel, tally)
+                full = self._attempt(address, robots, fetcher, observer, cancel, tally)
             except RunCancelledError:
                 return self._stopped(tally)
             except RobotsUnavailableError as error:
@@ -347,14 +459,13 @@ class DownloadService:
     def _attempt(
         self,
         address: str,
-        refusal: str,
         robots: RobotsGate,
         fetcher: FileFetcher,
         observer: CrawlObserver,
         cancel: CancelFlag,
         tally: DownloadTally,
     ) -> bool:
-        """Put one address to the policy and robots.txt, wait, then save its file.
+        """Put one address the policy accepts to robots.txt, wait, then save its file.
 
         Returns:
             True when the file would take the download past ``max_total_bytes``, which
@@ -365,9 +476,6 @@ class DownloadService:
             RobotsUnavailableError: If robots.txt cannot be read.
             ScraperError: If the policy refuses an address it accepted before.
         """
-        if refusal:
-            self._skip(observer, tally, f"Skipped {address}: it is not on this site ({refusal})")
-            return False
         verdict = robots.check(address)
         if not verdict.allowed:
             rule = self._rule(verdict)
@@ -379,9 +487,9 @@ class DownloadService:
         room = self._max_total_bytes - tally.written_bytes
         try:
             path = fetcher.fetch(address, self._folder_of(tally), room)
+        except DownloadFullError:
+            return True
         except DataLimitError as error:
-            if room < self._max_file_bytes:
-                return True
             self._skip(observer, tally, f"Skipped {address}: it is too large ({error})")
             return False
         except ScraperError as error:
@@ -542,6 +650,8 @@ class DownloadService:
 
     def _size(self, size: int) -> str:
         """A size in bytes in words, such as ``1 byte``, ``512 bytes`` or ``2.5 MB``."""
+        if size >= GIGABYTE:
+            return f"{size / GIGABYTE:.1f} GB"
         if size >= MEGABYTE:
             return f"{size / MEGABYTE:.1f} MB"
         if size >= KILOBYTE:

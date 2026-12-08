@@ -1,13 +1,15 @@
 import os
+import struct
 from pathlib import Path
 from typing import Final
 
 import pytest
-from PySide6.QtCore import QByteArray, QSize
-from PySide6.QtGui import QColor, QImage, QImageWriter
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
+from PySide6.QtGui import QColor, QImage, QImageReader, QImageWriter
 from pytestqt.qtbot import QtBot
 
 from scrapelab.ui.panels.thumbnail_cache import (
+    MAX_FULL_DECODE_PIXELS,
     MAX_PATH_TEXT_CHARS,
     MAX_THUMBNAIL_SOURCE_PIXELS,
     MAX_THUMBNAILS,
@@ -24,14 +26,41 @@ SVG_TEXT: Final[str] = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">'
     '<rect width="40" height="40" fill="red"/></svg>'
 )
-# A PNG header that declares 10 000 x 10 000 pixels; nothing after it is valid.
-HUGE_PNG_HEADER: Final[bytes] = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-    + (10_000).to_bytes(4, "big")
-    + (10_000).to_bytes(4, "big")
-    + b"\x08\x02\x00\x00\x00\x00\x00\x00\x00"
-)
 SUFFIXES: Final[tuple[str, ...]] = ("png", "PNG", "jpg", "JPEG", "bmp", "webp")
+PICTURE_PIXELS: Final[int] = PICTURE_SIZE.width() * PICTURE_SIZE.height()
+# The types Qt decodes in full before scaling, as written by the tests.
+FULL_DECODE_TYPES: Final[tuple[str, ...]] = ("png", "bmp", "webp", "gif")
+# Pictures exactly at the default limits, and one row taller, so just over them.
+FULL_DECODE_SIDE: Final[int] = 2_000
+JPEG_WIDTH: Final[int] = 8_000
+JPEG_HEIGHT: Final[int] = MAX_THUMBNAIL_SOURCE_PIXELS // JPEG_WIDTH
+GREY: Final[int] = 0x80
+FIRST_FRAME: Final[QColor] = QColor("#ff0000")
+SECOND_FRAME: Final[QColor] = QColor("#0000ff")
+ANIMATED_SIZE: Final[QSize] = QSize(8, 6)
+# GIF: a palette of four colours (red, blue, green, white), with 2-bit pixel codes.
+GIF_PALETTE: Final[tuple[QColor, ...]] = (
+    FIRST_FRAME,
+    SECOND_FRAME,
+    QColor("#00ff00"),
+    QColor("#ffffff"),
+)
+GIF_SCREEN_FLAGS: Final[int] = 0xF1
+GIF_MIN_CODE_SIZE: Final[int] = 2
+GIF_CLEAR_CODE: Final[int] = 4
+GIF_END_CODE: Final[int] = 5
+GIF_CODE_BITS: Final[int] = 3
+# A clear code before every two pixel codes keeps every code 3 bits long.
+GIF_PIXELS_PER_CLEAR: Final[int] = 2
+GIF_LOOP_FOREVER: Final[bytes] = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+GIF_FRAME_DELAY: Final[bytes] = b"\x21\xf9\x04\x00\x0a\x00\x00\x00"
+GIF_MAX_BLOCK: Final[int] = 255
+BITS_PER_BYTE: Final[int] = 8
+BYTE_MASK: Final[int] = 0xFF
+WEBP_ANIMATION_FLAG: Final[int] = 0x02
+WEBP_FRAME_MS: Final[int] = 100
+WEBP_HEADER_BYTES: Final[int] = 12
+LOSSLESS_QUALITY: Final[int] = 100
 
 
 class PictureFiles:
@@ -52,6 +81,160 @@ class PictureFiles:
         path.parent.mkdir(parents=True, exist_ok=True)
         image = QImage(size, QImage.Format.Format_RGB32)
         image.fill(QColor("#2E8B57"))
+        writer = QImageWriter(str(path), QByteArray(image_format.encode("ascii")))
+        assert writer.write(image), writer.errorString()
+        return path
+
+
+class GifFiles:
+    """Writes GIF pictures, which Qt cannot write, byte by byte.
+
+    Every pixel is one 3-bit code and a clear code comes before every two of them, so
+    the LZW table never grows: simple to write, valid for every reader.
+    """
+
+    @staticmethod
+    def write(path: Path, size: QSize, frames: tuple[QColor, ...]) -> Path:
+        """Write a GIF of one or more frames, each filled with one palette colour.
+
+        Args:
+            path: Where to write it; its folders are created.
+            size: The picture's size in pixels.
+            frames: The colour of each frame, each one of ``GIF_PALETTE``.
+
+        Returns:
+            The path written.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        palette = b"".join(bytes((c.red(), c.green(), c.blue())) for c in GIF_PALETTE)
+        screen = struct.pack("<HHBBB", size.width(), size.height(), GIF_SCREEN_FLAGS, 0, 0)
+        data = bytearray(b"GIF89a" + screen + palette)
+        if len(frames) > 1:
+            data += GIF_LOOP_FOREVER
+        for colour in frames:
+            data += GIF_FRAME_DELAY
+            data += b"\x2c" + struct.pack("<HHHHB", 0, 0, size.width(), size.height(), 0)
+            data += bytes((GIF_MIN_CODE_SIZE,))
+            pixels = GifFiles._packed(size.width() * size.height(), GIF_PALETTE.index(colour))
+            for start in range(0, len(pixels), GIF_MAX_BLOCK):
+                block = pixels[start : start + GIF_MAX_BLOCK]
+                data += bytes((len(block),)) + block
+            data += b"\x00"
+        path.write_bytes(bytes(data + b"\x3b"))
+        return path
+
+    @staticmethod
+    def _packed(pixel_count: int, colour_code: int) -> bytes:
+        """The LZW codes of one frame of one colour, packed low bit first."""
+        codes: list[int] = []
+        for first in range(0, pixel_count, GIF_PIXELS_PER_CLEAR):
+            codes.append(GIF_CLEAR_CODE)
+            codes.extend([colour_code] * min(GIF_PIXELS_PER_CLEAR, pixel_count - first))
+        codes.append(GIF_END_CODE)
+        packed = bytearray()
+        bits = 0
+        count = 0
+        for code in codes:
+            bits |= code << count
+            count += GIF_CODE_BITS
+            if count >= BITS_PER_BYTE:
+                packed.append(bits & BYTE_MASK)
+                bits >>= BITS_PER_BYTE
+                count -= BITS_PER_BYTE
+        if count:
+            packed.append(bits & BYTE_MASK)
+        return bytes(packed)
+
+
+class AnimatedWebpFiles:
+    """Writes animated WebP pictures, which Qt cannot write, from frames Qt encodes."""
+
+    @staticmethod
+    def write(path: Path, size: QSize, frames: tuple[QColor, ...]) -> Path:
+        """Write an animated WebP whose frames are each filled with one colour.
+
+        Args:
+            path: Where to write it; its folders are created.
+            size: The picture's size in pixels.
+            frames: The colour of each frame.
+
+        Returns:
+            The path written.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        width = AnimatedWebpFiles._u24(size.width() - 1)
+        height = AnimatedWebpFiles._u24(size.height() - 1)
+        flags = bytes((WEBP_ANIMATION_FLAG, 0, 0, 0))
+        body = bytearray(b"WEBP")
+        body += AnimatedWebpFiles._chunk(b"VP8X", flags + width + height)
+        body += AnimatedWebpFiles._chunk(b"ANIM", bytes(4) + struct.pack("<H", 0))
+        for colour in frames:
+            origin = AnimatedWebpFiles._u24(0) * 2
+            timing = AnimatedWebpFiles._u24(WEBP_FRAME_MS) + b"\x00"
+            frame = AnimatedWebpFiles._frame(size, colour)
+            body += AnimatedWebpFiles._chunk(b"ANMF", origin + width + height + timing + frame)
+        path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + bytes(body))
+        return path
+
+    @staticmethod
+    def _frame(size: QSize, colour: QColor) -> bytes:
+        """One frame's image chunk, taken from a single-frame WebP that Qt writes."""
+        image = QImage(size, QImage.Format.Format_RGB32)
+        image.fill(colour)
+        encoded = QByteArray()
+        buffer = QBuffer(encoded)
+        assert buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        writer = QImageWriter(buffer, QByteArray(b"webp"))
+        writer.setQuality(LOSSLESS_QUALITY)
+        assert writer.write(image), writer.errorString()
+        return bytes(encoded.data())[WEBP_HEADER_BYTES:]
+
+    @staticmethod
+    def _chunk(kind: bytes, payload: bytes) -> bytes:
+        """One RIFF chunk, padded to an even length."""
+        padding = b"\x00" * (len(payload) % 2)
+        return kind + struct.pack("<I", len(payload)) + payload + padding
+
+    @staticmethod
+    def _u24(value: int) -> bytes:
+        """A number as three bytes, low byte first."""
+        return value.to_bytes(3, "little")
+
+
+class LimitFiles:
+    """Writes the pictures of each type for the pixel-limit checks."""
+
+    @staticmethod
+    def write(root: Path, picture_type: str, size: QSize = PICTURE_SIZE) -> Path:
+        """Write a complete, valid, filled picture of one type.
+
+        Args:
+            root: The folder it is written into.
+            picture_type: ``png``, ``bmp``, ``webp``, ``gif`` or ``jpg``.
+            size: The picture's size in pixels.
+
+        Returns:
+            The path written.
+        """
+        path = root / f"limit-{size.width()}x{size.height()}.{picture_type}"
+        if picture_type == "gif":
+            return GifFiles.write(path, size, (FIRST_FRAME,))
+        return PictureFiles.write(path, size, picture_type)
+
+    @staticmethod
+    def grey(path: Path, size: QSize, image_format: str) -> Path:
+        """Write a large one-colour grey picture, which compresses to a few kilobytes.
+
+        Args:
+            path: Where to write it.
+            size: The picture's size in pixels.
+            image_format: Qt's name of the file type to write.
+
+        Returns:
+            The path written.
+        """
+        image = QImage(size, QImage.Format.Format_Grayscale8)
+        image.fill(QColor(GREY, GREY, GREY))
         writer = QImageWriter(str(path), QByteArray(image_format.encode("ascii")))
         assert writer.write(image), writer.errorString()
         return path
@@ -218,15 +401,6 @@ class TestThumbnailCacheRefusals:
         assert cache.pixmap_for(str(broken)) is None
         assert cache.pixmap_for(str(empty)) is None
 
-    def test_picture_declaring_too_many_pixels_is_not_decoded(
-        self, cache: ThumbnailCache, root: Path
-    ) -> None:
-        """A PNG that declares 100 million pixels is refused from its size alone."""
-        assert 10_000 * 10_000 > MAX_THUMBNAIL_SOURCE_PIXELS
-        path = root / "huge.png"
-        path.write_bytes(HUGE_PNG_HEADER)
-        assert cache.pixmap_for(str(path)) is None
-
     def test_folder_and_missing_file_give_nothing(self, cache: ThumbnailCache, root: Path) -> None:
         """A folder with a picture's name, the root itself and a missing file give nothing."""
         (root / "folder.png").mkdir()
@@ -256,6 +430,99 @@ class TestThumbnailCacheRefusals:
         for text in ("", overlong):
             assert not cache.may_be_picture(text)
             assert cache.pixmap_for(text) is None
+
+
+class TestThumbnailCachePixelLimits:
+    """Checks that complete, valid pictures are decoded up to their type's limit, never past it."""
+
+    @pytest.mark.parametrize("picture_type", FULL_DECODE_TYPES)
+    def test_full_decode_types_follow_their_own_limit(
+        self, root: Path, qtbot: QtBot, picture_type: str
+    ) -> None:
+        """The same PNG, BMP, WebP or GIF decodes at its limit and not one pixel under it."""
+        path = LimitFiles.write(root, picture_type)
+        at_limit = ThumbnailCache(root, max_full_decode_pixels=PICTURE_PIXELS)
+        under = ThumbnailCache(root, max_full_decode_pixels=PICTURE_PIXELS - 1)
+        assert at_limit.pixmap_for(str(path)) is not None
+        assert under.pixmap_for(str(path)) is None
+
+    @pytest.mark.parametrize("picture_type", FULL_DECODE_TYPES)
+    def test_full_decode_types_ignore_the_jpeg_limit(
+        self, root: Path, qtbot: QtBot, picture_type: str
+    ) -> None:
+        """A lowered JPEG limit leaves the other types alone."""
+        path = LimitFiles.write(root, picture_type)
+        cache = ThumbnailCache(root, max_source_pixels=1)
+        assert cache.pixmap_for(str(path)) is not None
+
+    def test_jpeg_follows_its_own_limit(self, root: Path, qtbot: QtBot) -> None:
+        """The same JPEG decodes at its limit and not under it; the other limit is not its own."""
+        path = LimitFiles.write(root, "jpg")
+        assert ThumbnailCache(root, max_source_pixels=PICTURE_PIXELS).pixmap_for(str(path))
+        assert ThumbnailCache(root, max_source_pixels=PICTURE_PIXELS - 1).pixmap_for(
+            str(path)
+        ) is None
+        assert ThumbnailCache(root, max_full_decode_pixels=1).pixmap_for(str(path)) is not None
+
+    def test_png_at_the_declared_limit_decodes_and_one_row_more_does_not(
+        self, cache: ThumbnailCache, root: Path
+    ) -> None:
+        """With the declared limit, a PNG of exactly that many pixels decodes; one row more not."""
+        assert FULL_DECODE_SIDE * FULL_DECODE_SIDE == MAX_FULL_DECODE_PIXELS
+        at_limit = LimitFiles.grey(root / "at.png", QSize(FULL_DECODE_SIDE, FULL_DECODE_SIDE), "png")
+        over = LimitFiles.grey(root / "over.png", QSize(FULL_DECODE_SIDE, FULL_DECODE_SIDE + 1), "png")
+        assert cache.pixmap_for(str(at_limit)) is not None
+        assert cache.pixmap_for(str(over)) is None
+
+    def test_jpeg_at_the_declared_limit_decodes_and_one_row_more_does_not(
+        self, cache: ThumbnailCache, root: Path
+    ) -> None:
+        """With the declared limit, a JPEG of exactly that many pixels decodes; one row more not."""
+        assert JPEG_WIDTH * JPEG_HEIGHT == MAX_THUMBNAIL_SOURCE_PIXELS
+        at_limit = LimitFiles.grey(root / "at.jpg", QSize(JPEG_WIDTH, JPEG_HEIGHT), "jpeg")
+        over = LimitFiles.grey(root / "over.jpg", QSize(JPEG_WIDTH, JPEG_HEIGHT + 1), "jpeg")
+        assert cache.pixmap_for(str(at_limit)) is not None
+        assert cache.pixmap_for(str(over)) is None
+
+    @pytest.mark.parametrize(
+        ("name", "pixels"),
+        [
+            ("max_source_pixels", MAX_THUMBNAIL_SOURCE_PIXELS + 1),
+            ("max_source_pixels", 0),
+            ("max_full_decode_pixels", MAX_FULL_DECODE_PIXELS + 1),
+            ("max_full_decode_pixels", 0),
+        ],
+    )
+    def test_limits_may_only_be_lowered(
+        self, root: Path, qtbot: QtBot, name: str, pixels: int
+    ) -> None:
+        """A limit above the declared one, or below one pixel, is refused."""
+        with pytest.raises(ValueError, match=name):
+            if name == "max_source_pixels":
+                ThumbnailCache(root, max_source_pixels=pixels)
+            else:
+                ThumbnailCache(root, max_full_decode_pixels=pixels)
+
+
+class TestThumbnailCacheAnimations:
+    """Checks that an animated picture gives the small picture of its first frame."""
+
+    def test_animated_gif_gives_its_first_frame(self, cache: ThumbnailCache, root: Path) -> None:
+        """A two-frame GIF, red then blue, gives a red picture."""
+        path = GifFiles.write(root / "moving.gif", ANIMATED_SIZE, (FIRST_FRAME, SECOND_FRAME))
+        assert QImageReader(str(path), QByteArray(b"gif")).imageCount() == 2
+        picture = cache.pixmap_for(str(path))
+        assert picture is not None
+        assert picture.toImage().pixelColor(0, 0) == FIRST_FRAME
+
+    def test_animated_webp_gives_its_first_frame(self, cache: ThumbnailCache, root: Path) -> None:
+        """A two-frame WebP, red then blue, gives a red picture."""
+        frames = (FIRST_FRAME, SECOND_FRAME)
+        path = AnimatedWebpFiles.write(root / "moving.webp", ANIMATED_SIZE, frames)
+        assert QImageReader(str(path), QByteArray(b"webp")).imageCount() == 2
+        picture = cache.pixmap_for(str(path))
+        assert picture is not None
+        assert picture.toImage().pixelColor(0, 0) == FIRST_FRAME
 
 
 class TestThumbnailCacheTextCheck:

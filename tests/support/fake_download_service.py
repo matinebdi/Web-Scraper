@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QImage
 from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.crawl_observer import CrawlObserver
 from scrapelab.core.downloads.download_service import DownloadService
+from scrapelab.core.limits import MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_FILES
 from scrapelab.core.models import (
     FILE_COLUMN,
     PAGE_URL_COLUMN,
@@ -46,6 +47,11 @@ class FakeDownloadService(DownloadService):
     ``pictures`` is set, each saved address is instead written as a small real PNG under
     ``root``, a different colour each, and its path is the one given.
 
+    ``limited`` gives another fake on the same session and root with smaller limits,
+    which records each request for it. Such a limited fake answers every call of ``run``
+    through the fake it came from, so the settings below are read from, and the calls
+    recorded in, that first fake; ``limits_used`` tells which limits each call ran with.
+
     Attributes:
         hold: Whether ``run`` waits, after its reports, until it is stopped (at most
             ``HOLD_SECONDS``), so a test can look at a download that is going on.
@@ -54,24 +60,68 @@ class FakeDownloadService(DownloadService):
             programming error escaping the real service.
         pictures: Whether ``run`` writes a real PNG for each saved address.
         calls: The dataset name and column of every call of ``run``, in order.
+        limits_used: The most files and the most bytes in all of the service that
+            answered each call of ``run``, in the same order as ``calls``.
+        limit_requests: The most files and the most bytes asked of every call of
+            ``limited``, in order.
+        files_limit: The most files this fake was made with.
+        bytes_limit: The most bytes in all this fake was made with.
         column_questions: How many times ``address_columns`` was asked.
     """
 
-    def __init__(self, session: requests.Session, root: Path) -> None:
+    def __init__(
+        self,
+        session: requests.Session,
+        root: Path,
+        max_files: int = MAX_DOWNLOAD_FILES,
+        max_total_bytes: int = MAX_DOWNLOAD_BYTES,
+        origin: "FakeDownloadService | None" = None,
+    ) -> None:
         """Create a service that has not been asked anything yet.
 
         Args:
             session: Passed on to the real class; never used.
             root: The folder the made-up paths are under; nothing is written there unless
                 ``pictures`` is set.
+            max_files: The most files, checked and kept by the real class.
+            max_total_bytes: The most bytes in all, checked and kept by the real class.
+            origin: The fake ``limited`` was called on, which answers every call of
+                ``run``; ``None`` for a fake made by a test.
+
+        Raises:
+            ValueError: If a limit is out of the real class's range.
         """
-        super().__init__(session, root)
+        super().__init__(session, root, max_files=max_files, max_total_bytes=max_total_bytes)
+        self._given_session: Final[requests.Session] = session
+        self._origin: Final[FakeDownloadService | None] = origin
+        self.files_limit: Final[int] = max_files
+        self.bytes_limit: Final[int] = max_total_bytes
         self.hold: bool = False
         self.saved: int | None = None
         self.failures_left: int = 0
         self.pictures: bool = False
         self.calls: list[tuple[str, str]] = []
+        self.limits_used: list[tuple[int, int]] = []
+        self.limit_requests: list[tuple[int, int]] = []
         self.column_questions: int = 0
+
+    def limited(self, max_files: int, max_total_bytes: int) -> "FakeDownloadService":
+        """Give a fake on the same session and root with smaller limits, as the real one does.
+
+        Args:
+            max_files: The most files of the new fake, at most this fake's.
+            max_total_bytes: The most bytes in all of the new fake, at most this fake's.
+
+        Returns:
+            The new fake, which answers ``run`` through this one.
+
+        Raises:
+            ValueError: If a value is above this fake's own limit or below 1.
+        """
+        if max_files > self.files_limit or max_total_bytes > self.bytes_limit:
+            raise ValueError("a limited service cannot have larger limits than its own")
+        self.limit_requests.append((max_files, max_total_bytes))
+        return FakeDownloadService(self._given_session, self.root, max_files, max_total_bytes, self)
 
     def address_columns(self, dataset: Dataset) -> tuple[str, ...]:
         """Find the columns, other than the page address, holding a web address.
@@ -95,6 +145,9 @@ class FakeDownloadService(DownloadService):
     ) -> DownloadResult:
         """Report the column's addresses as saved and give the dataset with its file column.
 
+        A fake made by ``limited`` hands the call to the fake it came from, with its own
+        limits.
+
         Args:
             dataset: The dataset whose files are wanted.
             column: The column holding the addresses.
@@ -108,7 +161,37 @@ class FakeDownloadService(DownloadService):
             KeyError: While ``failures_left`` is above zero.
             ValueError: If the dataset has no such column.
         """
+        limits = (self.files_limit, self.bytes_limit)
+        if self._origin is not None:
+            return self._origin.answer(dataset, column, observer, cancel, limits)
+        return self.answer(dataset, column, observer, cancel, limits)
+
+    def answer(
+        self,
+        dataset: Dataset,
+        column: str,
+        observer: CrawlObserver,
+        cancel: CancelFlag,
+        limits: tuple[int, int],
+    ) -> DownloadResult:
+        """Answer one call of ``run``, of this fake or of one ``limited`` made from it.
+
+        Args:
+            dataset: The dataset whose files are wanted.
+            column: The column holding the addresses.
+            observer: Given one progress call and one log line per address.
+            cancel: Ends the wait when ``hold`` is set; the result says it was stopped.
+            limits: The most files and the most bytes of the fake that was called.
+
+        Returns:
+            The prepared result.
+
+        Raises:
+            KeyError: While ``failures_left`` is above zero.
+            ValueError: If the dataset has no such column.
+        """
         self.calls.append((dataset.name, column))
+        self.limits_used.append(limits)
         if self.failures_left > 0:
             self.failures_left -= 1
             raise KeyError(DOWNLOAD_BUG_TEXT)

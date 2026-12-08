@@ -1,9 +1,10 @@
 import ntpath
+import re
 from typing import Final
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, QPersistentModelIndex, Qt
 
-from scrapelab.core.models import Dataset
+from scrapelab.core.models import FILE_COLUMN, Dataset
 from scrapelab.ui.panels.thumbnail_cache import ThumbnailCache
 
 ModelIndex = QModelIndex | QPersistentModelIndex
@@ -15,6 +16,10 @@ ALIGNMENT_ROLE: Final[int] = int(Qt.ItemDataRole.TextAlignmentRole)
 TEXT_ROLES: Final[frozenset[int]] = frozenset({DISPLAY_ROLE, TOOLTIP_ROLE})
 CELL_ROLES: Final[frozenset[int]] = frozenset({DISPLAY_ROLE, TOOLTIP_ROLE, DECORATION_ROLE})
 HEADER_ALIGNMENT: Final[int] = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+# The names a download gives the column it adds: "file", or "file_2", "file_3"...
+FILE_COLUMN_NAME: Final[re.Pattern[str]] = re.compile(rf"{re.escape(FILE_COLUMN)}(?:_[0-9]+)?")
+# Non-empty cells of such a column looked at to decide whether it holds saved pictures.
+MAX_PICTURE_SAMPLE_CELLS: Final[int] = 20
 
 
 class DatasetTableModel(QAbstractTableModel):
@@ -29,8 +34,12 @@ class DatasetTableModel(QAbstractTableModel):
     gives the small picture from the cache (``None`` when the file cannot be read as
     one), the display role the file's name, and the tooltip role the whole path. Which
     columns can hold such cells is decided once per dataset, in ``set_dataset``, so the
-    disk is never touched for a cell of any other column. The dataset itself is never
-    changed, so an export keeps the full path.
+    disk is never touched for a cell of any other column. Only a column a download added
+    can hold saved files, so only a column named ``file`` or ``file_<number>`` is looked
+    at, and only its first ``MAX_PICTURE_SAMPLE_CELLS`` non-empty cells: it is a picture
+    column when one of them has the form of a saved picture's path. Every other cell is
+    never read there, however large the dataset. The dataset itself is never changed, so
+    an export keeps the full path.
     """
 
     def __init__(self, thumbnails: ThumbnailCache, parent: QObject | None = None) -> None:
@@ -50,6 +59,9 @@ class DatasetTableModel(QAbstractTableModel):
     def set_dataset(self, dataset: Dataset) -> None:
         """Replace what the table shows, and find the columns that hold saved pictures.
 
+        Only the columns named like the one a download adds are looked at, each through
+        at most ``MAX_PICTURE_SAMPLE_CELLS`` of its first non-empty cells.
+
         Args:
             dataset: The dataset to show; its rows already match its columns.
         """
@@ -57,9 +69,9 @@ class DatasetTableModel(QAbstractTableModel):
         self._columns = dataset.columns
         self._rows = dataset.rows
         self._picture_columns = tuple(
-            column
-            for column in range(len(dataset.columns))
-            if any(self._thumbnails.may_be_picture(row[column]) for row in dataset.rows)
+            position
+            for position, name in enumerate(dataset.columns)
+            if FILE_COLUMN_NAME.fullmatch(name) and self._holds_pictures(dataset, position)
         )
         self.endResetModel()
 
@@ -67,8 +79,10 @@ class DatasetTableModel(QAbstractTableModel):
         """Give the columns that are shown as pictures, so the view can give them room.
 
         Returns:
-            The positions, in the dataset's order, of the columns in which at least one
-            cell has the form of a saved picture's path; empty when there is none.
+            The positions, in the dataset's order, of the columns named ``file`` or
+            ``file_<number>`` in which one of the first ``MAX_PICTURE_SAMPLE_CELLS``
+            non-empty cells has the form of a saved picture's path; empty when there is
+            none.
         """
         return self._picture_columns
 
@@ -140,6 +154,24 @@ class DatasetTableModel(QAbstractTableModel):
         if orientation == Qt.Orientation.Horizontal:
             return self._columns[section] if 0 <= section < len(self._columns) else None
         return str(section + 1) if 0 <= section < len(self._rows) else None
+
+    def _holds_pictures(self, dataset: Dataset, position: int) -> bool:
+        """Whether one of a column's first non-empty cells has the form of a saved picture's path.
+
+        At most ``MAX_PICTURE_SAMPLE_CELLS`` non-empty cells are looked at; the walk over
+        the rows is bounded by the dataset's own row limit.
+        """
+        sampled = 0
+        for row in dataset.rows:
+            text = row[position]
+            if not text:
+                continue
+            if self._thumbnails.may_be_picture(text):
+                return True
+            sampled += 1
+            if sampled >= MAX_PICTURE_SAMPLE_CELLS:
+                return False
+        return False
 
     def _picture_data(self, path_text: str, role: int) -> object:
         """The small picture, the file's name or the whole path of a saved picture's cell."""
