@@ -58,9 +58,12 @@ class TestPreviewPanelPictures:
     """Checks the newest picture, its labels and the strip of earlier pages."""
 
     def test_hint_is_shown_before_any_picture(self, preview: PreviewPanel) -> None:
-        """Before the first frame the panel explains that pictures need Chrome."""
+        """Before the first frame the panel says pictures need Chrome, and where to choose it."""
         picture = self._label(preview, "previewPicture")
         assert "loaded with Chrome" in picture.text()
+        assert "“How to load pages”" in picture.text()
+        assert "“Chrome, shown here”" in picture.text()
+        assert "Load pages with Chrome" not in picture.text()
         assert picture.pixmap().isNull()
         assert not self._label(preview, "previewLive").isVisibleTo(preview)
         assert self._visible_captions(preview) == []

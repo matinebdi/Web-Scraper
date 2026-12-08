@@ -5,16 +5,23 @@ from typing import Final
 import pytest
 import requests
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QLabel,
+    QPushButton,
+    QTableView,
+)
 from pytestqt.qtbot import QtBot
 
 from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.exporters.csv_exporter import CsvExporter
 from scrapelab.core.exporters.export_service import ExportService
-from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, RunStatus
+from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, FetchMode, RunStatus
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.job_codec import JobCodec
 from scrapelab.core.storage.recipe_store import RecipeStore
@@ -23,11 +30,12 @@ from scrapelab.ui.app.main_window import MainWindow
 from scrapelab.ui.app.theme import Theme
 from scrapelab.ui.app.theme_manager import COLOURS
 from scrapelab.ui.app.workspace_controller import WorkspaceController
+from scrapelab.ui.panels.dataset_table_model import DECORATION_ROLE, DatasetTableModel
 from scrapelab.ui.panels.log_panel import LogPanel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
 from scrapelab.ui.panels.results_panel import ResultsPanel
 from scrapelab.ui.panels.run_status_bar import RunStatusBar
-from scrapelab.ui.panels.setup_panel import NO_ADDRESS_MESSAGE, SetupPanel
+from scrapelab.ui.panels.setup_panel import FETCH_CHOICES, NO_ADDRESS_MESSAGE, SetupPanel
 from scrapelab.ui.panels.url_bar import UrlBar
 from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
@@ -107,6 +115,37 @@ class BuiltApp:
         assert isinstance(found, QPushButton), "the setup panel has a Run button"
         return found
 
+    def choose_fetch_mode(self, mode: FetchMode) -> None:
+        """Pick how pages are loaded in the setup panel's list, as a user would.
+
+        Args:
+            mode: The way of loading pages to pick.
+        """
+        combo = self.window.findChild(QComboBox, "fetchModeCombo")
+        assert isinstance(combo, QComboBox), "the setup panel has a list of ways to load pages"
+        modes = [choice[0] for choice in FETCH_CHOICES]
+        combo.setCurrentIndex(modes.index(mode))
+
+    def show_pictures(self, shown: bool) -> None:
+        """Tick or untick "Show the pictures" in the setup panel.
+
+        Args:
+            shown: Whether the pictures of a run's Images table are fetched.
+        """
+        check = self.window.findChild(QCheckBox, "picturesCheck")
+        assert isinstance(check, QCheckBox), "the setup panel has a pictures tickbox"
+        check.setChecked(shown)
+
+    def status_word(self) -> str:
+        """Read the status bar's word.
+
+        Returns:
+            The word, such as "Finished".
+        """
+        word = self.window.findChild(QLabel, "statusWord")
+        assert isinstance(word, QLabel), "the status bar has a word"
+        return word.text()
+
     def is_idle(self) -> bool:
         """Tell whether no run is going and Run is enabled.
 
@@ -138,7 +177,7 @@ def built(qapp: QApplication, qtbot: QtBot, tmp_path: Path) -> Iterator[BuiltApp
     with requests.Session() as session:
         downloads = FakeDownloadService(session, tmp_path / "downloads")
         app = DesktopApp(
-            ScrapeService(JobPlanner(session, FakeDriverFactory(None))),
+            ScrapeService(JobPlanner(session, FakeDriverFactory(None), FakeDriverFactory(None))),
             ExportService(tmp_path / "exports", {ExportFormat.CSV: CsvExporter()}),
             RecipeStore(tmp_path / "recipes", JobCodec()),
             history,
@@ -203,6 +242,8 @@ class TestDesktopApp:
         url_bar = built.window.findChild(UrlBar)
         assert isinstance(url_bar, UrlBar)
         url_bar.set_url(sample_site.url("/index.html"))
+        built.choose_fetch_mode(FetchMode.HTTP)
+        built.show_pictures(False)
         analyse = built.window.findChild(QPushButton, "analyseButton")
         assert isinstance(analyse, QPushButton)
         QTest.mouseClick(analyse, Qt.MouseButton.LeftButton)
@@ -211,10 +252,33 @@ class TestDesktopApp:
         results = built.window.findChild(ResultsPanel)
         assert isinstance(results, ResultsPanel)
         assert results.datasets()
-        word = built.window.findChild(QLabel, "statusWord")
-        assert isinstance(word, QLabel)
-        assert word.text() == "Finished"
+        assert built.status_word() == "Finished"
         assert [record.status for record in built.history.records()] == [RunStatus.COMPLETED]
+        assert built.downloads.calls == []
+
+    def test_pictures_are_read_from_the_download_folder(
+        self, built: BuiltApp, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """With "Show the pictures" on, the saved pictures appear in the Images table."""
+        built.downloads.pictures = True
+        built.choose_fetch_mode(FetchMode.HTTP)
+        built.controller.analyse(sample_site.url("/index.html"))
+        qtbot.waitUntil(built.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert built.downloads.calls == [("Images", "src")]
+        assert built.status_word() == "Files saved"
+        results = built.window.findChild(ResultsPanel)
+        assert isinstance(results, ResultsPanel)
+        shown = results.current_dataset()
+        assert shown is not None and shown.name == "Images"
+        tables = built.window.findChildren(QTableView, "datasetTable")
+        visible = [table for table in tables if table.isVisibleTo(built.window)]
+        assert len(visible) == 1
+        model = visible[0].model()
+        assert isinstance(model, DatasetTableModel)
+        column = len(shown.columns) - 1
+        assert model.picture_columns() == (column,)
+        picture = model.data(model.index(0, column), DECORATION_ROLE)
+        assert isinstance(picture, QPixmap) and not picture.isNull()
 
     def test_save_files_runs_through_the_download_runner(
         self, built: BuiltApp, qtbot: QtBot
@@ -231,7 +295,5 @@ class TestDesktopApp:
         qtbot.waitUntil(built.is_idle, timeout=RUN_TIMEOUT_MS)
         assert built.downloads.calls == [("Images", "src")]
         assert results.datasets()[0].columns[-1] == "file"
-        word = built.window.findChild(QLabel, "statusWord")
-        assert isinstance(word, QLabel)
-        assert word.text() == "Files saved"
+        assert built.status_word() == "Files saved"
         assert built.history.records() == ()

@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Final
 
 import requests
+from PySide6.QtGui import QColor, QImage
 
 from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.crawl_observer import CrawlObserver
@@ -25,6 +26,13 @@ SAVED_MESSAGE: Final[str] = "Saved {saved} of {count} files to {folder}."
 STOPPED_MESSAGE: Final[str] = "Stopped after saving {saved} of {count} files to {folder}."
 NONE_SAVED_MESSAGE: Final[str] = "None of the {count} files could be saved."
 SECOND_FILE_COLUMN: Final[str] = f"{FILE_COLUMN}_2"
+PICTURE_NAME: Final[str] = "picture-{number}.png"
+PICTURE_WIDTH: Final[int] = 120
+PICTURE_HEIGHT: Final[int] = 80
+PICTURE_HUE_STEP: Final[int] = 47
+MAX_HUE: Final[int] = 360
+PICTURE_SATURATION: Final[int] = 160
+PICTURE_VALUE: Final[int] = 200
 
 
 class FakeDownloadService(DownloadService):
@@ -34,7 +42,9 @@ class FakeDownloadService(DownloadService):
     than the page address with at least one http or https cell. ``run`` reports one
     progress call and one log line for each different address of the column, then, when
     ``hold`` is set, waits for the cancel flag, and returns a result whose dataset has
-    the ``file`` column, with a made-up path under ``root`` for each saved address.
+    the ``file`` column, with a made-up path under ``root`` for each saved address. When
+    ``pictures`` is set, each saved address is instead written as a small real PNG under
+    ``root``, a different colour each, and its path is the one given.
 
     Attributes:
         hold: Whether ``run`` waits, after its reports, until it is stopped (at most
@@ -42,6 +52,7 @@ class FakeDownloadService(DownloadService):
         saved: How many files the result says were saved; ``None`` means every address.
         failures_left: How many of the next calls of ``run`` raise a ``KeyError``, like a
             programming error escaping the real service.
+        pictures: Whether ``run`` writes a real PNG for each saved address.
         calls: The dataset name and column of every call of ``run``, in order.
         column_questions: How many times ``address_columns`` was asked.
     """
@@ -51,12 +62,14 @@ class FakeDownloadService(DownloadService):
 
         Args:
             session: Passed on to the real class; never used.
-            root: The folder the made-up paths are under; nothing is written there.
+            root: The folder the made-up paths are under; nothing is written there unless
+                ``pictures`` is set.
         """
         super().__init__(session, root)
         self.hold: bool = False
         self.saved: int | None = None
         self.failures_left: int = 0
+        self.pictures: bool = False
         self.calls: list[tuple[str, str]] = []
         self.column_questions: int = 0
 
@@ -116,7 +129,7 @@ class FakeDownloadService(DownloadService):
         folder = self.root / FOLDER_NAME
         saved = len(addresses) if self.saved is None else self.saved
         paths = {
-            address: str(folder / f"file-{number}.bin")
+            address: self._file(folder, number)
             for number, address in enumerate(addresses[:saved], start=1)
         }
         name = FILE_COLUMN if FILE_COLUMN not in dataset.columns else SECOND_FILE_COLUMN
@@ -130,6 +143,19 @@ class FakeDownloadService(DownloadService):
         else:
             message = SAVED_MESSAGE.format(saved=saved, count=count, folder=folder)
         return DownloadResult(with_files, folder, saved, 0, count - saved, cancelled, message)
+
+    def _file(self, folder: Path, number: int) -> str:
+        """The path given for one saved address: a made-up one, or a real PNG when ``pictures``."""
+        if not self.pictures:
+            return str(folder / f"file-{number}.bin")
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / PICTURE_NAME.format(number=number)
+        image = QImage(PICTURE_WIDTH, PICTURE_HEIGHT, QImage.Format.Format_RGB32)
+        hue = (number * PICTURE_HUE_STEP) % MAX_HUE
+        image.fill(QColor.fromHsv(hue, PICTURE_SATURATION, PICTURE_VALUE))
+        if not image.save(str(path)):
+            raise OSError(f"the test picture {path} could not be written")
+        return str(path)
 
     @staticmethod
     def _now() -> datetime:

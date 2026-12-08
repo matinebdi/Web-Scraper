@@ -28,11 +28,12 @@ HTML_TEXT: Final[str] = "HTML"
 LIVE_TEXT: Final[str] = "●  Live"
 HINT_TEXT: Final[str] = (
     "Pictures appear here when pages are loaded with Chrome.\n"
-    "Tick “Load pages with Chrome” before you run."
+    "Under “How to load pages” on the left, choose “Chrome, shown here” or "
+    "“Chrome, in its own window”, then press Analyse or Run."
 )
 STRIP_TITLE: Final[str] = "Pages so far"
 STRIP_NOTE: Final[str] = (
-    "Live picture of the hidden Chrome, about 3 a second. Shown here only, never saved."
+    "Live picture of Chrome, about 3 a second. Shown here only, never saved."
 )
 HTML_PLACEHOLDER: Final[str] = "The HTML of each downloaded page appears here, as plain text."
 STAGE_WORDS: Final[Mapping[FrameStage, str]] = MappingProxyType(

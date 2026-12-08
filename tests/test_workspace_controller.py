@@ -8,16 +8,19 @@ from typing import Final
 import pytest
 import requests
 from PySide6.QtCore import QCoreApplication, QDeadlineTimer, QEvent, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPalette
+from PySide6.QtGui import QColor, QFont, QImage, QPalette, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QStackedWidget,
     QTabBar,
+    QTableView,
     QWidget,
 )
 from pytestqt.qtbot import QtBot
@@ -54,6 +57,7 @@ from scrapelab.ui.app.main_window import NO_RECIPE_TEXT, MainWindow
 from scrapelab.ui.app.theme import Theme
 from scrapelab.ui.app.theme_manager import ThemeManager
 from scrapelab.ui.app.workspace_controller import (
+    CHROME_REMEDY,
     DOWNLOAD_IN_PROGRESS_MESSAGE,
     DOWNLOAD_SEPARATOR_TEXT,
     DOWNLOAD_STOP_MESSAGE,
@@ -62,6 +66,7 @@ from scrapelab.ui.app.workspace_controller import (
     NO_TABLE_MESSAGE,
     RUN_BEFORE_DOWNLOAD_MESSAGE,
     NOTHING_TO_EXPORT_TITLE,
+    PICTURES_MESSAGE,
     RUN_IN_PROGRESS_MESSAGE,
     SAVE_FAILED_TITLE,
     SEPARATOR_TEXT,
@@ -71,12 +76,19 @@ from scrapelab.ui.app.workspace_controller import (
     WorkspaceController,
 )
 from scrapelab.ui.dialogs.user_dialogs import UserDialogs
+from scrapelab.ui.panels.dataset_table_model import DECORATION_ROLE, DatasetTableModel
 from scrapelab.ui.panels.log_panel import LogPanel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
 from scrapelab.ui.panels.results_panel import PREVIEW_TAB_TEXT, REFUSED_TAB_TEXT, ResultsPanel
 from scrapelab.ui.panels.run_status_bar import STARTING_TEXT, STATUS_WORDS, RunStatusBar
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
-from scrapelab.ui.panels.setup_panel import NO_ADDRESS_MESSAGE, NO_ITEM_MESSAGE, SetupPanel
+from scrapelab.ui.panels.setup_panel import (
+    FETCH_CHOICES,
+    NO_ADDRESS_MESSAGE,
+    NO_ITEM_MESSAGE,
+    SetupPanel,
+)
+from scrapelab.ui.panels.thumbnail_cache import ThumbnailCache
 from scrapelab.ui.panels.url_bar import ALLOWED_TEXT, BLOCKED_TEXT, UrlBar
 from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
@@ -219,6 +231,33 @@ class WaitWatchingRunner(ScrapeRunner):
         return super().wait(deadline)
 
 
+class DriverFactories:
+    """The two browser factories of a workspace's planner, kept apart for the checks.
+
+    Both fail like a machine without Chrome, and count how often they were asked.
+
+    Attributes:
+        hidden: Starts the hidden browser, for "Chrome, shown here".
+        window: Starts the browser in its own window, for "Chrome, in its own window".
+    """
+
+    def __init__(self) -> None:
+        """Create two factories that have not been asked yet."""
+        self.hidden = FakeDriverFactory(None)
+        self.window = FakeDriverFactory(None)
+
+    def planner(self, session: requests.Session) -> JobPlanner:
+        """Make a planner that starts browsers with these two factories.
+
+        Args:
+            session: The session the planner downloads with.
+
+        Returns:
+            The planner.
+        """
+        return JobPlanner(session, self.hidden, self.window)
+
+
 class FakeUserDialogs(UserDialogs):
     """Answers the controller's questions at once with prepared answers, and records them.
 
@@ -350,6 +389,10 @@ class Workspace:
     ) -> None:
         """Build everything around one service, with every file under one folder.
 
+        Pages load over plain HTTP and "Show the pictures" is off, so a test that is
+        not about them sees only what it asks for; ``choose_fetch_mode`` and
+        ``show_pictures`` change that.
+
         Args:
             service: Runs the jobs.
             downloads: Pretends to save the files of a dataset.
@@ -359,7 +402,7 @@ class Workspace:
         self.url_bar = UrlBar()
         self.setup = SetupPanel(SelectorFieldsEditor())
         self.preview = PreviewPanel()
-        self.results = ResultsPanel(self.preview)
+        self.results = ResultsPanel(self.preview, ThumbnailCache(downloads.root))
         self.log = LogPanel()
         self.status = RunStatusBar()
         self.window = MainWindow(self.url_bar, self.setup, self.results, self.log, self.status)
@@ -399,6 +442,29 @@ class Workspace:
             self.theme,
             self.window,
         )
+        self.choose_fetch_mode(FetchMode.HTTP)
+        self.show_pictures(False)
+
+    def choose_fetch_mode(self, mode: FetchMode) -> None:
+        """Choose how pages load under "How to load pages", as the user would.
+
+        Args:
+            mode: The way to load pages.
+        """
+        combo = self.window.findChild(QComboBox, "fetchModeCombo")
+        assert isinstance(combo, QComboBox), "the setup panel has the loading choice"
+        modes = [choice[0] for choice in FETCH_CHOICES]
+        combo.setCurrentIndex(modes.index(mode))
+
+    def show_pictures(self, shown: bool) -> None:
+        """Tick or untick "Show the pictures", as the user would.
+
+        Args:
+            shown: Whether the pictures a run finds are fetched.
+        """
+        box = self.window.findChild(QCheckBox, "picturesCheck")
+        assert isinstance(box, QCheckBox), "the setup panel has the pictures tick"
+        box.setChecked(shown)
 
     def _new_runner(self, service: ScrapeService) -> ScrapeRunner:
         """Make the runner; a subclass may return a watching one.
@@ -640,8 +706,22 @@ def app_look(qapp: QApplication) -> Iterator[QApplication]:
 
 
 @pytest.fixture
+def factories() -> DriverFactories:
+    """Hand a test the two browser factories its workspace's planner uses.
+
+    Returns:
+        Two factories that fail like a machine without Chrome.
+    """
+    return DriverFactories()
+
+
+@pytest.fixture
 def workspace(
-    http_session: requests.Session, tmp_path: Path, app_look: QApplication, qtbot: QtBot
+    http_session: requests.Session,
+    tmp_path: Path,
+    app_look: QApplication,
+    qtbot: QtBot,
+    factories: DriverFactories,
 ) -> Iterator[Workspace]:
     """Hand a test a wired workspace with a real service, and tear it all down afterwards.
 
@@ -650,11 +730,12 @@ def workspace(
         tmp_path: The test's own folder for exports, recipes and history.
         app_look: The application, whose look is restored afterwards.
         qtbot: pytest-qt's helper; asking for it makes sure the application exists.
+        factories: The browser factories of the planner.
 
     Yields:
         The workspace, idle.
     """
-    service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
+    service = ScrapeService(factories.planner(http_session))
     downloads = FakeDownloadService(http_session, tmp_path / "downloads")
     built = Workspace(service, downloads, tmp_path, app_look)
     yield built
@@ -676,7 +757,7 @@ def failing_workspace(
     Yields:
         The workspace, idle.
     """
-    service = FailsOnceService(JobPlanner(http_session, FakeDriverFactory(None)))
+    service = FailsOnceService(DriverFactories().planner(http_session))
     downloads = FakeDownloadService(http_session, tmp_path / "downloads")
     built = Workspace(service, downloads, tmp_path, app_look)
     yield built
@@ -698,7 +779,7 @@ def watched_workspace(
     Yields:
         The workspace, idle.
     """
-    service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
+    service = ScrapeService(DriverFactories().planner(http_session))
     downloads = FakeDownloadService(http_session, tmp_path / "downloads")
     built = WatchedWorkspace(service, downloads, tmp_path, app_look)
     yield built
@@ -1551,3 +1632,199 @@ class TestSaveFiles:
         assert workspace.window.close()
         assert not workspace.download_runner.isRunning()
         assert time.monotonic() - started < PROMPT_STOP_SECONDS
+
+
+class TestRunInView:
+    """What comes into view as a run starts and ends, and how a Chrome failure is told."""
+
+    def test_chrome_run_shows_the_preview_and_names_the_remedy(
+        self, workspace: Workspace, sample_site: SampleSite, factories: DriverFactories, qtbot: QtBot
+    ) -> None:
+        """"Chrome, shown here" brings Live preview into view; without Chrome the fix is named."""
+        workspace.choose_fetch_mode(FetchMode.BROWSER)
+        workspace.show_pictures(True)
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        assert workspace.shown_page() is workspace.preview
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert factories.hidden.create_count == 1
+        assert factories.window.create_count == 0
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.FAILED]
+        assert workspace.note().endswith(CHROME_REMEDY)
+        lines = workspace.log_text().splitlines()
+        assert "Chrome" in lines[-2] and lines[-1].endswith(CHROME_REMEDY)
+        assert "WARNING" in lines[-1]
+        assert [record.status for record in workspace.history.records()] == [RunStatus.FAILED]
+        assert workspace.downloads.calls == []
+
+    def test_chrome_in_its_own_window_reaches_the_window_factory(
+        self, workspace: Workspace, sample_site: SampleSite, factories: DriverFactories, qtbot: QtBot
+    ) -> None:
+        """Analyse with "Chrome, in its own window" asks the window factory for the browser."""
+        workspace.choose_fetch_mode(FetchMode.BROWSER_WINDOW)
+        workspace.url_bar.set_url(sample_site.url(HOME_PATH))
+        workspace.click("analyseButton")
+        assert workspace.shown_page() is workspace.preview
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert (factories.window.create_count, factories.hidden.create_count) == (1, 0)
+        assert CHROME_REMEDY in workspace.note()
+
+    def test_plain_http_failure_names_no_chrome_remedy(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A page that cannot be fetched over HTTP is not blamed on Chrome."""
+        workspace.controller.analyse(sample_site.url("/missing-page.html"))
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.FAILED]
+        assert CHROME_REMEDY not in workspace.note()
+        assert CHROME_REMEDY not in workspace.log_text()
+
+    def test_plain_http_run_leaves_the_tab_in_view_alone_at_the_start(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """"Fast, no browser" shows no pictures, so the preview is not brought into view."""
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        assert workspace.shown_page() is not workspace.preview
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+
+    def test_run_ending_with_data_shows_the_first_table(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Watching the preview when a run ends with data brings its first table into view."""
+        workspace.select_tab(0)
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        shown = workspace.results.current_dataset()
+        assert shown is not None
+        assert shown == workspace.results.datasets()[0]
+
+    def test_table_in_view_stays_in_view(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A user looking at another table when the run ends keeps looking at it."""
+        url = sample_site.url(HOME_PATH)
+        workspace.controller.analyse(url)
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        names = [dataset.name for dataset in workspace.results.datasets()]
+        workspace.select_tab(1 + names.index("Headings"))
+        workspace.controller.analyse(url)
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        workspace.select_tab(1 + names.index("Headings"))
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        shown = workspace.results.current_dataset()
+        assert shown is not None and shown.name == "Headings"
+
+
+class TestPicturesAfterARun:
+    """The pictures of a good run's Images table are fetched by themselves, and only then."""
+
+    def test_good_run_fetches_and_shows_the_pictures(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """After Analyse the Images table's ``src`` files are saved and shown as pictures."""
+        workspace.show_pictures(True)
+        workspace.downloads.pictures = True
+        workspace.select_tab(0)
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.downloads.calls == [("Images", "src")]
+        shown = workspace.results.current_dataset()
+        assert shown is not None and shown.name == "Images"
+        assert shown.columns[-1] == "file"
+        assert workspace.status_word() == "Files saved"
+        tables = workspace.window.findChildren(QTableView, "datasetTable")
+        visible = [table for table in tables if table.isVisibleTo(workspace.window)]
+        assert len(visible) == 1
+        model = visible[0].model()
+        assert isinstance(model, DatasetTableModel)
+        assert model.picture_columns() == (len(shown.columns) - 1,)
+        picture = model.data(model.index(0, len(shown.columns) - 1), DECORATION_ROLE)
+        assert isinstance(picture, QPixmap) and not picture.isNull()
+        assert [record.status for record in workspace.history.records()] == [RunStatus.COMPLETED]
+
+    def test_run_summary_then_the_pictures_line_in_the_log(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """The run's own last line stays, then the separator, then "Fetching the pictures"."""
+        workspace.show_pictures(True)
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        lines = workspace.log_text().splitlines()
+        separator = next(index for index, line in enumerate(lines) if DOWNLOAD_SEPARATOR_TEXT in line)
+        assert "Finished" in lines[separator - 1] or "page" in lines[separator - 1]
+        assert lines[separator + 1].endswith(PICTURES_MESSAGE)
+        assert workspace.log_text().count(PICTURES_MESSAGE) == 1
+
+    def test_history_is_written_before_and_stop_ends_the_pictures(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """While the pictures are fetched the run is in the history, and Stop ends the fetching."""
+        workspace.show_pictures(True)
+        workspace.downloads.hold = True
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(workspace.is_saving, timeout=RUN_TIMEOUT_MS)
+        assert len(workspace.history.records()) == 1
+        assert not workspace.is_enabled("runButton")
+        assert workspace.is_enabled("stopButton")
+        workspace.click("stopButton")
+        assert DOWNLOAD_STOP_MESSAGE in workspace.log_text()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert workspace.status_word() == "Stopped"
+        assert len(workspace.history.records()) == 1
+
+    def test_nothing_is_fetched_with_the_tick_off(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """With "Show the pictures" off a run with an Images table saves nothing."""
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert "Images" in [dataset.name for dataset in workspace.results.datasets()]
+        assert workspace.downloads.calls == []
+        assert PICTURES_MESSAGE not in workspace.log_text()
+
+    def test_nothing_is_fetched_after_a_refusal_or_without_images(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A run refused by robots.txt, and one without an Images table, save nothing."""
+        workspace.show_pictures(True)
+        workspace.controller.analyse(sample_site.url(STAFF_PATH))
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.BLOCKED]
+        job = SiteJobs.links_only(sample_site.url(HOME_PATH))
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.COMPLETED]
+        assert workspace.downloads.calls == []
+
+    def test_nothing_is_fetched_after_stop(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A run with images that the user stopped saves nothing afterwards."""
+        workspace.show_pictures(True)
+        job = replace(
+            SiteJobs.listing(sample_site, LONG_DELAY_SECONDS),
+            extract_mode=ExtractMode.AUTO,
+            auto_kinds=frozenset({DatasetKind.IMAGES}),
+            item_selector="",
+            fields=(),
+        )
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        assert workspace.results.datasets()[0].name == "Images"
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert workspace.status_word() == STATUS_WORDS[RunStatus.CANCELLED]
+        assert workspace.downloads.calls == []
+
+    def test_nothing_is_fetched_after_a_failure(
+        self, failing_workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A run ended by an unexpected error saves nothing."""
+        failing_workspace.show_pictures(True)
+        failing_workspace.controller.analyse(sample_site.url(HOME_PATH))
+        qtbot.waitUntil(failing_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert failing_workspace.status_word() == STATUS_WORDS[RunStatus.FAILED]
+        assert failing_workspace.downloads.calls == []

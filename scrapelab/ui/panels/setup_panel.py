@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -32,6 +33,7 @@ from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 
 EXTRACT_SECTION: Final[str] = "WHAT TO EXTRACT"
 CRAWL_SECTION: Final[str] = "CRAWL"
+LOAD_SECTION: Final[str] = "HOW TO LOAD PAGES"
 AUTO_TEXT: Final[str] = "Auto-detect"
 SELECTORS_TEXT: Final[str] = "My selectors"
 MODE_IDS: Final[Mapping[ExtractMode, int]] = MappingProxyType(
@@ -59,8 +61,18 @@ NEXT_TOOLTIP: Final[str] = (
 )
 PAGES_LABEL: Final[str] = f"Max pages (limit {MAX_PAGES})"
 DELAY_LABEL: Final[str] = "Delay, seconds"
-# A check box cannot wrap its text, so the line break keeps the panel narrow.
-CHROME_TEXT: Final[str] = "Load pages with Chrome\n(JavaScript sites, live pictures)"
+FETCH_CHOICES: Final[tuple[tuple[FetchMode, str, str], ...]] = (
+    (FetchMode.BROWSER, "Chrome, shown here", "Watch the page load in the Live preview."),
+    (
+        FetchMode.BROWSER_WINDOW,
+        "Chrome, in its own window",
+        "A Chrome window opens and you watch it work.",
+    ),
+    (FetchMode.HTTP, "Fast, no browser", "Quicker, but misses content built by JavaScript."),
+)
+DEFAULT_FETCH_MODE: Final[FetchMode] = FetchMode.BROWSER
+PICTURES_TEXT: Final[str] = "Show the pictures"
+PICTURES_HINT: Final[str] = "Fetches the images a run finds and shows them in the Images table."
 RUN_TEXT: Final[str] = "Run"
 STOP_TEXT: Final[str] = "Stop"
 DEFAULT_MAX_PAGES: Final[int] = 5
@@ -83,19 +95,23 @@ INVALID_SETTINGS_MESSAGE: Final[str] = "These settings cannot be used: {reason}.
 MIN_WIDTH: Final[int] = 320
 MARGIN: Final[int] = 16
 BUTTON_MARGIN_TOP: Final[int] = 8
-SPACING: Final[int] = 14
-SECTION_GAP: Final[int] = 6
+TOP_MARGIN: Final[int] = 12
+BUTTON_MARGIN_BOTTOM: Final[int] = 12
+SPACING: Final[int] = 10
+SECTION_GAP: Final[int] = 4
 LABEL_SPACING: Final[int] = 4
-KIND_ROW_SPACING: Final[int] = 6
+KIND_ROW_SPACING: Final[int] = 3
 KIND_COLUMN_SPACING: Final[int] = 10
 GRID_SPACING: Final[int] = 12
 BUTTON_SPACING: Final[int] = 8
 SEGMENT_MARGIN: Final[int] = 3
 SEGMENT_SPACING: Final[int] = 4
+PICTURES_GAP: Final[int] = 4
+LOAD_SPACING: Final[int] = 2
 
 
 class SetupPanel(QWidget):
-    """Holds the left side of the workspace: what to extract, crawl options, Run and Stop.
+    """Holds the left side of the workspace: what to extract, crawl options, loading, Run, Stop.
 
     A segmented toggle chooses between auto-detect (one checkbox per kind of content, all
     ticked at first, each with a muted one-line description beside it, shortened with
@@ -103,8 +119,13 @@ class SetupPanel(QWidget):
     selectors (the item selector and the fields editor); only the chosen mode's controls
     are visible. At the window's default size everything in auto-detect mode fits
     without scrolling. Below them sit the crawl
-    options and the Run and Stop buttons. The next-page field has a one-line hint below
-    it; the full explanation is the tooltip of both. A number typed into a spin box
+    options, then "How to load pages", then the Run and Stop buttons. The next-page
+    field has a one-line hint below it; the full explanation is the tooltip of both.
+    "How to load pages" is one choice of three in a drop-down list, "Chrome, shown here"
+    (the default), "Chrome, in its own window" and "Fast, no browser", with one muted
+    line under it saying what the current choice means. Below it the tick "Show the
+    pictures", on at first, with its own muted line, says whether the pictures a run
+    finds are fetched and shown; it belongs to the window, not to the job. A number typed into a spin box
     beyond its limits becomes the nearest allowed number. The panel never shows a
     dialog: ``job`` raises ``ValueError`` with a sentence for the user and the caller
     decides how to show it.
@@ -113,7 +134,8 @@ class SetupPanel(QWidget):
     ``autoModeButton``, ``selectorModeButton``, ``autoOptions``, ``selectorOptions``,
     ``kindTables``, ``kindLinks``, ``kindImages``, ``kindHeadings``, ``kindMetadata``,
     ``kindJsonLd``, ``itemSelectorField``, ``nextPageField``, ``nextPageHint``,
-    ``maxPagesSpin``, ``delaySpin``, ``chromeCheck``, ``runButton`` and ``stopButton``.
+    ``maxPagesSpin``, ``delaySpin``, ``fetchModeCombo``, ``fetchModeHint``,
+    ``picturesCheck``, ``picturesHint``, ``runButton`` and ``stopButton``.
 
     Attributes:
         run_requested: Emitted when the user presses Run.
@@ -146,14 +168,18 @@ class SetupPanel(QWidget):
         self._next_field: Final[QLineEdit] = QLineEdit(self._settings)
         self._pages_spin: Final[BoundedSpinBox] = BoundedSpinBox(self._settings)
         self._delay_spin: Final[BoundedDoubleSpinBox] = BoundedDoubleSpinBox(self._settings)
-        self._chrome_check: Final[QCheckBox] = QCheckBox(CHROME_TEXT, self._settings)
+        self._fetch_combo: Final[QComboBox] = QComboBox(self._settings)
+        self._fetch_hint: Final[QLabel] = QLabel(self._settings)
+        self._pictures_check: Final[QCheckBox] = QCheckBox(PICTURES_TEXT, self._settings)
         self._run_button: Final[QPushButton] = QPushButton(RUN_TEXT, self)
         self._stop_button: Final[QPushButton] = QPushButton(STOP_TEXT, self)
         self._build()
         self._modes.idClicked.connect(self._choose_mode)
+        self._fetch_combo.currentIndexChanged.connect(self._show_fetch_hint)
         self._run_button.clicked.connect(self._request_run)
         self._stop_button.clicked.connect(self._request_stop)
         self._apply_mode(ExtractMode.AUTO)
+        self._apply_fetch_mode(DEFAULT_FETCH_MODE)
         self.set_running(False)
 
     def job(self, start_url: str) -> ScrapeJob:
@@ -182,11 +208,10 @@ class SetupPanel(QWidget):
         item_selector = self._item_field.text().strip() if selecting else ""
         fields: tuple[FieldSpec, ...] = self._fields_editor.fields() if selecting else ()
         self._check_choices(mode, kinds, item_selector, fields)
-        fetch_mode = FetchMode.BROWSER if self._chrome_check.isChecked() else FetchMode.HTTP
         try:
             return ScrapeJob(
                 start_url=address,
-                fetch_mode=fetch_mode,
+                fetch_mode=self.fetch_mode(),
                 extract_mode=mode,
                 auto_kinds=kinds,
                 item_selector=item_selector,
@@ -222,12 +247,32 @@ class SetupPanel(QWidget):
         self._next_field.setText(job.next_page)
         self._pages_spin.setValue(job.max_pages)
         self._delay_spin.setValue(job.delay_seconds)
-        self._chrome_check.setChecked(job.fetch_mode is FetchMode.BROWSER)
+        self._apply_fetch_mode(job.fetch_mode)
+
+    def fetch_mode(self) -> FetchMode:
+        """Give how the user chose to load pages; Analyse uses it too.
+
+        Returns:
+            The mode of the choice shown under "How to load pages".
+        """
+        index = self._fetch_combo.currentIndex()
+        if 0 <= index < len(FETCH_CHOICES):
+            return FETCH_CHOICES[index][0]
+        return DEFAULT_FETCH_MODE
+
+    def shows_pictures(self) -> bool:
+        """Tell whether the pictures a run finds are to be fetched and shown.
+
+        Returns:
+            Whether "Show the pictures" is ticked.
+        """
+        return self._pictures_check.isChecked()
 
     def set_running(self, running: bool) -> None:
         """Switch between the idle and the running state.
 
-        Idle: Run and the settings are enabled, Stop is disabled. Running: the reverse.
+        Idle: Run and the settings, "How to load pages" and "Show the pictures" included,
+        are enabled, Stop is disabled. Running: the reverse.
 
         Args:
             running: Whether a run is going on.
@@ -240,7 +285,7 @@ class SetupPanel(QWidget):
         """Lay out the scrolling settings above the Run and Stop row."""
         self._settings.setObjectName("setupSettings")
         column = QVBoxLayout(self._settings)
-        column.setContentsMargins(MARGIN, MARGIN, MARGIN, 0)
+        column.setContentsMargins(MARGIN, TOP_MARGIN, MARGIN, 0)
         column.setSpacing(SPACING)
         column.addWidget(self._section(EXTRACT_SECTION))
         column.addWidget(self._build_mode_toggle())
@@ -249,6 +294,9 @@ class SetupPanel(QWidget):
         column.addSpacing(SECTION_GAP)
         column.addWidget(self._section(CRAWL_SECTION))
         self._build_crawl_options(column)
+        column.addSpacing(SECTION_GAP)
+        column.addWidget(self._section(LOAD_SECTION))
+        column.addWidget(self._build_load_options())
         column.addStretch(1)
         area = QScrollArea(self)
         area.setFrameShape(QFrame.Shape.NoFrame)
@@ -327,7 +375,7 @@ class SetupPanel(QWidget):
         return self._selector_options
 
     def _build_crawl_options(self, column: QVBoxLayout) -> None:
-        """Add the next-page field with its hint, the two spin boxes and the Chrome box."""
+        """Add the next-page field with its hint and the two spin boxes."""
         self._next_field.setObjectName("nextPageField")
         self._next_field.setProperty("role", "mono")
         self._next_field.setPlaceholderText(NEXT_PLACEHOLDER)
@@ -353,10 +401,40 @@ class SetupPanel(QWidget):
         grid.setHorizontalSpacing(GRID_SPACING)
         grid.addWidget(self._labelled(PAGES_LABEL, self._pages_spin), 0, 0)
         grid.addWidget(self._labelled(DELAY_LABEL, self._delay_spin), 0, 1)
-        self._chrome_check.setObjectName("chromeCheck")
         column.addWidget(next_page)
         column.addLayout(grid)
-        column.addWidget(self._chrome_check)
+
+    def _build_load_options(self) -> QWidget:
+        """Build the choice of how pages load with its line, and the pictures tick with its line."""
+        box = QWidget(self._settings)
+        self._fetch_combo.setParent(box)
+        self._fetch_combo.setObjectName("fetchModeCombo")
+        for _, title, hint in FETCH_CHOICES:
+            self._fetch_combo.addItem(title)
+            self._fetch_combo.setItemData(
+                self._fetch_combo.count() - 1, hint, Qt.ItemDataRole.ToolTipRole
+            )
+        self._fetch_hint.setParent(box)
+        self._fetch_hint.setObjectName("fetchModeHint")
+        self._fetch_hint.setProperty("role", "muted")
+        self._fetch_hint.setWordWrap(True)
+        self._pictures_check.setParent(box)
+        self._pictures_check.setObjectName("picturesCheck")
+        self._pictures_check.setChecked(True)
+        self._pictures_check.setToolTip(PICTURES_HINT)
+        pictures_hint = QLabel(PICTURES_HINT, box)
+        pictures_hint.setObjectName("picturesHint")
+        pictures_hint.setProperty("role", "muted")
+        pictures_hint.setWordWrap(True)
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(LOAD_SPACING)
+        column.addWidget(self._fetch_combo)
+        column.addWidget(self._fetch_hint)
+        column.addSpacing(PICTURES_GAP)
+        column.addWidget(self._pictures_check)
+        column.addWidget(pictures_hint)
+        return box
 
     def _build_buttons(self) -> QHBoxLayout:
         """Build the row with Run and Stop sharing the width."""
@@ -364,7 +442,7 @@ class SetupPanel(QWidget):
         self._run_button.setProperty("role", "primary")
         self._stop_button.setObjectName("stopButton")
         row = QHBoxLayout()
-        row.setContentsMargins(MARGIN, BUTTON_MARGIN_TOP, MARGIN, MARGIN)
+        row.setContentsMargins(MARGIN, BUTTON_MARGIN_TOP, MARGIN, BUTTON_MARGIN_BOTTOM)
         row.setSpacing(BUTTON_SPACING)
         row.addWidget(self._run_button, 1)
         row.addWidget(self._stop_button, 1)
@@ -402,6 +480,19 @@ class SetupPanel(QWidget):
         button.setChecked(True)
         self._auto_options.setVisible(mode is ExtractMode.AUTO)
         self._selector_options.setVisible(mode is ExtractMode.SELECTORS)
+
+    def _apply_fetch_mode(self, mode: FetchMode) -> None:
+        """Choose a way of loading pages in the drop-down list; its line follows."""
+        for index, (known, _, _) in enumerate(FETCH_CHOICES):
+            if known is mode:
+                self._fetch_combo.setCurrentIndex(index)
+        self._show_fetch_hint(self._fetch_combo.currentIndex())
+
+    def _show_fetch_hint(self, index: int) -> None:
+        """Say under the drop-down list what the chosen way of loading pages means."""
+        hint = FETCH_CHOICES[index][2] if 0 <= index < len(FETCH_CHOICES) else ""
+        self._fetch_hint.setText(hint)
+        self._fetch_combo.setToolTip(hint)
 
     def _current_mode(self) -> ExtractMode:
         """The mode whose toggle button is checked."""

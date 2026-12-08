@@ -1,5 +1,6 @@
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Final
@@ -80,6 +81,16 @@ NO_ADDRESS_COLUMN_MESSAGE: Final[str] = (
     "The table “{name}” has no column of web addresses, so there are no files to save."
 )
 DOWNLOAD_STARTED_MESSAGE: Final[str] = "Saving the files of the column “{column}” of “{name}”."
+PICTURES_MESSAGE: Final[str] = "Fetching the pictures of the Images table."
+PICTURE_COLUMN: Final[str] = "src"
+PICTURE_STATUSES: Final[frozenset[RunStatus]] = frozenset(
+    {RunStatus.COMPLETED, RunStatus.PAGE_LIMIT}
+)
+CHROME_WORD: Final[str] = "chrome"
+CHROME_REMEDY: Final[str] = (
+    "To load pages without Chrome, choose “Fast, no browser” under “How to load pages” "
+    "on the left; or install Google Chrome and try again."
+)
 DOWNLOAD_STOP_MESSAGE: Final[str] = "Stopping: saving ends before the next file."
 DOWNLOAD_NOT_SHOWN_MESSAGE: Final[str] = "The column of saved files could not be shown: {error}."
 UNEXPECTED_DOWNLOAD_LOG: Final[str] = "Saving the files stopped with an unexpected error: {error}"
@@ -170,6 +181,17 @@ class WorkspaceController(QObject):
     history and leaves the header's recipe name alone. A run started afterwards rebuilds
     the results from its own data, without that column.
 
+    What is in view follows the run: a run started in one of the two Chrome modes brings
+    the Live preview into view, and a run that ends with data while the Live preview is
+    in view brings its first table into view. A Chrome run that failed before its first
+    page, with Chrome named in its message, gets one more sentence in the status bar's
+    note and one warning line in the log: choose "Fast, no browser", or install Google
+    Chrome. When a run ends as completed or at the page limit, "Show the pictures" is
+    ticked and the run found an Images table with rows and a ``src`` column, the
+    controller saves that column's files by itself, through the same start as "Save
+    files" (same running state, Stop, end and refusals), after the run is in the history,
+    and brings the Images tab into view when it ends, so its pictures are seen.
+
     Closing the window hides it at once, then stops the run and the download and waits
     for their threads (see ``shutdown``), so a slow page or file never leaves a frozen
     window on the screen.
@@ -239,6 +261,7 @@ class WorkspaceController(QObject):
         self._pages_seen: int = 0
         self._blocking_verdict: RobotsVerdict | None = None
         self._download: Dataset | None = None
+        self._pictures_name: str = ""
         self._busy: bool = False
         self._starts: int = 0
         self._recipe: Recipe | None = None
@@ -246,8 +269,9 @@ class WorkspaceController(QObject):
         self._connect_run(signals)
 
     def analyse(self, url: str) -> None:
-        """Run a one-page, plain-HTTP job that auto-detects every kind of content.
+        """Run a one-page job that auto-detects every kind of content.
 
+        Pages are loaded the way the setup panel says (``SetupPanel.fetch_mode()``).
         An address without a scheme is completed with ``https://``; when it came from the
         address bar, the bar shows the completed address once the run has started.
 
@@ -264,7 +288,7 @@ class WorkspaceController(QObject):
         typed = url.strip()
         job = ScrapeJob(
             start_url=address,
-            fetch_mode=FetchMode.HTTP,
+            fetch_mode=self._setup.fetch_mode(),
             extract_mode=ExtractMode.AUTO,
             auto_kinds=ANALYSE_KINDS,
             item_selector="",
@@ -340,11 +364,24 @@ class WorkspaceController(QObject):
         column = columns[0] if len(columns) == 1 else self._dialogs.choose_download_column(columns)
         if column is None:
             return
+        started = DOWNLOAD_STARTED_MESSAGE.format(column=column, name=dataset.name)
+        self._start_download(dataset, column, (started,))
+
+    def _start_download(self, dataset: Dataset, column: str, lines: tuple[str, ...]) -> bool:
+        """Hand a dataset's column to the download runner and put the panels in their running state.
+
+        This is the one way a download starts: from "Save files" and for the pictures
+        after a run. The log gets the separator, when it is not the first line, then
+        ``lines``.
+
+        Returns:
+            Whether the runner accepted the download; a refusal has been told to the user.
+        """
         try:
             self._download_runner.start_download(dataset, column)
         except RuntimeError:
             self._refuse_start(DOWNLOAD_AGAIN_MESSAGE)
-            return
+            return False
         self._download = dataset
         self._status.clearMessage()
         self._status.show_saving()
@@ -352,7 +389,9 @@ class WorkspaceController(QObject):
         if self._starts > 0:
             self._log(LogLevel.INFO, DOWNLOAD_SEPARATOR_TEXT)
         self._starts += 1
-        self._log(LogLevel.INFO, DOWNLOAD_STARTED_MESSAGE.format(column=column, name=dataset.name))
+        for line in lines:
+            self._log(LogLevel.INFO, line)
+        return True
 
     def export(self, export_format: ExportFormat) -> None:
         """Ask where to save, then export the datasets the results panel shows.
@@ -509,6 +548,8 @@ class WorkspaceController(QObject):
         self._blocking_verdict = None
         self._results.clear()
         self._preview.clear()
+        if job.fetch_mode is not FetchMode.HTTP:
+            self._results.show_preview()
         self._url_bar.clear_verdict()
         self._status.clearMessage()
         self._status.show_starting()
@@ -590,36 +631,90 @@ class WorkspaceController(QObject):
     def _on_completed(self, result: ScrapeResult) -> None:
         """Show how the run ended, end the live preview, re-enable Run and record the run.
 
-        A result for a job other than the current one (a run that ended while the next
-        was already starting) is ignored.
+        When the Live preview is in view and the run has data, the first table comes
+        into view. A Chrome run that failed before any page names the remedy in the
+        status bar and the log. After a good run the pictures of its Images table are
+        fetched (``_fetch_pictures``), once the run is in the history. A result for a job
+        other than the current one (a run that ended while the next was already
+        starting) is ignored.
         """
         if result.job is not self._job:
             return
         self._job = None
         self._preview.end_run()
         self._status.clearMessage()
-        self._status.show_result(result)
+        chrome_failed = self._chrome_failed(result)
+        if chrome_failed:
+            result_shown = replace(result, message=f"{result.message} {CHROME_REMEDY}")
+            self._status.show_result(result_shown)
+        else:
+            self._status.show_result(result)
         verdict = self._blocking_verdict
         blocked = result.status is RunStatus.BLOCKED and not result.datasets
         if blocked and verdict is not None:
             self._results.show_refusal(verdict)
         else:
             self._results.show_datasets(result.datasets)
+            if result.datasets and self._results.current_dataset() is None:
+                self._results.select_dataset(result.datasets[0].name)
         self._set_running(False)
+        if chrome_failed:
+            self._log(LogLevel.WARNING, CHROME_REMEDY)
         self._record(result)
+        self._fetch_pictures(result)
+
+    @staticmethod
+    def _chrome_failed(result: ScrapeResult) -> bool:
+        """Whether a run in a Chrome mode failed, naming Chrome, before any page was scraped."""
+        return (
+            result.status is RunStatus.FAILED
+            and result.job.fetch_mode is not FetchMode.HTTP
+            and result.pages_scraped == 0
+            and CHROME_WORD in result.message.casefold()
+        )
+
+    def _fetch_pictures(self, result: ScrapeResult) -> None:
+        """Start saving the pictures of a good run's Images table, as "Save files" would.
+
+        Nothing happens unless the run ended as completed or at the page limit, "Show
+        the pictures" is ticked, and the result has an Images table with rows and a
+        ``src`` column. The Images tab comes into view when the download ends.
+        """
+        if result.status not in PICTURE_STATUSES or not self._setup.shows_pictures():
+            return
+        images = next(
+            (
+                dataset
+                for dataset in result.datasets
+                if dataset.kind is DatasetKind.IMAGES
+                and dataset.rows
+                and PICTURE_COLUMN in dataset.columns
+            ),
+            None,
+        )
+        if images is None:
+            return
+        started = DOWNLOAD_STARTED_MESSAGE.format(column=PICTURE_COLUMN, name=images.name)
+        if self._start_download(images, PICTURE_COLUMN, (PICTURES_MESSAGE, started)):
+            self._pictures_name = images.name
 
     def _on_download_completed(self, result: DownloadResult) -> None:
         """Show how saving the files ended and the dataset with its new column, then go idle.
 
+        When the pictures of a run's Images table were fetched, that tab comes into view.
         A result arriving when no download is going is ignored.
         """
         if self._download is None:
             return
         self._download = None
+        pictures_name = self._pictures_name
+        self._pictures_name = ""
         self._status.clearMessage()
         self._status.show_download_result(result)
         try:
             self._results.replace_dataset(result.dataset)
+            if pictures_name:
+                self._results.select_dataset(pictures_name)
         except ValueError as error:
             self._log(LogLevel.WARNING, DOWNLOAD_NOT_SHOWN_MESSAGE.format(error=error))
         self._set_running(False)
@@ -629,6 +724,7 @@ class WorkspaceController(QObject):
     def _on_download_failed(self, error: str) -> None:
         """Report a download ended by an unexpected error and return the panels to idle."""
         self._download = None
+        self._pictures_name = ""
         self._log(LogLevel.ERROR, UNEXPECTED_DOWNLOAD_LOG.format(error=error))
         self._status.clearMessage()
         self._status.show_download_failed(UNEXPECTED_DOWNLOAD_RESULT)

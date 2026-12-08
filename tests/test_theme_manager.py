@@ -2,8 +2,8 @@ from collections.abc import Iterator
 from typing import Final
 
 import pytest
-from PySide6.QtCore import QPoint
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QPoint, QRect
+from PySide6.QtGui import QColor, QFont, QImage, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -147,6 +147,43 @@ class TestThemeManager:
         assert disabled_base == QColor(COLOURS[theme]["disabled_field"])
 
     @pytest.mark.parametrize("theme", list(Theme))
+    def test_unticked_box_has_a_clear_border(
+        self, theme_manager: ThemeManager, qtbot: QtBot, theme: Theme
+    ) -> None:
+        """An unticked box is a ``field`` square with a ``muted`` border, seen on any screen."""
+        theme_manager.apply(theme)
+        image, square = self._box_picture(qtbot, checked=False, enabled=True)
+        colours = COLOURS[theme]
+        assert self._pixel(image, square.left(), square.center().y()) == colours["muted"]
+        assert self._pixel(image, square.left() + 1, square.center().y()) == colours["muted"]
+        assert self._pixel(image, square.center().x(), square.center().y()) == colours["field"]
+
+    @pytest.mark.parametrize("theme", list(Theme))
+    def test_ticked_box_is_filled_with_the_accent_and_a_tick(
+        self, theme_manager: ThemeManager, qtbot: QtBot, theme: Theme
+    ) -> None:
+        """A ticked box is filled with ``accent`` and holds a tick drawn in ``on_accent``."""
+        theme_manager.apply(theme)
+        image, square = self._box_picture(qtbot, checked=True, enabled=True)
+        colours = COLOURS[theme]
+        assert self._pixel(image, square.left(), square.center().y()) == colours["accent"]
+        assert self._pixel(image, square.left() + 3, square.top() + 3) == colours["accent"]
+        assert colours["on_accent"] in self._colours_inside(image, square)
+
+    @pytest.mark.parametrize("theme", list(Theme))
+    def test_disabled_boxes_stay_readable(
+        self, theme_manager: ThemeManager, qtbot: QtBot, theme: Theme
+    ) -> None:
+        """Disabled: an ``indicator_disabled`` border, or fill with a ``surface`` tick when ticked."""
+        theme_manager.apply(theme)
+        colours = COLOURS[theme]
+        image, square = self._box_picture(qtbot, checked=False, enabled=False)
+        assert self._pixel(image, square.left(), square.center().y()) == colours["indicator_disabled"]
+        image, square = self._box_picture(qtbot, checked=True, enabled=False)
+        assert self._pixel(image, square.left() + 3, square.top() + 3) == colours["indicator_disabled"]
+        assert colours["surface"] in self._colours_inside(image, square)
+
+    @pytest.mark.parametrize("theme", list(Theme))
     def test_disabled_inputs_and_buttons_are_greyed(
         self, theme_manager: ThemeManager, qtbot: QtBot, theme: Theme
     ) -> None:
@@ -179,6 +216,35 @@ class TestThemeManager:
         colours = {image.pixelColor(x, up.center().y()).name() for x in range(up.left(), up.right())}
         assert len(colours) > 2, "the up arrow is drawn on the button"
         assert "image: none" not in qapp.styleSheet()
+
+    @staticmethod
+    def _box_picture(qtbot: QtBot, checked: bool, enabled: bool) -> tuple[QImage, QRect]:
+        """A check box's picture at scale 1 and the place of its square in it."""
+        box = QCheckBox("Images")
+        qtbot.addWidget(box)
+        box.setChecked(checked)
+        box.setEnabled(enabled)
+        box.adjustSize()
+        option = QStyleOptionButton()
+        box.initStyleOption(option)
+        square = box.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, box)
+        image = box.grab().toImage()
+        assert image.devicePixelRatio() == 1, "the picture is taken at scale 1"
+        return image, square
+
+    @staticmethod
+    def _pixel(image: QImage, x: int, y: int) -> str:
+        """Colour of one pixel, as ``#RRGGBB``."""
+        return image.pixelColor(x, y).name().upper()
+
+    @staticmethod
+    def _colours_inside(image: QImage, square: QRect) -> set[str]:
+        """Every colour inside a square, as ``#RRGGBB``."""
+        return {
+            image.pixelColor(x, y).name().upper()
+            for x in range(square.left(), square.right() + 1)
+            for y in range(square.top(), square.bottom() + 1)
+        }
 
     @staticmethod
     def _centre_colour(widget: QWidget) -> str:

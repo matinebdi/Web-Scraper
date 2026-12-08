@@ -23,6 +23,11 @@ from scrapelab.core.limits import MAX_DATASETS
 from scrapelab.core.models import Dataset, ExportFormat, RobotsVerdict
 from scrapelab.ui.panels.dataset_table_model import DatasetTableModel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
+from scrapelab.ui.panels.thumbnail_cache import (
+    THUMBNAIL_HEIGHT,
+    THUMBNAIL_MAX_WIDTH,
+    ThumbnailCache,
+)
 
 PREVIEW_TAB: Final[int] = 0
 FIRST_RESULT_TAB: Final[int] = 1
@@ -65,6 +70,10 @@ MAX_RULE_LINES: Final[int] = 8
 RULE_EXTRA_HEIGHT: Final[int] = 6
 MIN_COLUMN_WIDTH: Final[int] = 60
 MAX_COLUMN_WIDTH: Final[int] = 320
+PICTURE_ROW_PADDING: Final[int] = 8
+PICTURE_ROW_HEIGHT: Final[int] = THUMBNAIL_HEIGHT + 2 * PICTURE_ROW_PADDING
+PICTURE_NAME_WIDTH: Final[int] = 150
+PICTURE_COLUMN_WIDTH: Final[int] = THUMBNAIL_MAX_WIDTH + PICTURE_NAME_WIDTH
 CARD_MAX_WIDTH: Final[int] = 620
 HINT_MAX_WIDTH: Final[int] = 460
 CENTRED_STRETCH: Final[int] = 1_000
@@ -115,6 +124,13 @@ class ResultsPanel(QWidget):
     ``refusalRule``, ``refusalAdvice``, ``viewRobotsButton`` and ``anotherAddressButton``).
     Dataset tables show no row numbers.
 
+    A table whose model has picture columns (``DatasetTableModel.picture_columns``)
+    shows the saved pictures: the first picture column is moved to the front (on screen
+    only; the dataset keeps its order), it is ``PICTURE_COLUMN_WIDTH`` wide, and every
+    row is ``PICTURE_ROW_HEIGHT`` high so the small picture fits. Other tables look as
+    before, also when a table view is reused for another dataset. Every table shares
+    the one ``ThumbnailCache``, which ``clear()`` empties.
+
     Attributes:
         export_requested: Emitted with the ``ExportFormat`` of the button the user pressed.
         new_address_requested: Emitted when the user presses "Enter another address".
@@ -129,17 +145,22 @@ class ResultsPanel(QWidget):
     download_requested = Signal()
     current_dataset_changed = Signal()
 
-    def __init__(self, preview: PreviewPanel, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, preview: PreviewPanel, thumbnails: ThumbnailCache, parent: QWidget | None = None
+    ) -> None:
         """Build the panel showing the empty state.
 
         Args:
             preview: The live preview shown in the first tab; the panel takes it over as
                 a child.
+            thumbnails: Makes and keeps the small pictures of saved picture files, for
+                every table of the panel.
             parent: Qt parent widget, or ``None``.
         """
         super().__init__(parent)
         self.setObjectName("resultsPanel")
         self._preview: Final[PreviewPanel] = preview
+        self._thumbnails: Final[ThumbnailCache] = thumbnails
         self._datasets: tuple[Dataset, ...] = ()
         self._tabs: Final[QTabBar] = QTabBar(self)
         self._pages: Final[QStackedWidget] = QStackedWidget(self)
@@ -242,8 +263,30 @@ class ResultsPanel(QWidget):
         return self._datasets
 
     def clear(self) -> None:
-        """Return to the empty state; the Live preview tab and its content are kept."""
+        """Return to the empty state and forget the small pictures.
+
+        The Live preview tab and its content are kept.
+        """
         self._show_other_page(self._empty_page, EMPTY_TAB_TEXT, select=False)
+        self._thumbnails.clear()
+
+    def show_preview(self) -> None:
+        """Bring the Live preview tab into view."""
+        self._tabs.setCurrentIndex(PREVIEW_TAB)
+
+    def select_dataset(self, name: str) -> None:
+        """Bring the tab of a shown dataset into view.
+
+        Args:
+            name: The name of the dataset.
+
+        Raises:
+            ValueError: If no dataset of that name is shown.
+        """
+        names = [dataset.name for dataset in self._datasets]
+        if name not in names:
+            raise ValueError(f"no dataset named {name!r} is shown")
+        self._tabs.setCurrentIndex(FIRST_RESULT_TAB + names.index(name))
 
     def set_running(self, running: bool) -> None:
         """Disable export and "Save files" while a run or a download is going.
@@ -522,7 +565,7 @@ class ResultsPanel(QWidget):
         page.setObjectName("datasetPage")
         view = QTableView(page)
         view.setObjectName("datasetTable")
-        model = DatasetTableModel(view)
+        model = DatasetTableModel(self._thumbnails, view)
         view.setModel(model)
         view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
@@ -550,16 +593,42 @@ class ResultsPanel(QWidget):
             page.deleteLater()
 
     def _fill_table_page(self, index: int, dataset: Dataset, refit: bool) -> None:
-        """Show a dataset on one page, fitting the column widths when its columns changed."""
+        """Show a dataset on one page, fitting the column widths when its columns changed.
+
+        Picture columns are not measured: measuring would decode a picture for every
+        row. They get ``PICTURE_COLUMN_WIDTH`` instead.
+        """
         _, view, model = self._table_pages[index]
         model.set_dataset(dataset)
+        pictures = model.picture_columns()
+        self._arrange_pictures(view, pictures)
         if not refit:
             return
-        view.resizeColumnsToContents()
         header = view.horizontalHeader()
         for column in range(len(dataset.columns)):
+            if column in pictures:
+                header.resizeSection(column, PICTURE_COLUMN_WIDTH)
+                continue
+            view.resizeColumnToContents(column)
             if header.sectionSize(column) > MAX_COLUMN_WIDTH:
                 header.resizeSection(column, MAX_COLUMN_WIDTH)
+
+    @staticmethod
+    def _arrange_pictures(view: QTableView, pictures: tuple[int, ...]) -> None:
+        """Put the first picture column in front with tall rows, or restore the plain look."""
+        header = view.horizontalHeader()
+        for logical in range(header.count()):
+            visual = header.visualIndex(logical)
+            if visual != logical:
+                header.moveSection(visual, logical)
+        rows = view.verticalHeader()
+        if not pictures:
+            rows.resetDefaultSectionSize()
+            return
+        header.moveSection(header.visualIndex(pictures[0]), 0)
+        rows.setDefaultSectionSize(PICTURE_ROW_HEIGHT)
+        if header.sectionSize(pictures[0]) < PICTURE_COLUMN_WIDTH:
+            header.resizeSection(pictures[0], PICTURE_COLUMN_WIDTH)
 
     def _show_other_page(self, page: QWidget, text: str, select: bool) -> None:
         """Replace the dataset tabs with one tab for the empty state or the refusal.

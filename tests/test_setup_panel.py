@@ -1,8 +1,18 @@
+from dataclasses import replace
 from typing import Final
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QLabel, QLineEdit, QPushButton, QSpinBox, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QWidget,
+)
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
@@ -10,7 +20,14 @@ from scrapelab.core.limits import DEFAULT_DELAY_SECONDS, MAX_DELAY_SECONDS, MAX_
 from scrapelab.core.models import DatasetKind, ExtractMode, FetchMode, FieldSpec, ScrapeJob
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.elided_label import ElidedLabel
-from scrapelab.ui.panels.setup_panel import KIND_CHOICES, SetupPanel
+from scrapelab.ui.panels.setup_panel import (
+    FETCH_CHOICES,
+    KIND_CHOICES,
+    LOAD_SECTION,
+    PICTURES_HINT,
+    PICTURES_TEXT,
+    SetupPanel,
+)
 
 ADDRESS: Final[str] = "https://books.toscrape.com/catalogue/page-1.html"
 LEFT: Final[Qt.MouseButton] = Qt.MouseButton.LeftButton
@@ -76,17 +93,22 @@ class SetupPanelChecks:
 class TestSetupPanelJob(SetupPanelChecks):
     """Checks the job the controls describe and the round trip through ``set_job``."""
 
-    def test_default_job_detects_every_kind_over_http(self, panel: SetupPanel) -> None:
-        """A fresh panel describes an auto job with every kind ticked and the default delay."""
+    def test_default_job_detects_every_kind_in_chrome_shown_here(self, panel: SetupPanel) -> None:
+        """A fresh panel describes an auto job, every kind ticked, Chrome shown in the preview."""
         job = panel.job(f"  {ADDRESS}  ")
         assert job.start_url == ADDRESS
         assert job.extract_mode is ExtractMode.AUTO
         assert job.auto_kinds == ALL_KINDS
-        assert job.fetch_mode is FetchMode.HTTP
+        assert job.fetch_mode is FetchMode.BROWSER
+        assert panel.fetch_mode() is FetchMode.BROWSER
         assert job.delay_seconds == DEFAULT_DELAY_SECONDS
         assert (job.item_selector, job.fields, job.next_page) == ("", (), "")
 
-    @pytest.mark.parametrize("job", [AUTO_JOB, SELECTOR_JOB], ids=["auto", "selectors"])
+    @pytest.mark.parametrize(
+        "job",
+        [AUTO_JOB, SELECTOR_JOB, replace(AUTO_JOB, fetch_mode=FetchMode.BROWSER_WINDOW)],
+        ids=["auto-chrome", "selectors-http", "auto-chrome-window"],
+    )
     def test_set_job_round_trips(self, panel: SetupPanel, job: ScrapeJob) -> None:
         """A job shown with ``set_job`` comes back equal from ``job``."""
         panel.set_job(job)
@@ -98,12 +120,39 @@ class TestSetupPanelJob(SetupPanelChecks):
         panel.set_job(AUTO_JOB)
         assert panel.job(ADDRESS) == AUTO_JOB
 
-    def test_chrome_checkbox_chooses_the_browser(self, panel: SetupPanel) -> None:
-        """Ticking the Chrome box makes the job load pages with the browser."""
-        box = self._find(panel, QCheckBox, "chromeCheck")
+    @pytest.mark.parametrize(
+        ("index", "mode"),
+        [(0, FetchMode.BROWSER), (1, FetchMode.BROWSER_WINDOW), (2, FetchMode.HTTP)],
+    )
+    def test_each_choice_loads_pages_its_way(
+        self, panel: SetupPanel, index: int, mode: FetchMode
+    ) -> None:
+        """Each entry of "How to load pages" gives its mode to the job and to ``fetch_mode``."""
+        combo = self._find(panel, QComboBox, "fetchModeCombo")
+        assert isinstance(combo, QComboBox)
+        combo.setCurrentIndex(index)
+        assert panel.fetch_mode() is mode
+        assert panel.job(ADDRESS).fetch_mode is mode
+
+    def test_set_job_shows_its_mode_and_its_line(self, panel: SetupPanel) -> None:
+        """A recipe in plain HTTP shows "Fast, no browser" with that choice's line."""
+        panel.set_job(SELECTOR_JOB)
+        combo = self._find(panel, QComboBox, "fetchModeCombo")
+        hint = self._find(panel, QLabel, "fetchModeHint")
+        assert isinstance(combo, QComboBox) and isinstance(hint, QLabel)
+        assert combo.currentText() == "Fast, no browser"
+        assert hint.text() == "Quicker, but misses content built by JavaScript."
+
+    def test_pictures_are_a_setting_of_the_window(self, panel: SetupPanel) -> None:
+        """"Show the pictures" is on at first, can be turned off, and no job changes it."""
+        box = self._find(panel, QCheckBox, "picturesCheck")
         assert isinstance(box, QCheckBox)
-        box.setChecked(True)
-        assert panel.job(ADDRESS).fetch_mode is FetchMode.BROWSER
+        assert panel.shows_pictures()
+        box.setChecked(False)
+        assert not panel.shows_pictures()
+        panel.set_job(AUTO_JOB)
+        assert not panel.shows_pictures()
+        assert panel.job(ADDRESS) == AUTO_JOB
 
 
 class TestSetupPanelMessages(SetupPanelChecks):
@@ -175,12 +224,43 @@ class TestSetupPanelControls(SetupPanelChecks):
         assert self._find(panel, QWidget, "setupSettings").isEnabled()
 
     def test_running_state(self, panel: SetupPanel) -> None:
-        """While running, only Stop is enabled."""
+        """While running, only Stop is enabled; the loading choice and pictures tick are off."""
         panel.set_running(True)
         assert not self._find(panel, QPushButton, "runButton").isEnabled()
         assert self._find(panel, QPushButton, "stopButton").isEnabled()
         assert not self._find(panel, QWidget, "setupSettings").isEnabled()
         assert not self._find(panel, QLineEdit, "nextPageField").isEnabled()
+        assert not self._find(panel, QComboBox, "fetchModeCombo").isEnabled()
+        assert not self._find(panel, QCheckBox, "picturesCheck").isEnabled()
+        panel.set_running(False)
+        assert self._find(panel, QComboBox, "fetchModeCombo").isEnabled()
+        assert self._find(panel, QCheckBox, "picturesCheck").isEnabled()
+
+    def test_how_to_load_pages_is_a_visible_section(self, panel: SetupPanel) -> None:
+        """The section has its heading, three named choices, a line for the choice and the tick."""
+        headings = [
+            label.text()
+            for label in panel.findChildren(QLabel)
+            if label.property("role") == "section"
+        ]
+        assert headings == ["WHAT TO EXTRACT", "CRAWL", LOAD_SECTION]
+        combo = self._find(panel, QComboBox, "fetchModeCombo")
+        assert isinstance(combo, QComboBox)
+        texts = [combo.itemText(index) for index in range(combo.count())]
+        assert texts == ["Chrome, shown here", "Chrome, in its own window", "Fast, no browser"]
+        for index, (_, _, line) in enumerate(FETCH_CHOICES):
+            combo.setCurrentIndex(index)
+            hint = self._find(panel, QLabel, "fetchModeHint")
+            assert isinstance(hint, QLabel)
+            assert hint.text() == line
+            assert hint.isVisibleTo(panel)
+        box = self._find(panel, QCheckBox, "picturesCheck")
+        assert isinstance(box, QCheckBox)
+        assert box.text() == PICTURES_TEXT
+        pictures = self._find(panel, QLabel, "picturesHint")
+        assert isinstance(pictures, QLabel)
+        assert pictures.text() == PICTURES_HINT
+        assert pictures.isVisibleTo(panel)
 
     def test_run_button_requests_a_run(self, panel: SetupPanel, qtbot: QtBot) -> None:
         """Clicking Run emits ``run_requested``."""

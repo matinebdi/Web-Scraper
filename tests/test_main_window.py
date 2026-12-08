@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 from datetime import datetime
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -16,12 +17,15 @@ from scrapelab.ui.panels.results_panel import ResultsPanel
 from scrapelab.ui.panels.run_status_bar import RunStatusBar
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.setup_panel import SetupPanel
+from scrapelab.ui.panels.thumbnail_cache import ThumbnailCache
 from scrapelab.ui.panels.url_bar import UrlBar
 
 SIGNAL_TIMEOUT_MS: Final[int] = 1_000
 TOO_LONG_NAME: Final[str] = "x" * 65
 LONGEST_NAME: Final[str] = "y" * 64
 LONG_MESSAGE_CHARS: Final[int] = 2_000
+# Never created or read: the window tests show no saved pictures.
+DOWNLOADS_ROOT: Final[Path] = Path("window-test-downloads")
 FINISHED_AT: Final[datetime] = datetime(2026, 12, 7, 18, 0, 0)
 JOB: Final[ScrapeJob] = ScrapeJob(
     "https://example.com/", FetchMode.HTTP, ExtractMode.AUTO, frozenset({DatasetKind.LINKS}),
@@ -45,7 +49,7 @@ class WindowParts:
         """Build the panels and the window around them."""
         self.url_bar = UrlBar()
         self.setup = SetupPanel(SelectorFieldsEditor())
-        self.results = ResultsPanel(PreviewPanel())
+        self.results = ResultsPanel(PreviewPanel(), ThumbnailCache(DOWNLOADS_ROOT))
         self.log = LogPanel()
         self.status = RunStatusBar()
         self.window = MainWindow(self.url_bar, self.setup, self.results, self.log, self.status)

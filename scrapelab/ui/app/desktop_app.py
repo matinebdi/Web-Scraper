@@ -17,6 +17,7 @@ from scrapelab.ui.panels.results_panel import ResultsPanel
 from scrapelab.ui.panels.run_status_bar import RunStatusBar
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.setup_panel import SetupPanel
+from scrapelab.ui.panels.thumbnail_cache import ThumbnailCache
 from scrapelab.ui.panels.url_bar import UrlBar
 from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
@@ -36,7 +37,8 @@ class DesktopApp:
     every object it needs for its lifetime: the panels, the run signals, the scrape
     runner, the download runner and the controller are its Qt children, and the
     controller keeps the theme manager and the dialogs. Both runners report through one
-    ``SignalObserver`` on the same ``RunSignals``.
+    ``SignalObserver`` on the same ``RunSignals``. The results panel's tables show the
+    pictures saved inside the download service's folder through one ``ThumbnailCache``.
     """
 
     def __init__(
@@ -75,6 +77,7 @@ class DesktopApp:
         Raises:
             RuntimeError: If a Qt application of another kind than ``QApplication``
                 already exists, or Qt has no Fusion style.
+            ValueError: If the downloads folder cannot be resolved for the thumbnails.
         """
         app = self._application()
         window, controller = self._build(app)
@@ -116,12 +119,13 @@ class DesktopApp:
 
         Raises:
             RuntimeError: If Qt has no Fusion style.
+            ValueError: If the downloads folder cannot be resolved for the thumbnails.
         """
         theme = ThemeManager(app)
         url_bar = UrlBar()
         setup = SetupPanel(SelectorFieldsEditor())
         preview = PreviewPanel()
-        results = ResultsPanel(preview)
+        results = ResultsPanel(preview, ThumbnailCache(self._downloads.root))
         log = LogPanel()
         status = RunStatusBar()
         window = MainWindow(url_bar, setup, results, log, status)

@@ -1,9 +1,11 @@
 from collections.abc import Mapping
+from pathlib import Path
 from string import Template
 from types import MappingProxyType
 from typing import Final
 
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QPointF, QTemporaryDir, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QApplication
 
 from scrapelab.ui.app.theme import Theme
@@ -40,6 +42,7 @@ COLOURS: Final[Mapping[Theme, Mapping[str, str]]] = MappingProxyType(
                 "disabled_field": "#EEF2F0",
                 "disabled_border": "#DCE3E0",
                 "spin_button_disabled": "#F3F6F5",
+                "indicator_disabled": "#AEB9B5",
             }
         ),
         Theme.DARK: MappingProxyType(
@@ -67,6 +70,7 @@ COLOURS: Final[Mapping[Theme, Mapping[str, str]]] = MappingProxyType(
                 "disabled_field": "#2A3639",
                 "disabled_border": "#3A4946",
                 "spin_button_disabled": "#56645F",
+                "indicator_disabled": "#5A6A66",
             }
         ),
     }
@@ -98,8 +102,7 @@ ACTIVE_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
     }
 )
 
-# Base is what Fusion fills a check box's square with; a style sheet rule on the check
-# box would have to draw its tick as a picture, and Qt has none built in.
+# Base is what Fusion fills the square of a check box that the style sheet does not reach.
 DISABLED_ROLES: Final[Mapping[QPalette.ColorRole, str]] = MappingProxyType(
     {
         QPalette.ColorRole.WindowText: "muted",
@@ -115,6 +118,13 @@ MONO_FONT: Final[str] = ", ".join(f'"{family}"' for family in MONO_FAMILIES)
 # behind them keep a light colour in both themes.
 ARROW_UP_IMAGE: Final[str] = ":/qt-project.org/styles/commonstyle/images/arrow-up-16.png"
 ARROW_DOWN_IMAGE: Final[str] = ":/qt-project.org/styles/commonstyle/images/arrow-down-16.png"
+# Qt has no picture of a tick built in, so the theme draws its own, once per colour, into
+# a temporary folder; drawn large and shown small, it stays sharp at 200 % scaling.
+TICK_IMAGE_PIXELS: Final[int] = 64
+TICK_PEN_WIDTH: Final[float] = 9.0
+TICK_POINTS: Final[tuple[tuple[float, float], ...]] = ((0.2, 0.53), (0.42, 0.74), (0.8, 0.28))
+TICK_COLOUR_KEYS: Final[tuple[str, ...]] = ("on_accent", "surface")
+NO_IMAGE: Final[str] = "none"
 
 STYLE_TEMPLATE: Final[str] = """
 QWidget { font-family: "IBM Plex Sans", "Segoe UI", sans-serif; font-size: 13px; }
@@ -207,7 +217,31 @@ QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {
 QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {
     image: url($arrow_down); width: 7px; height: 7px;
 }
+QCheckBox { spacing: 8px; }
 QCheckBox:disabled { color: $muted; }
+QCheckBox::indicator {
+    width: 14px; height: 14px; border: 2px solid $muted; border-radius: 4px;
+    background: $field;
+}
+QCheckBox::indicator:hover { border-color: $accent; }
+QCheckBox::indicator:checked { background: $accent; border-color: $accent; image: $tick; }
+QCheckBox::indicator:checked:hover { background: $accent_hover; border-color: $accent_hover; }
+QCheckBox::indicator:disabled { background: $disabled_field; border-color: $indicator_disabled; }
+QCheckBox::indicator:checked:disabled {
+    background: $indicator_disabled; border-color: $indicator_disabled; image: $tick_disabled;
+}
+QComboBox { padding-right: 30px; }
+QComboBox::drop-down {
+    subcontrol-origin: padding; subcontrol-position: center right; width: 24px;
+    border: none; border-left: 1px solid $border; background: $spin_button;
+    border-top-right-radius: 5px; border-bottom-right-radius: 5px;
+}
+QComboBox::drop-down:disabled { background: $spin_button_disabled; border-color: $disabled_border; }
+QComboBox::down-arrow { image: url($arrow_down); width: 9px; height: 9px; }
+QComboBox QAbstractItemView {
+    background: $field; color: $text; border: 1px solid $border; outline: none;
+    selection-background-color: $accent_soft; selection-color: $text;
+}
 
 QListWidget {
     background: $field; color: $text; border: 1px solid $border; border-radius: 6px;
@@ -344,9 +378,19 @@ class ThemeManager:
     no property needed. Spin boxes get a stacked pair of arrow buttons inside their right
     edge. Disabled inputs, buttons and check boxes keep their shape but are filled with
     ``disabled_field`` and written in ``muted``; disabled spin boxes keep smaller arrows
-    on ``spin_button_disabled``, so they stay recognisable in both themes. A check box's
-    square comes from the palette (its disabled ``Base`` is ``disabled_field``), because
-    a style sheet rule for it would need a picture of the tick.
+    on ``spin_button_disabled``, so they stay recognisable in both themes. A drop-down
+    list (``QComboBox``) has an arrow button like the spin boxes', and its list is
+    tinted like ``QListWidget``.
+
+    A check box's square is drawn by the style sheet, so it shows on every screen: an
+    unticked box is a ``field`` square with a 2 px ``muted`` border (``accent`` under
+    the mouse); a ticked one is filled with ``accent`` and holds a tick in
+    ``on_accent``; a disabled one has an ``indicator_disabled`` border on
+    ``disabled_field``, and filled with ``indicator_disabled`` with a tick in
+    ``surface`` when ticked. Qt has no picture of a tick, so the manager draws one per
+    colour (``TICK_IMAGE_PIXELS`` square, much larger than shown, so it stays sharp at
+    any scaling) into a temporary folder that lives as long as the manager. If that
+    folder cannot be written, ticked boxes are still filled with the accent colour.
 
     Colour keys in ``COLOURS``: ``window``, ``surface``, ``field``, ``sunken``,
     ``header``, ``border``, ``text``, ``muted``, ``accent``, ``accent_hover``,
@@ -355,7 +399,8 @@ class ThemeManager:
     arrow buttons, light in both themes because Qt's arrow pictures are near-black),
     ``disabled_field`` and ``disabled_border`` (fill and outline of disabled inputs,
     buttons and check boxes) and ``spin_button_disabled`` (disabled arrow buttons, light
-    enough for the near-black arrows to show).
+    enough for the near-black arrows to show), and ``indicator_disabled`` (the border of
+    a disabled check box and the fill of a disabled ticked one).
     """
 
     def __init__(self, app: QApplication, theme: Theme = DEFAULT_THEME) -> None:
@@ -379,6 +424,8 @@ class ThemeManager:
         app.setFont(font)
         self._app: Final[QApplication] = app
         self._theme: Theme = theme
+        self._folder: Final[QTemporaryDir] = QTemporaryDir()
+        self._ticks: Final[dict[str, str]] = self._write_ticks()
         self.apply(theme)
 
     @property
@@ -417,9 +464,47 @@ class ThemeManager:
             palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(colours[key]))
         return palette
 
-    @staticmethod
-    def _style_sheet(colours: Mapping[str, str]) -> str:
-        """Fill the style sheet template with one colour table, the fonts and the arrows."""
+    def _style_sheet(self, colours: Mapping[str, str]) -> str:
+        """Fill the style sheet template with one colour table, the fonts, arrows and ticks."""
         return Template(STYLE_TEMPLATE).substitute(
-            colours, mono=MONO_FONT, arrow_up=ARROW_UP_IMAGE, arrow_down=ARROW_DOWN_IMAGE
+            colours,
+            mono=MONO_FONT,
+            arrow_up=ARROW_UP_IMAGE,
+            arrow_down=ARROW_DOWN_IMAGE,
+            tick=self._ticks.get(colours["on_accent"], NO_IMAGE),
+            tick_disabled=self._ticks.get(colours["surface"], NO_IMAGE),
         )
+
+    def _write_ticks(self) -> dict[str, str]:
+        """Draw one tick picture per colour the themes need, into the temporary folder.
+
+        Returns:
+            For each colour, as ``#RRGGBB``, the style sheet value naming its picture.
+            A colour whose picture could not be written is left out, so its ticked boxes
+            are drawn filled but without the tick.
+        """
+        ticks: dict[str, str] = {}
+        if not self._folder.isValid():
+            return ticks
+        colours = {table[key] for table in COLOURS.values() for key in TICK_COLOUR_KEYS}
+        for colour in sorted(colours):
+            path = Path(self._folder.path()) / f"tick-{colour.removeprefix('#').lower()}.png"
+            if self._tick_image(QColor(colour)).save(str(path)):
+                ticks[colour] = f'url("{path.as_posix()}")'
+        return ticks
+
+    @staticmethod
+    def _tick_image(colour: QColor) -> QImage:
+        """Draw a tick of one colour on a transparent square of ``TICK_IMAGE_PIXELS``."""
+        image = QImage(TICK_IMAGE_PIXELS, TICK_IMAGE_PIXELS, QImage.Format.Format_ARGB32)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(colour, TICK_PEN_WIDTH)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        points = [QPointF(x * TICK_IMAGE_PIXELS, y * TICK_IMAGE_PIXELS) for x, y in TICK_POINTS]
+        painter.drawPolyline(points)
+        painter.end()
+        return image

@@ -1,7 +1,9 @@
+from pathlib import Path
 from typing import Final
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import (
     QFrame,
     QLabel,
@@ -18,7 +20,13 @@ from scrapelab.core.limits import MAX_DATASETS
 from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, RobotsVerdict
 from scrapelab.ui.panels.dataset_table_model import DatasetTableModel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
-from scrapelab.ui.panels.results_panel import SAVE_FILES_TOOLTIP, ResultsPanel
+from scrapelab.ui.panels.results_panel import (
+    PICTURE_COLUMN_WIDTH,
+    PICTURE_ROW_HEIGHT,
+    SAVE_FILES_TOOLTIP,
+    ResultsPanel,
+)
+from scrapelab.ui.panels.thumbnail_cache import ThumbnailCache
 
 PAGE: Final[str] = "https://books.toscrape.com/catalogue/page-1.html"
 LEFT: Final[Qt.MouseButton] = Qt.MouseButton.LeftButton
@@ -49,6 +57,7 @@ SAVED_IMAGES: Final[Dataset] = Dataset(
     ((PAGE, PICTURE, "Cover", "C:/saved/cover.jpg"), (PAGE, PICTURE, "Cover again", "")),
 )
 SETTLE_MILLISECONDS: Final[int] = 20
+PICTURE_SIZE: Final[QSize] = QSize(120, 80)
 
 
 class RecordingResultsPanel(ResultsPanel):
@@ -58,13 +67,14 @@ class RecordingResultsPanel(ResultsPanel):
         opened: Every address ``open_in_browser`` was given, in order.
     """
 
-    def __init__(self, preview: PreviewPanel) -> None:
+    def __init__(self, preview: PreviewPanel, thumbnails: ThumbnailCache) -> None:
         """Build the panel with nothing opened yet.
 
         Args:
             preview: The preview panel shown in the first tab.
+            thumbnails: The cache of small pictures the tables use.
         """
-        super().__init__(preview)
+        super().__init__(preview, thumbnails)
         self.opened: list[str] = []
 
     def open_in_browser(self, address: str) -> bool:
@@ -123,17 +133,33 @@ def preview(qtbot: QtBot) -> PreviewPanel:
 
 
 @pytest.fixture
-def panel(qtbot: QtBot, preview: PreviewPanel) -> ResultsPanel:
+def downloads(tmp_path: Path) -> Path:
+    """Hand a test a downloads folder inside its own folder.
+
+    Args:
+        tmp_path: The test's own folder.
+
+    Returns:
+        The folder, created.
+    """
+    folder = tmp_path / "downloads"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def panel(qtbot: QtBot, preview: PreviewPanel, downloads: Path) -> ResultsPanel:
     """Hand a test a results panel that is closed after the test.
 
     Args:
         qtbot: pytest-qt's helper, which owns the widget.
         preview: The preview panel shown in the first tab.
+        downloads: The folder whose pictures the tables show.
 
     Returns:
         A new panel in its empty state.
     """
-    widget = RecordingResultsPanel(preview)
+    widget = RecordingResultsPanel(preview, ThumbnailCache(downloads))
     qtbot.addWidget(widget)
     return widget
 
@@ -357,9 +383,11 @@ class TestResultsPanelRefusal(ResultsPanelChecks):
     @pytest.mark.parametrize(
         "address", ["ftp://example.com/robots.txt", "file:///C:/robots.txt", "", "example.com"]
     )
-    def test_only_web_addresses_are_opened(self, preview: PreviewPanel, qtbot: QtBot, address: str) -> None:
+    def test_only_web_addresses_are_opened(
+        self, preview: PreviewPanel, qtbot: QtBot, downloads: Path, address: str
+    ) -> None:
         """The real panel refuses to open anything but an http or https address."""
-        real = ResultsPanel(preview)
+        real = ResultsPanel(preview, ThumbnailCache(downloads))
         qtbot.addWidget(real)
         assert not real.open_in_browser(address)
 
@@ -491,3 +519,83 @@ class TestResultsPanelSaveFiles(ResultsPanelChecks):
         panel.show_datasets((self._dataset("Links", 1),))
         with pytest.raises(ValueError, match="Images"):
             panel.replace_dataset(SAVED_IMAGES)
+
+
+class TestResultsPanelPictures(ResultsPanelChecks):
+    """Checks how a table of saved pictures is laid out, and the tabs brought into view."""
+
+    @staticmethod
+    def _saved_images(downloads: Path, rows: int) -> Dataset:
+        """An Images dataset with a ``file`` column of real pictures in the downloads folder."""
+        cells: list[tuple[str, ...]] = []
+        for number in range(rows):
+            path = downloads / "Images_1" / f"picture-{number}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            image = QImage(PICTURE_SIZE, QImage.Format.Format_RGB32)
+            image.fill(QColor("#336699"))
+            assert image.save(str(path))
+            cells.append((PAGE, PICTURE, f"Cover {number}", str(path)))
+        return Dataset("Images", DatasetKind.IMAGES, ("page_url", "src", "alt", "file"), tuple(cells))
+
+    @staticmethod
+    def _table(panel: ResultsPanel, index: int) -> QTableView:
+        """The table view of the dataset at one position, brought into view."""
+        names = [dataset.name for dataset in panel.datasets()]
+        assert 0 <= index < len(names)
+        panel.select_dataset(names[index])
+        tables = panel.findChildren(QTableView, "datasetTable")
+        shown = [table for table in tables if table.isVisibleTo(panel)]
+        assert len(shown) == 1
+        return shown[0]
+
+    def test_picture_column_comes_first_with_tall_rows(
+        self, panel: ResultsPanel, downloads: Path
+    ) -> None:
+        """The ``file`` column is shown first, wide enough, with rows tall enough for a picture."""
+        panel.show_datasets((self._saved_images(downloads, 2),))
+        table = self._table(panel, 0)
+        header = table.horizontalHeader()
+        assert header.logicalIndex(0) == 3
+        assert header.sectionSize(3) >= PICTURE_COLUMN_WIDTH
+        assert table.verticalHeader().defaultSectionSize() == PICTURE_ROW_HEIGHT
+        assert table.rowHeight(0) == PICTURE_ROW_HEIGHT
+        assert panel.datasets()[0].columns == ("page_url", "src", "alt", "file")
+
+    def test_plain_tables_look_as_before_after_pictures(
+        self, panel: ResultsPanel, downloads: Path
+    ) -> None:
+        """A table view reused for a dataset without pictures gets back its order and rows."""
+        panel.show_datasets((self._saved_images(downloads, 1),))
+        panel.show_datasets((self._dataset("Links", 3),))
+        table = self._table(panel, 0)
+        header = table.horizontalHeader()
+        assert [header.logicalIndex(visual) for visual in range(header.count())] == [0, 1]
+        assert table.verticalHeader().defaultSectionSize() < PICTURE_ROW_HEIGHT
+
+    def test_replaced_dataset_with_pictures_is_laid_out(
+        self, panel: ResultsPanel, downloads: Path
+    ) -> None:
+        """When the saved files come back, the replaced table shows the pictures first."""
+        images = self._saved_images(downloads, 2)
+        plain = Dataset("Images", DatasetKind.IMAGES, ("page_url", "src", "alt"), tuple(
+            row[:3] for row in images.rows
+        ))
+        panel.show_datasets((self._dataset("Links", 1), plain))
+        panel.select_dataset("Images")
+        panel.replace_dataset(images)
+        table = self._table(panel, 1)
+        assert table.horizontalHeader().logicalIndex(0) == 3
+        assert table.rowHeight(1) == PICTURE_ROW_HEIGHT
+
+    def test_show_preview_and_select_dataset(self, panel: ResultsPanel) -> None:
+        """``show_preview`` brings Live preview into view, ``select_dataset`` a named tab."""
+        panel.show_datasets((self._dataset("Links", 1), self._dataset("Headings", 2)))
+        panel.show_preview()
+        assert self._tabs(panel).currentIndex() == 0
+        assert panel.current_dataset() is None
+        panel.select_dataset("Headings")
+        assert self._tabs(panel).currentIndex() == 2
+        current = panel.current_dataset()
+        assert current is not None and current.name == "Headings"
+        with pytest.raises(ValueError, match="no dataset named 'Images'"):
+            panel.select_dataset("Images")
