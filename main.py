@@ -15,6 +15,7 @@ from scrapelab.core.crawl.console_app import (
 from scrapelab.core.crawl.console_observer import ConsoleObserver
 from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
+from scrapelab.core.downloads.download_service import DownloadService
 from scrapelab.core.exporters.csv_exporter import CsvExporter
 from scrapelab.core.exporters.export_service import ExportService
 from scrapelab.core.exporters.json_exporter import JsonExporter
@@ -31,14 +32,16 @@ DATA_FOLDER: Final[Path] = Path.home() / "scrapelab"
 RECIPES_FOLDER: Final[Path] = DATA_FOLDER / "recipes"
 HISTORY_FILE: Final[Path] = DATA_FOLDER / "history.json"
 EXPORTS_FOLDER: Final[Path] = DATA_FOLDER / "exports"
+DOWNLOADS_FOLDER: Final[Path] = DATA_FOLDER / "downloads"
 
 
 def main() -> int:
     """Build the shared objects, then run the console front end or the desktop window.
 
-    One HTTP session serves every run and is closed on exit. Recipes, run history and
-    exports live under ``DATA_FOLDER`` in the user's home folder; nothing is written there
-    until a recipe, a run record or an export is saved.
+    One HTTP session serves every run and every file download and is closed on exit.
+    Recipes, run history, exports and downloaded files live under ``DATA_FOLDER`` in the
+    user's home folder; nothing is written there until a recipe, a run record, an export
+    or a downloaded file is saved.
 
     ``--max-pages N`` and ``--next SELECTOR_OR_PATTERN`` shape a console run: how many
     pages it may scrape, and how the next page is found (a value containing ``{page}`` is
@@ -98,10 +101,11 @@ def main() -> int:
         )
         recipes = RecipeStore(RECIPES_FOLDER, JobCodec())
         history = HistoryStore(HISTORY_FILE)
+        downloads = DownloadService(session, DOWNLOADS_FOLDER)
         if arguments.headless is not None:
             console = ConsoleApp(service, ConsoleObserver())
             return console.run(arguments.headless, max_pages, next_page)
-        return DesktopApp(service, exports, recipes, history).run()
+        return DesktopApp(service, exports, recipes, history, downloads).run()
 
 
 if __name__ == "__main__":

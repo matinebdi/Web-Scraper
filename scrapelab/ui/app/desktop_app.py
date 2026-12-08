@@ -3,6 +3,7 @@ from typing import Final
 from PySide6.QtWidgets import QApplication
 
 from scrapelab.core.crawl.scrape_service import ScrapeService
+from scrapelab.core.downloads.download_service import DownloadService
 from scrapelab.core.exporters.export_service import ExportService
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.recipe_store import RecipeStore
@@ -17,6 +18,7 @@ from scrapelab.ui.panels.run_status_bar import RunStatusBar
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.setup_panel import SetupPanel
 from scrapelab.ui.panels.url_bar import UrlBar
+from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
 from scrapelab.ui.run.signal_observer import SignalObserver
@@ -26,14 +28,15 @@ QT_ARGUMENTS: Final[tuple[str, ...]] = ("scrapelab",)
 
 
 class DesktopApp:
-    """Builds the Qt application, the window with its panels, the runner and the controller.
+    """Builds the Qt application, the window with its panels, the runners and the controller.
 
     ``run`` then shows the window and runs the event loop until the window is closed.
     Building is kept apart from the event loop, so a test can build the whole window on
     the application it already has and inspect it without blocking. The window owns
-    every object it needs for its lifetime: the panels, the run signals, the runner and
-    the controller are its Qt children, and the controller keeps the theme manager and
-    the dialogs.
+    every object it needs for its lifetime: the panels, the run signals, the scrape
+    runner, the download runner and the controller are its Qt children, and the
+    controller keeps the theme manager and the dialogs. Both runners report through one
+    ``SignalObserver`` on the same ``RunSignals``.
     """
 
     def __init__(
@@ -42,6 +45,7 @@ class DesktopApp:
         exports: ExportService,
         recipes: RecipeStore,
         history: HistoryStore,
+        downloads: DownloadService,
     ) -> None:
         """Create the desktop front end; nothing is built until ``run``.
 
@@ -50,16 +54,20 @@ class DesktopApp:
             exports: Writes the results to files inside the export folder.
             recipes: Saves and loads recipes.
             history: Records every ended run.
+            downloads: Saves the files behind a column of addresses, on the download
+                runner's worker thread.
         """
         self._service: Final[ScrapeService] = service
         self._exports: Final[ExportService] = exports
         self._recipes: Final[RecipeStore] = recipes
         self._history: Final[HistoryStore] = history
+        self._downloads: Final[DownloadService] = downloads
 
     def run(self) -> int:
         """Show the window and run the event loop until the window is closed.
 
-        When the loop ends, any run still going is stopped and its thread waited for.
+        When the loop ends, any run or download still going is stopped and its thread
+        waited for.
 
         Returns:
             The process exit code the event loop ends with, 0 after a normal close.
@@ -73,7 +81,7 @@ class DesktopApp:
         window.show()
         code = app.exec()
         # Closing the window already stopped the run; this also covers a loop that ended
-        # another way, so the runner's thread never outlives the window that owns it.
+        # another way, so no runner's thread outlives the window that owns it.
         controller.shutdown()
         return code
 
@@ -95,7 +103,7 @@ class DesktopApp:
         return existing
 
     def _build(self, app: QApplication) -> tuple[MainWindow, WorkspaceController]:
-        """Build the theme, the panels, the window, the runner and the controller.
+        """Build the theme, the panels, the window, the runners and the controller.
 
         Nothing is shown and the event loop is not entered.
 
@@ -118,7 +126,9 @@ class DesktopApp:
         status = RunStatusBar()
         window = MainWindow(url_bar, setup, results, log, status)
         signals = RunSignals(window)
-        runner = ScrapeRunner(self._service, SignalObserver(signals), signals, window)
+        observer = SignalObserver(signals)
+        runner = ScrapeRunner(self._service, observer, signals, window)
+        download_runner = DownloadRunner(self._downloads, observer, signals, window)
         dialogs = UserDialogs(window, self._recipes, self._history)
         controller = WorkspaceController(
             window,
@@ -129,9 +139,11 @@ class DesktopApp:
             log,
             status,
             runner,
+            download_runner,
             signals,
             dialogs,
             self._exports,
+            self._downloads,
             self._recipes,
             self._history,
             theme,

@@ -3,16 +3,80 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QListWidget, QPushButton, QWidget
 from pytestqt.qtbot import QtBot
 
 from scrapelab.core.models import ExportFormat
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.job_codec import JobCodec
 from scrapelab.core.storage.recipe_store import RecipeStore
-from scrapelab.ui.dialogs.user_dialogs import UserDialogs
+from scrapelab.ui.dialogs.user_dialogs import DOWNLOAD_COLUMN_TITLE, UserDialogs
 
 FIXED_TIME: Final[datetime] = datetime(2026, 12, 7, 14, 2, 11)
+COLUMNS: Final[tuple[str, ...]] = ("href", "src")
+
+
+class DialogAnswerer(QObject):
+    """Answers the column dialog as soon as it is open, as a person would.
+
+    Attributes:
+        choice: The column to pick, or ``None`` to press Cancel.
+        answered: Whether a dialog was found and answered.
+    """
+
+    def __init__(self, parent: QWidget, choice: str | None) -> None:
+        """Prepare an answer for the next dialog of a window.
+
+        Args:
+            parent: The window the dialog belongs to.
+            choice: The column to pick, or ``None`` to press Cancel.
+        """
+        super().__init__()
+        self._parent: Final[QWidget] = parent
+        self.choice: str | None = choice
+        self.answered: bool = False
+
+    def answer(self) -> None:
+        """Pick the prepared column and press its button, or press Cancel, in the open dialog."""
+        dialog = self._parent.findChild(QDialog, "downloadColumnDialog")
+        choices = self._parent.findChild(QListWidget, "downloadColumnList")
+        if not isinstance(dialog, QDialog) or not isinstance(choices, QListWidget):
+            return
+        if not dialog.isVisible():
+            return
+        self.answered = True
+        if self.choice is None:
+            self._button(dialog, "downloadColumnCancel").click()
+            return
+        found = choices.findItems(self.choice, Qt.MatchFlag.MatchExactly)
+        assert len(found) == 1, f"the dialog lists {self.choice} once"
+        choices.setCurrentItem(found[0])
+        self._button(dialog, "downloadColumnAccept").click()
+
+    @staticmethod
+    def _button(dialog: QDialog, name: str) -> QPushButton:
+        """The dialog's push button with this object name."""
+        button = dialog.findChild(QPushButton, name)
+        assert isinstance(button, QPushButton), f"no button named {name}"
+        return button
+
+
+@pytest.fixture
+def dialogs(qtbot: QtBot, tmp_path: Path) -> UserDialogs:
+    """Hand a test an asker for a window of its own.
+
+    Args:
+        qtbot: pytest-qt's helper, which owns the window.
+        tmp_path: The test's own folder for the stores.
+
+    Returns:
+        The asker.
+    """
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    recipes = RecipeStore(tmp_path / "recipes", JobCodec())
+    return UserDialogs(parent, recipes, HistoryStore(tmp_path / "history.json"))
 
 
 class TestUserDialogs:
@@ -57,3 +121,47 @@ class TestUserDialogs:
         upper = UserDialogs._with_extension(tmp_path / "BOOKS.SQLITE", ExportFormat.SQLITE)
         assert lower == tmp_path / "books.json"
         assert upper == tmp_path / "BOOKS.SQLITE"
+
+
+class TestDownloadColumnDialog:
+    """Checks the small list dialog that asks which column's files to save."""
+
+    def test_dialog_lists_the_columns_under_its_title(self, dialogs: UserDialogs) -> None:
+        """The dialog is titled "Save files", lists every column and selects the first."""
+        dialog, choices = dialogs._column_dialog(COLUMNS)
+        assert dialog.windowTitle() == DOWNLOAD_COLUMN_TITLE == "Save files"
+        assert [choices.item(row).text() for row in range(choices.count())] == list(COLUMNS)
+        current = choices.currentItem()
+        assert current is not None and current.text() == COLUMNS[0]
+        assert dialog.isModal()
+        assert not dialog.isVisible()
+        accept = dialog.findChild(QPushButton, "downloadColumnAccept")
+        assert isinstance(accept, QPushButton)
+        assert accept.isDefault()
+        assert accept.property("role") == "primary"
+        dialog.deleteLater()
+
+    def test_no_columns_are_refused(self, dialogs: UserDialogs) -> None:
+        """There must be something to choose from."""
+        with pytest.raises(ValueError, match="no column"):
+            dialogs.choose_download_column(())
+
+    @pytest.mark.parametrize("choice", list(COLUMNS))
+    def test_chosen_column_is_returned(self, dialogs: UserDialogs, choice: str) -> None:
+        """The column the user picks and accepts comes back."""
+        answerer = self._answer_soon(dialogs, choice)
+        assert dialogs.choose_download_column(COLUMNS) == choice
+        assert answerer.answered
+
+    def test_cancel_returns_none(self, dialogs: UserDialogs) -> None:
+        """Cancelling the dialog chooses nothing."""
+        answerer = self._answer_soon(dialogs, None)
+        assert dialogs.choose_download_column(COLUMNS) is None
+        assert answerer.answered
+
+    @staticmethod
+    def _answer_soon(dialogs: UserDialogs, choice: str | None) -> DialogAnswerer:
+        """Have the dialog the asker opens next answered from the event loop it runs."""
+        answerer = DialogAnswerer(dialogs._parent, choice)
+        QTimer.singleShot(0, answerer.answer)
+        return answerer

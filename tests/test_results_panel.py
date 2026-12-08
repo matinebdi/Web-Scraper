@@ -2,7 +2,15 @@ from typing import Final
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel, QPlainTextEdit, QPushButton, QTabBar, QTableView, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QTabBar,
+    QTableView,
+    QWidget,
+)
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
@@ -10,7 +18,7 @@ from scrapelab.core.limits import MAX_DATASETS
 from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, RobotsVerdict
 from scrapelab.ui.panels.dataset_table_model import DatasetTableModel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
-from scrapelab.ui.panels.results_panel import ResultsPanel
+from scrapelab.ui.panels.results_panel import SAVE_FILES_TOOLTIP, ResultsPanel
 
 PAGE: Final[str] = "https://books.toscrape.com/catalogue/page-1.html"
 LEFT: Final[Qt.MouseButton] = Qt.MouseButton.LeftButton
@@ -25,6 +33,21 @@ EXPORT_BUTTONS: Final[tuple[tuple[str, ExportFormat], ...]] = (
     ("exportSqliteButton", ExportFormat.SQLITE),
 )
 GROWTH_STEPS: Final[int] = 10
+PANEL_WIDTH: Final[int] = 1_200
+PANEL_HEIGHT: Final[int] = 500
+PICTURE: Final[str] = "https://books.toscrape.com/media/cover.jpg"
+IMAGES: Final[Dataset] = Dataset(
+    "Images",
+    DatasetKind.IMAGES,
+    ("page_url", "src", "alt"),
+    ((PAGE, PICTURE, "Cover"), (PAGE, PICTURE, "Cover again")),
+)
+SAVED_IMAGES: Final[Dataset] = Dataset(
+    "Images",
+    DatasetKind.IMAGES,
+    ("page_url", "src", "alt", "file"),
+    ((PAGE, PICTURE, "Cover", "C:/saved/cover.jpg"), (PAGE, PICTURE, "Cover again", "")),
+)
 SETTLE_MILLISECONDS: Final[int] = 20
 
 
@@ -339,3 +362,132 @@ class TestResultsPanelRefusal(ResultsPanelChecks):
         real = ResultsPanel(preview)
         qtbot.addWidget(real)
         assert not real.open_in_browser(address)
+
+
+class TestResultsPanelSaveFiles(ResultsPanelChecks):
+    """Checks "Save files", the dataset in view, and replacing a dataset."""
+
+    def test_button_follows_the_export_buttons_with_a_tooltip(
+        self, panel: ResultsPanel, qtbot: QtBot
+    ) -> None:
+        """"Save files" sits right of the export buttons, set apart, and says what it does."""
+        panel.resize(PANEL_WIDTH, PANEL_HEIGHT)
+        panel.show_datasets((IMAGES,))
+        panel.show()
+        qtbot.waitExposed(panel)
+        button = self._child(panel, QPushButton, "saveFilesButton")
+        separator = self._child(panel, QFrame, "saveFilesSeparator")
+        sqlite = self._child(panel, QPushButton, "exportSqliteButton")
+        assert isinstance(button, QPushButton)
+        assert button.text() == "Save files"
+        assert button.toolTip() == SAVE_FILES_TOOLTIP
+        assert button.isVisible()
+        assert sqlite.geometry().right() < separator.geometry().left()
+        assert separator.geometry().right() < button.geometry().left()
+
+    def test_button_needs_an_address_column(self, panel: ResultsPanel) -> None:
+        """Data alone is not enough; the button works once address columns are named."""
+        button = self._child(panel, QPushButton, "saveFilesButton")
+        assert not button.isEnabled()
+        panel.show_datasets((IMAGES,))
+        assert not button.isEnabled()
+        panel.set_download_columns(("src",))
+        assert button.isEnabled()
+        panel.set_download_columns(())
+        assert not button.isEnabled()
+
+    def test_another_tab_forgets_the_columns(self, panel: ResultsPanel, qtbot: QtBot) -> None:
+        """Changing tabs disables the button and asks for the new dataset's columns."""
+        panel.show_datasets((IMAGES, self._dataset("Links", 2)))
+        panel.set_download_columns(("src",))
+        with qtbot.waitSignal(panel.current_dataset_changed):
+            self._tabs(panel).setCurrentIndex(2)
+        assert panel.current_dataset() == self._dataset("Links", 2)
+        assert not self._child(panel, QPushButton, "saveFilesButton").isEnabled()
+
+    def test_a_dataset_without_rows_cannot_save(self, panel: ResultsPanel) -> None:
+        """A dataset with no rows keeps the button off, whatever its columns."""
+        empty = Dataset("Images", DatasetKind.IMAGES, ("page_url", "src"), ())
+        panel.show_datasets((empty,))
+        panel.set_download_columns(("src",))
+        assert not self._child(panel, QPushButton, "saveFilesButton").isEnabled()
+
+    def test_button_is_off_while_running(self, panel: ResultsPanel) -> None:
+        """Nothing can be saved while a run or a download goes on."""
+        panel.show_datasets((IMAGES,))
+        panel.set_download_columns(("src",))
+        panel.set_running(True)
+        assert not self._child(panel, QPushButton, "saveFilesButton").isEnabled()
+        panel.set_running(False)
+        assert self._child(panel, QPushButton, "saveFilesButton").isEnabled()
+
+    def test_columns_of_another_dataset_are_refused(self, panel: ResultsPanel) -> None:
+        """Only columns of the dataset in view can be named."""
+        panel.show_datasets((IMAGES,))
+        with pytest.raises(ValueError, match="href"):
+            panel.set_download_columns(("href",))
+        panel.clear()
+        with pytest.raises(ValueError, match="src"):
+            panel.set_download_columns(("src",))
+
+    def test_current_dataset_follows_the_tab(self, panel: ResultsPanel) -> None:
+        """The dataset in view is the selected dataset tab's; ``None`` on any other tab."""
+        assert panel.current_dataset() is None
+        links = self._dataset("Links", 1)
+        panel.show_datasets((IMAGES, links))
+        assert panel.current_dataset() == IMAGES
+        self._tabs(panel).setCurrentIndex(2)
+        assert panel.current_dataset() == links
+        self._tabs(panel).setCurrentIndex(0)
+        assert panel.current_dataset() is None
+        panel.show_refusal(BLOCKED)
+        assert panel.current_dataset() is None
+
+    def test_button_announces_the_download(self, panel: ResultsPanel, qtbot: QtBot) -> None:
+        """Pressing "Save files" emits ``download_requested``."""
+        panel.show_datasets((IMAGES,))
+        panel.set_download_columns(("src",))
+        with qtbot.waitSignal(panel.download_requested):
+            QTest.mouseClick(self._child(panel, QPushButton, "saveFilesButton"), LEFT)
+
+    def test_replaced_dataset_shows_its_new_column_in_the_same_tab(
+        self, panel: ResultsPanel, qtbot: QtBot
+    ) -> None:
+        """The new version takes the old one's place and tab, which stays in view."""
+        links = self._dataset("Links", 1)
+        panel.show_datasets((links, IMAGES))
+        self._tabs(panel).setCurrentIndex(2)
+        panel.set_download_columns(("src",))
+        with qtbot.waitSignal(panel.current_dataset_changed):
+            panel.replace_dataset(SAVED_IMAGES)
+        assert self._tabs(panel).currentIndex() == 2
+        assert self._tab_texts(panel) == ["Live preview", "Links (1)", "Images (2)"]
+        assert panel.datasets() == (links, SAVED_IMAGES)
+        assert panel.current_dataset() == SAVED_IMAGES
+        tables = panel.findChildren(QTableView, "datasetTable")
+        tables = [table for table in tables if table.isVisibleTo(panel)]
+        assert len(tables) == 1
+        model = tables[0].model()
+        assert model.columnCount() == 4
+        assert model.headerData(3, Qt.Orientation.Horizontal) == "file"
+        summary = self._child(panel, QLabel, "datasetSummary")
+        assert isinstance(summary, QLabel)
+        assert summary.text() == "Images: 2 rows, 4 columns"
+        assert not self._child(panel, QPushButton, "saveFilesButton").isEnabled()
+
+    def test_replacing_while_the_preview_is_in_view_keeps_it(
+        self, panel: ResultsPanel, preview: PreviewPanel
+    ) -> None:
+        """A user watching the live preview is not pulled away by a replaced dataset."""
+        panel.show_datasets((IMAGES,))
+        self._tabs(panel).setCurrentIndex(0)
+        panel.replace_dataset(SAVED_IMAGES)
+        assert self._tabs(panel).currentIndex() == 0
+        assert preview.isVisibleTo(panel)
+        assert panel.datasets() == (SAVED_IMAGES,)
+
+    def test_replacing_an_unknown_dataset_is_refused(self, panel: ResultsPanel) -> None:
+        """Only a dataset that is shown can be replaced."""
+        panel.show_datasets((self._dataset("Links", 1),))
+        with pytest.raises(ValueError, match="Images"):
+            panel.replace_dataset(SAVED_IMAGES)

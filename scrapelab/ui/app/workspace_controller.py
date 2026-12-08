@@ -5,15 +5,17 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QObject, Qt
+from PySide6.QtCore import QObject, Qt, QThread
 
 from scrapelab.core.crawl.dataset_merger import DatasetMerger
+from scrapelab.core.downloads.download_service import DownloadService
 from scrapelab.core.errors import DataLimitError, ExportError, RunInProgressError, StorageError
 from scrapelab.core.exporters.export_service import ExportService
 from scrapelab.core.limits import DEFAULT_DELAY_SECONDS, RUNNER_STOP_TIMEOUT_SECONDS
 from scrapelab.core.models import (
     Dataset,
     DatasetKind,
+    DownloadResult,
     ExportFormat,
     ExtractMode,
     FetchedPage,
@@ -39,6 +41,7 @@ from scrapelab.ui.panels.results_panel import ResultsPanel
 from scrapelab.ui.panels.run_status_bar import RunStatusBar
 from scrapelab.ui.panels.setup_panel import SetupPanel
 from scrapelab.ui.panels.url_bar import UrlBar
+from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
 
@@ -51,6 +54,7 @@ ANALYSE_KINDS: Final[frozenset[DatasetKind]] = frozenset(
     kind for kind in DatasetKind if kind is not DatasetKind.RECORDS
 )
 SEPARATOR_TEXT: Final[str] = f"{'─' * 16}  New run  {'─' * 16}"
+DOWNLOAD_SEPARATOR_TEXT: Final[str] = f"{'─' * 16}  Saving files  {'─' * 16}"
 MAX_RECIPE_NAME_CHARS: Final[int] = 64
 NOT_NAME_CHARACTERS: Final[re.Pattern[str]] = re.compile(r"\W+")
 NAME_EDGE_CHARACTERS: Final[str] = "-_ "
@@ -60,6 +64,32 @@ RUN_IN_PROGRESS_MESSAGE: Final[str] = (
     "A run is still going. Press Stop, or wait for it to finish, before starting another."
 )
 STOP_MESSAGE: Final[str] = "Stopping: the run ends before its next page."
+DOWNLOAD_IN_PROGRESS_MESSAGE: Final[str] = (
+    "Files are being saved. Press Stop, or wait for it to finish, before starting a run."
+)
+DOWNLOAD_AGAIN_MESSAGE: Final[str] = (
+    "Files are already being saved. Press Stop, or wait for it to finish, before saving more."
+)
+RUN_BEFORE_DOWNLOAD_MESSAGE: Final[str] = (
+    "A run is still going. Press Stop, or wait for it to finish, before saving files."
+)
+NO_TABLE_MESSAGE: Final[str] = (
+    "No table with rows is in view. Open the tab of a table, then press Save files."
+)
+NO_ADDRESS_COLUMN_MESSAGE: Final[str] = (
+    "The table “{name}” has no column of web addresses, so there are no files to save."
+)
+DOWNLOAD_STARTED_MESSAGE: Final[str] = "Saving the files of the column “{column}” of “{name}”."
+DOWNLOAD_STOP_MESSAGE: Final[str] = "Stopping: saving ends before the next file."
+DOWNLOAD_NOT_SHOWN_MESSAGE: Final[str] = "The column of saved files could not be shown: {error}."
+UNEXPECTED_DOWNLOAD_LOG: Final[str] = "Saving the files stopped with an unexpected error: {error}"
+UNEXPECTED_DOWNLOAD_RESULT: Final[str] = "Saving the files stopped with an unexpected error."
+UNEXPECTED_DOWNLOAD_TITLE: Final[str] = "Saving files stopped"
+UNEXPECTED_DOWNLOAD_TEXT: Final[str] = (
+    "Saving the files stopped because of an unexpected error in Web Scraper: {error}\n\n"
+    "The table is shown as it was. Files saved until then stay in their folder inside "
+    "{root}. The details are in the activity log."
+)
 UNEXPECTED_ERROR_LOG: Final[str] = "The run stopped with an unexpected error: {error}"
 UNEXPECTED_ERROR_RESULT: Final[str] = "The run stopped with an unexpected error."
 UNEXPECTED_ERROR_TITLE: Final[str] = "The run stopped"
@@ -91,6 +121,9 @@ STORAGE_FAILED_TEXT: Final[str] = "The recipe could not be saved: {error}."
 SAVED_MESSAGE: Final[str] = "Saved the recipe “{name}” to {path}."
 SHUTDOWN_TIMEOUT_MESSAGE: Final[str] = (
     "The run did not stop within {seconds:.0f} seconds of closing the window."
+)
+DOWNLOAD_SHUTDOWN_TIMEOUT_MESSAGE: Final[str] = (
+    "Saving the files did not stop within {seconds:.0f} seconds of closing the window."
 )
 
 
@@ -125,8 +158,21 @@ class WorkspaceController(QObject):
     ended run is added to the history; a history that cannot be written becomes a warning
     line in the log. An unexpected error ending the run is also shown in a message box.
 
-    Closing the window hides it at once, then stops the run and waits for its thread (see
-    ``shutdown``), so a slow page never leaves a frozen window on the screen.
+    "Save files" downloads the files behind a column of addresses of the dataset in view
+    (``download_files``). Whenever the dataset in view changes and nothing is running, the
+    controller asks the download service which of its columns hold addresses and tells
+    the results panel, which enables "Save files" only for such a dataset. While files are
+    being saved the panels are in their running state, exactly as for a run, Stop stops
+    the download, each progress report becomes "File n of m" instead of "Page n of m", and
+    no run may start, as no download may start during a run. At its end the results show
+    the dataset with its new ``file`` column, so every later export includes it; the
+    status bar and one log line say how it ended. A download is not written to the
+    history and leaves the header's recipe name alone. A run started afterwards rebuilds
+    the results from its own data, without that column.
+
+    Closing the window hides it at once, then stops the run and the download and waits
+    for their threads (see ``shutdown``), so a slow page or file never leaves a frozen
+    window on the screen.
     """
 
     def __init__(
@@ -139,9 +185,11 @@ class WorkspaceController(QObject):
         log: LogPanel,
         status: RunStatusBar,
         runner: ScrapeRunner,
+        download_runner: DownloadRunner,
         signals: RunSignals,
         dialogs: UserDialogs,
         exports: ExportService,
+        downloads: DownloadService,
         recipes: RecipeStore,
         history: HistoryStore,
         theme: ThemeManager,
@@ -158,9 +206,11 @@ class WorkspaceController(QObject):
             log: The activity log.
             status: The status bar.
             runner: Runs each job on its worker thread.
-            signals: The signals the runner's observer emits on.
+            download_runner: Saves the files of a dataset on its worker thread.
+            signals: The signals both runners' observers emit on.
             dialogs: Asks the user every question and shows every message box.
             exports: Writes the shown datasets to files inside the export folder.
+            downloads: Says which columns of a dataset hold addresses of files to save.
             recipes: Saves recipes.
             history: Records every ended run.
             theme: Switches the application between light and dark.
@@ -175,8 +225,10 @@ class WorkspaceController(QObject):
         self._log_panel: Final[LogPanel] = log
         self._status: Final[RunStatusBar] = status
         self._runner: Final[ScrapeRunner] = runner
+        self._download_runner: Final[DownloadRunner] = download_runner
         self._dialogs: Final[UserDialogs] = dialogs
         self._exports: Final[ExportService] = exports
+        self._downloads: Final[DownloadService] = downloads
         self._recipes: Final[RecipeStore] = recipes
         self._history: Final[HistoryStore] = history
         self._theme: Final[ThemeManager] = theme
@@ -186,7 +238,9 @@ class WorkspaceController(QObject):
         self._display_full: bool = False
         self._pages_seen: int = 0
         self._blocking_verdict: RobotsVerdict | None = None
-        self._runs_started: int = 0
+        self._download: Dataset | None = None
+        self._busy: bool = False
+        self._starts: int = 0
         self._recipe: Recipe | None = None
         self._connect_requests()
         self._connect_run(signals)
@@ -243,15 +297,62 @@ class WorkspaceController(QObject):
             self._window.set_recipe_name(self._recipe.name, edited=job != self._recipe.job)
 
     def stop(self) -> None:
-        """Ask the current run to stop before its next page, and say so.
+        """Ask the current run, or the current download, to stop.
 
-        Nothing happens when no run is going.
+        A run ends before its next page, a download before its next file. The user is
+        told in the status bar and the log. Nothing happens when neither is going.
         """
+        if self._download is not None:
+            self._download_runner.stop()
+            self._status.showMessage(DOWNLOAD_STOP_MESSAGE, STATUS_MESSAGE_MS)
+            self._log(LogLevel.INFO, DOWNLOAD_STOP_MESSAGE)
+            return
         if self._job is None:
             return
         self._runner.stop()
         self._status.showMessage(STOP_MESSAGE, STATUS_MESSAGE_MS)
         self._log(LogLevel.INFO, STOP_MESSAGE)
+
+    def download_files(self) -> None:
+        """Save the files behind a column of addresses of the dataset in view.
+
+        With one address column the download starts at once; with several, the user is
+        asked which one, and a cancelled question starts nothing. No dataset with rows in
+        view, a dataset without an address column, and a start while a run or another
+        download is going start nothing and are told in the status bar and the log. While
+        the files are being saved the panels are in their running state and Stop stops
+        it; at the end the results show the dataset with its new ``file`` column.
+        """
+        if self._job is not None:
+            self._refuse_start(RUN_BEFORE_DOWNLOAD_MESSAGE)
+            return
+        if self._download is not None:
+            self._refuse_start(DOWNLOAD_AGAIN_MESSAGE)
+            return
+        dataset = self._results.current_dataset()
+        if dataset is None or not dataset.rows:
+            self._refuse_start(NO_TABLE_MESSAGE)
+            return
+        columns = self._downloads.address_columns(dataset)
+        if not columns:
+            self._refuse_start(NO_ADDRESS_COLUMN_MESSAGE.format(name=dataset.name))
+            return
+        column = columns[0] if len(columns) == 1 else self._dialogs.choose_download_column(columns)
+        if column is None:
+            return
+        try:
+            self._download_runner.start_download(dataset, column)
+        except RuntimeError:
+            self._refuse_start(DOWNLOAD_AGAIN_MESSAGE)
+            return
+        self._download = dataset
+        self._status.clearMessage()
+        self._status.show_saving()
+        self._set_running(True)
+        if self._starts > 0:
+            self._log(LogLevel.INFO, DOWNLOAD_SEPARATOR_TEXT)
+        self._starts += 1
+        self._log(LogLevel.INFO, DOWNLOAD_STARTED_MESSAGE.format(column=column, name=dataset.name))
 
     def export(self, export_format: ExportFormat) -> None:
         """Ask where to save, then export the datasets the results panel shows.
@@ -335,17 +436,23 @@ class WorkspaceController(QObject):
         self._theme.toggle()
 
     def shutdown(self) -> None:
-        """Hide the window, then stop the run and wait for its thread before it closes.
+        """Hide the window, then stop the run and the download and wait for their threads.
 
-        The window disappears at once, so the wait never shows as a frozen window. Waits
-        at most ``RUNNER_STOP_TIMEOUT_SECONDS``; the thread is never terminated. A thread
-        still running after the wait is logged.
+        The window disappears at once, so the wait never shows as a frozen window. Each
+        thread is waited for at most ``RUNNER_STOP_TIMEOUT_SECONDS``; neither is ever
+        terminated. A thread still running after its wait is logged.
         """
         self._window.hide()
         self._runner.stop()
-        if self._runner.wait(RUNNER_WAIT_MS):
+        self._download_runner.stop()
+        self._wait_for(self._runner, SHUTDOWN_TIMEOUT_MESSAGE)
+        self._wait_for(self._download_runner, DOWNLOAD_SHUTDOWN_TIMEOUT_MESSAGE)
+
+    def _wait_for(self, thread: QThread, timeout_message: str) -> None:
+        """Wait for a runner's thread to end, logging ``timeout_message`` when it does not."""
+        if thread.wait(RUNNER_WAIT_MS):
             return
-        message = SHUTDOWN_TIMEOUT_MESSAGE.format(seconds=RUNNER_STOP_TIMEOUT_SECONDS)
+        message = timeout_message.format(seconds=RUNNER_STOP_TIMEOUT_SECONDS)
         LOGGER.warning(message)
         self._log(LogLevel.WARNING, message)
 
@@ -355,6 +462,8 @@ class WorkspaceController(QObject):
         self._setup.run_requested.connect(self.run)
         self._setup.stop_requested.connect(self.stop)
         self._results.export_requested.connect(self.export)
+        self._results.download_requested.connect(self.download_files)
+        self._results.current_dataset_changed.connect(self._show_download_columns)
         self._results.new_address_requested.connect(self._url_bar.focus_address)
         self._window.open_recipe_requested.connect(self.open_recipe)
         self._window.save_recipe_requested.connect(self.save_recipe)
@@ -372,6 +481,7 @@ class WorkspaceController(QObject):
         signals.page_scraped.connect(self._on_page, queued)
         signals.run_completed.connect(self._on_completed, queued)
         signals.run_failed.connect(self._on_failed, queued)
+        signals.download_completed.connect(self._on_download_completed, queued)
 
     def _start(self, job: ScrapeJob) -> bool:
         """Hand a job to the runner, then reset the panels for the new run.
@@ -383,6 +493,9 @@ class WorkspaceController(QObject):
         Returns:
             Whether the runner accepted the job; a refusal has been told to the user.
         """
+        if self._download is not None:
+            self._refuse_start(DOWNLOAD_IN_PROGRESS_MESSAGE)
+            return False
         try:
             self._runner.start_job(job)
         except RunInProgressError:
@@ -400,16 +513,34 @@ class WorkspaceController(QObject):
         self._status.clearMessage()
         self._status.show_starting()
         self._set_running(True)
-        if self._runs_started > 0:
+        if self._starts > 0:
             self._log(LogLevel.INFO, SEPARATOR_TEXT)
-        self._runs_started += 1
+        self._starts += 1
         return True
 
     def _set_running(self, running: bool) -> None:
-        """Switch the setup panel, the address bar and the export buttons together."""
+        """Switch the setup panel, the address bar and the export buttons together.
+
+        Back to idle, the results panel is told again which columns of the dataset in
+        view hold addresses, since that is not worked out while something runs.
+        """
+        self._busy = running
         self._setup.set_running(running)
         self._url_bar.set_running(running)
         self._results.set_running(running)
+        if not running:
+            self._show_download_columns()
+
+    def _show_download_columns(self) -> None:
+        """Tell the results panel which columns of the dataset in view hold addresses.
+
+        Nothing is asked while a run or a download is going: "Save files" is off then,
+        and the columns are worked out once it has ended.
+        """
+        dataset = self._results.current_dataset()
+        if self._busy or dataset is None:
+            return
+        self._results.set_download_columns(self._downloads.address_columns(dataset))
 
     def _refuse_start(self, reason: str) -> None:
         """Tell the user, in the status bar and the log, why nothing was started."""
@@ -421,9 +552,12 @@ class WorkspaceController(QObject):
         """Add a line the run reported to the activity log."""
         self._log_panel.append(entry)
 
-    def _on_progress(self, page_number: int, max_pages: int) -> None:
-        """Show the page the run is working on."""
-        self._status.show_progress(page_number, max_pages)
+    def _on_progress(self, number: int, count: int) -> None:
+        """Show the page the run is working on, or the file the download is saving."""
+        if self._download is not None:
+            self._status.show_file_progress(number, count)
+            return
+        self._status.show_progress(number, count)
 
     def _on_robots(self, verdict: RobotsVerdict) -> None:
         """Show a robots.txt verdict on the chip and remember a refusal for the run's end."""
@@ -474,8 +608,42 @@ class WorkspaceController(QObject):
         self._set_running(False)
         self._record(result)
 
+    def _on_download_completed(self, result: DownloadResult) -> None:
+        """Show how saving the files ended and the dataset with its new column, then go idle.
+
+        A result arriving when no download is going is ignored.
+        """
+        if self._download is None:
+            return
+        self._download = None
+        self._status.clearMessage()
+        self._status.show_download_result(result)
+        try:
+            self._results.replace_dataset(result.dataset)
+        except ValueError as error:
+            self._log(LogLevel.WARNING, DOWNLOAD_NOT_SHOWN_MESSAGE.format(error=error))
+        self._set_running(False)
+        level = LogLevel.INFO if result.saved > 0 or result.cancelled else LogLevel.WARNING
+        self._log(level, result.message)
+
+    def _on_download_failed(self, error: str) -> None:
+        """Report a download ended by an unexpected error and return the panels to idle."""
+        self._download = None
+        self._log(LogLevel.ERROR, UNEXPECTED_DOWNLOAD_LOG.format(error=error))
+        self._status.clearMessage()
+        self._status.show_download_failed(UNEXPECTED_DOWNLOAD_RESULT)
+        self._set_running(False)
+        text = UNEXPECTED_DOWNLOAD_TEXT.format(error=error, root=self._downloads.root)
+        self._dialogs.show_message(UNEXPECTED_DOWNLOAD_TITLE, text)
+
     def _on_failed(self, error: str) -> None:
-        """Report a run ended by an unexpected error, end the live preview, re-enable Run."""
+        """Report a run, or a download, ended by an unexpected error, and re-enable Run.
+
+        A failed run also ends the live preview.
+        """
+        if self._download is not None:
+            self._on_download_failed(error)
+            return
         job = self._job
         self._job = None
         self._preview.end_run()

@@ -14,7 +14,7 @@ from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.exporters.csv_exporter import CsvExporter
 from scrapelab.core.exporters.export_service import ExportService
-from scrapelab.core.models import ExportFormat, RunStatus
+from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, RunStatus
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.job_codec import JobCodec
 from scrapelab.core.storage.recipe_store import RecipeStore
@@ -29,13 +29,22 @@ from scrapelab.ui.panels.results_panel import ResultsPanel
 from scrapelab.ui.panels.run_status_bar import RunStatusBar
 from scrapelab.ui.panels.setup_panel import NO_ADDRESS_MESSAGE, SetupPanel
 from scrapelab.ui.panels.url_bar import UrlBar
+from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
+from tests.support.fake_download_service import FakeDownloadService
 from tests.support.fake_driver_factory import FakeDriverFactory
 from tests.support.sample_site import SampleSite
 
 RUN_TIMEOUT_MS: Final[int] = 15_000
 THREAD_EXIT_TIMEOUT_MS: Final[int] = 5_000
+GALLERY: Final[str] = "https://example.com/gallery.html"
+IMAGES: Final[Dataset] = Dataset(
+    "Images",
+    DatasetKind.IMAGES,
+    ("page_url", "src", "alt"),
+    ((GALLERY, "https://example.com/a.png", "A"), (GALLERY, "https://example.com/b.png", "B")),
+)
 
 
 class BuiltApp:
@@ -45,19 +54,28 @@ class BuiltApp:
         window: The main window, not shown.
         controller: The controller connecting it.
         history: The history store the application records runs in.
+        downloads: The stand-in download service the application was given.
     """
 
-    def __init__(self, window: MainWindow, controller: WorkspaceController, history: HistoryStore) -> None:
+    def __init__(
+        self,
+        window: MainWindow,
+        controller: WorkspaceController,
+        history: HistoryStore,
+        downloads: FakeDownloadService,
+    ) -> None:
         """Keep what a test inspects.
 
         Args:
             window: The main window, not shown.
             controller: The controller connecting it.
             history: The history store the application records runs in.
+            downloads: The stand-in download service the application was given.
         """
         self.window = window
         self.controller = controller
         self.history = history
+        self.downloads = downloads
 
     def runner(self) -> ScrapeRunner:
         """Find the runner the window owns.
@@ -67,6 +85,16 @@ class BuiltApp:
         """
         found = self.window.findChild(ScrapeRunner)
         assert isinstance(found, ScrapeRunner), "the window owns a runner"
+        return found
+
+    def download_runner(self) -> DownloadRunner:
+        """Find the download runner the window owns.
+
+        Returns:
+            The download runner.
+        """
+        found = self.window.findChild(DownloadRunner)
+        assert isinstance(found, DownloadRunner), "the window owns a download runner"
         return found
 
     def run_button(self) -> QPushButton:
@@ -85,7 +113,8 @@ class BuiltApp:
         Returns:
             True once the run has ended and been shown.
         """
-        return self.run_button().isEnabled() and not self.runner().isRunning()
+        threads_ended = not self.runner().isRunning() and not self.download_runner().isRunning()
+        return self.run_button().isEnabled() and threads_ended
 
 
 @pytest.fixture
@@ -107,16 +136,20 @@ def built(qapp: QApplication, qtbot: QtBot, tmp_path: Path) -> Iterator[BuiltApp
     font = QFont(qapp.font())
     history = HistoryStore(tmp_path / "history.json")
     with requests.Session() as session:
+        downloads = FakeDownloadService(session, tmp_path / "downloads")
         app = DesktopApp(
             ScrapeService(JobPlanner(session, FakeDriverFactory(None))),
             ExportService(tmp_path / "exports", {ExportFormat.CSV: CsvExporter()}),
             RecipeStore(tmp_path / "recipes", JobCodec()),
             history,
+            downloads,
         )
         window, controller = app._build(DesktopApp._application())
-        yield BuiltApp(window, controller, history)
+        built_app = BuiltApp(window, controller, history, downloads)
+        yield built_app
         controller.shutdown()
-        assert BuiltApp(window, controller, history).runner().wait(THREAD_EXIT_TIMEOUT_MS)
+        assert built_app.runner().wait(THREAD_EXIT_TIMEOUT_MS)
+        assert built_app.download_runner().wait(THREAD_EXIT_TIMEOUT_MS)
         window.close()
         window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -134,7 +167,7 @@ class TestDesktopApp:
         assert DesktopApp._application() is qapp
 
     def test_build_gives_a_complete_hidden_window(self, built: BuiltApp) -> None:
-        """The window holds every panel and owns the signals, runner and controller."""
+        """The window holds every panel and owns the signals, both runners and the controller."""
         window = built.window
         assert not window.isVisible()
         assert built.controller.parent() is window
@@ -143,6 +176,7 @@ class TestDesktopApp:
         assert isinstance(window.statusBar(), RunStatusBar)
         assert isinstance(window.findChild(RunSignals), RunSignals)
         assert not built.runner().isRunning()
+        assert not built.download_runner().isRunning()
 
     def test_theme_is_applied_and_its_button_is_connected(
         self, built: BuiltApp, qapp: QApplication
@@ -181,3 +215,23 @@ class TestDesktopApp:
         assert isinstance(word, QLabel)
         assert word.text() == "Finished"
         assert [record.status for record in built.history.records()] == [RunStatus.COMPLETED]
+
+    def test_save_files_runs_through_the_download_runner(
+        self, built: BuiltApp, qtbot: QtBot
+    ) -> None:
+        """"Save files" reaches the controller, runs on the thread and shows the file column."""
+        results = built.window.findChild(ResultsPanel)
+        assert isinstance(results, ResultsPanel)
+        results.show_datasets((IMAGES,))
+        button = built.window.findChild(QPushButton, "saveFilesButton")
+        assert isinstance(button, QPushButton)
+        assert button.isEnabled()
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert not built.is_idle()
+        qtbot.waitUntil(built.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert built.downloads.calls == [("Images", "src")]
+        assert results.datasets()[0].columns[-1] == "file"
+        word = built.window.findChild(QLabel, "statusWord")
+        assert isinstance(word, QLabel)
+        assert word.text() == "Files saved"
+        assert built.history.records() == ()

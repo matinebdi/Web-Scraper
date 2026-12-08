@@ -6,13 +6,19 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QStatusBar, QWidget
 
 from scrapelab.core.limits import MAX_PAGES
-from scrapelab.core.models import RunStatus, ScrapeResult
+from scrapelab.core.models import DownloadResult, RunStatus, ScrapeResult
 from scrapelab.ui.panels.elided_label import ElidedLabel
 
 READY_TEXT: Final[str] = "Ready"
 STARTING_TEXT: Final[str] = "Starting…"
 RUNNING_TEXT: Final[str] = "Running"
 NOTHING_DOWNLOADED_TEXT: Final[str] = "Nothing downloaded"
+SAVING_TEXT: Final[str] = "Saving files"
+FILES_SAVED_TEXT: Final[str] = "Files saved"
+NO_FILES_SAVED_TEXT: Final[str] = "No files saved"
+DOWNLOAD_STOPPED_TEXT: Final[str] = "Stopped"
+DOWNLOAD_FAILED_TEXT: Final[str] = "Failed"
+FOLDER_NOTE: Final[str] = "{message} Folder: {folder}"
 PROGRESS_WIDTH: Final[int] = 160
 WIDGET_SPACING: Final[int] = 20
 PROGRESS_SPACING: Final[int] = 8
@@ -40,6 +46,10 @@ STATUS_TONES: Final[Mapping[RunStatus, str]] = MappingProxyType(
 
 class RunStatusBar(QStatusBar):
     """Shows the state of the run: status word, page progress, row count and a note.
+
+    The same places show the saving of a dataset's files: "Saving files" with "File n of
+    m" and the bar while it goes on, then how it ended. Saving files leaves the row count
+    as it was, because the rows do not change.
 
     The labels carry object names a test or a style sheet can find: ``statusWord`` (with
     the ``status`` role and a ``tone``), ``pageLabel``, ``runProgress``, ``rowLabel``
@@ -121,6 +131,81 @@ class RunStatusBar(QStatusBar):
             self._page.setText("1 page" if pages == 1 else f"{pages} pages")
             self.show_rows(sum(len(dataset.rows) for dataset in result.datasets))
         self._note.set_full_text(result.message)
+
+    def show_saving(self) -> None:
+        """Show "Saving files" with no progress or note, until the first file is reported.
+
+        The row count is kept as it was.
+        """
+        self._set_word(SAVING_TEXT, "ok")
+        self._page.clear()
+        self._page.setVisible(False)
+        self._progress.reset()
+        self._progress.setVisible(False)
+        self._note.set_full_text("")
+
+    def show_file_progress(self, file_number: int, file_count: int) -> None:
+        """Show that a file is being saved: "Saving files", the bar and "File n of m".
+
+        The row count is kept as it was.
+
+        Args:
+            file_number: The file now being saved, from 1 to ``file_count``.
+            file_count: The number of files to save, at least 1.
+
+        Raises:
+            ValueError: If either number is out of its range.
+        """
+        if file_count < 1:
+            raise ValueError(f"file_count must be at least 1, got {file_count}")
+        if not 1 <= file_number <= file_count:
+            raise ValueError(f"file_number must be between 1 and {file_count}, got {file_number}")
+        self._set_word(SAVING_TEXT, "ok")
+        self._page.setText(f"File {file_number} of {file_count}")
+        self._page.setVisible(True)
+        self._progress.setRange(0, file_count)
+        self._progress.setValue(file_number)
+        self._progress.setVisible(True)
+        self._note.set_full_text("")
+
+    def show_download_result(self, result: DownloadResult) -> None:
+        """Show how saving the files ended, with the folder in the note.
+
+        The word is "Stopped" when the user stopped it, otherwise "No files saved" when
+        none was saved, otherwise "Files saved". Beside it stands the number of files
+        saved. The note is the result's message, followed by the folder when the message
+        does not name it. The row count is kept as it was.
+
+        Args:
+            result: How saving the files ended.
+        """
+        if result.cancelled:
+            self._set_word(DOWNLOAD_STOPPED_TEXT, "warn")
+        elif result.saved == 0:
+            self._set_word(NO_FILES_SAVED_TEXT, "warn")
+        else:
+            self._set_word(FILES_SAVED_TEXT, "neutral")
+        self._progress.setVisible(False)
+        self._page.setText("1 file" if result.saved == 1 else f"{result.saved} files")
+        self._page.setVisible(result.saved > 0)
+        message = result.message.strip()
+        folder = str(result.folder)
+        note = message if folder in message else FOLDER_NOTE.format(message=message, folder=folder)
+        self._note.set_full_text(note)
+
+    def show_download_failed(self, message: str) -> None:
+        """Show that saving the files ended with an unexpected error.
+
+        The row count is kept as it was.
+
+        Args:
+            message: One sentence for the user, shown in the note.
+        """
+        self._set_word(DOWNLOAD_FAILED_TEXT, "bad")
+        self._progress.setVisible(False)
+        self._page.clear()
+        self._page.setVisible(False)
+        self._note.set_full_text(message)
 
     def show_idle(self) -> None:
         """Reset to "Ready" with no progress, rows or note."""

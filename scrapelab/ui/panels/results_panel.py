@@ -36,6 +36,12 @@ EXPORT_CHOICES: Final[tuple[tuple[ExportFormat, str, str], ...]] = (
     (ExportFormat.XLSX, "Excel", "exportExcelButton"),
     (ExportFormat.SQLITE, "SQLite", "exportSqliteButton"),
 )
+SAVE_FILES_TEXT: Final[str] = "Save files"
+SAVE_FILES_TOOLTIP: Final[str] = (
+    "Download the files behind this table's addresses into a folder, and add their paths "
+    "as a column."
+)
+SAVE_FILES_GAP: Final[int] = 8
 EMPTY_TITLE: Final[str] = "No results yet"
 EMPTY_HINT: Final[str] = (
     "Type a page address above, choose what to extract on the left, then press Analyse "
@@ -82,6 +88,13 @@ class ResultsPanel(QWidget):
     when robots.txt blocked the address. Above the tables sits the export row: a short
     summary of the selected dataset and the CSV, JSON, Excel and SQLite buttons, which
     are enabled only while datasets are shown and no run is going (``set_running``).
+    After them, set apart by a gap and a thin line, comes "Save files", which asks for
+    the files behind the addresses of the dataset in view. It is enabled only when that
+    dataset has rows, someone has said through ``set_download_columns`` that it has a
+    column of addresses, and nothing is running. Whenever the dataset in view may have
+    changed (another tab, new datasets, a replaced dataset, the empty state or the
+    refusal), the panel forgets those columns and emits ``current_dataset_changed``, so
+    the owner can say again which columns of the new one hold addresses.
 
     The refusal card ends with two buttons: "View robots.txt" opens the robots.txt that
     refused the address in the user's web browser (it is hidden when the verdict names
@@ -94,7 +107,8 @@ class ResultsPanel(QWidget):
 
     Child object names: ``resultTabs`` (the tab bar), ``resultPages``, ``exportRow``,
     ``datasetSummary``, ``exportCsvButton``, ``exportJsonButton``, ``exportExcelButton``,
-    ``exportSqliteButton``, ``resultsEmpty`` (with ``emptyTitle`` and ``emptyHint``),
+    ``exportSqliteButton``, ``saveFilesSeparator``, ``saveFilesButton``, ``resultsEmpty``
+    (with ``emptyTitle`` and ``emptyHint``),
     ``datasetPage`` and ``datasetTable`` (one per dataset), and ``refusalView`` (a scroll
     area, so the card is never squeezed in a short window, holding ``refusalContent``
     with ``refusalChip``, ``refusalTitle``, ``refusalAddress``, ``refusalRuleLabel``,
@@ -104,10 +118,16 @@ class ResultsPanel(QWidget):
     Attributes:
         export_requested: Emitted with the ``ExportFormat`` of the button the user pressed.
         new_address_requested: Emitted when the user presses "Enter another address".
+        download_requested: Emitted when the user presses "Save files" for the dataset in
+            view.
+        current_dataset_changed: Emitted, with no value, each time the dataset in view
+            may have changed; ``current_dataset()`` then gives the new one, or ``None``.
     """
 
     export_requested = Signal(object)
     new_address_requested = Signal()
+    download_requested = Signal()
+    current_dataset_changed = Signal()
 
     def __init__(self, preview: PreviewPanel, parent: QWidget | None = None) -> None:
         """Build the panel showing the empty state.
@@ -126,6 +146,8 @@ class ResultsPanel(QWidget):
         self._export_row: Final[QWidget] = QWidget(self)
         self._summary: Final[QLabel] = QLabel(self._export_row)
         self._exports: Final[QButtonGroup] = QButtonGroup(self)
+        self._save_button: Final[QPushButton] = QPushButton(SAVE_FILES_TEXT, self._export_row)
+        self._download_columns: tuple[str, ...] = ()
         self._empty_page: Final[QWidget] = QWidget(self._pages)
         self._refusal_view: Final[QScrollArea] = QScrollArea(self._pages)
         self._refusal_page: Final[QWidget] = QWidget(self._refusal_view)
@@ -143,6 +165,7 @@ class ResultsPanel(QWidget):
         self._build()
         self._tabs.currentChanged.connect(self._show_tab)
         self._exports.idClicked.connect(self._request_export)
+        self._save_button.clicked.connect(self._request_download)
         self._robots_button.clicked.connect(self.open_robots_txt)
         self._another_button.clicked.connect(self._request_new_address)
         self._show_other_page(self._empty_page, EMPTY_TAB_TEXT, select=True)
@@ -223,13 +246,73 @@ class ResultsPanel(QWidget):
         self._show_other_page(self._empty_page, EMPTY_TAB_TEXT, select=False)
 
     def set_running(self, running: bool) -> None:
-        """Disable the export buttons while a run is going; after it, enable them for data.
+        """Disable export and "Save files" while a run or a download is going.
+
+        Afterwards the export buttons are enabled again for data, and "Save files" for a
+        dataset in view with rows and a column of addresses.
 
         Args:
-            running: Whether a run is going on.
+            running: Whether a run or a download is going on.
         """
         self._running = running
         self._update_exports()
+
+    def current_dataset(self) -> Dataset | None:
+        """Give the dataset of the tab in view.
+
+        Returns:
+            The dataset, or ``None`` when the Live preview, the empty state or the refusal
+            is in view.
+        """
+        dataset_index = self._tabs.currentIndex() - FIRST_RESULT_TAB
+        if 0 <= dataset_index < len(self._datasets):
+            return self._datasets[dataset_index]
+        return None
+
+    def set_download_columns(self, columns: tuple[str, ...]) -> None:
+        """Say which columns of the dataset in view hold addresses of files to save.
+
+        "Save files" works only when there is at least one. The columns are forgotten as
+        soon as the dataset in view changes.
+
+        Args:
+            columns: Columns of the dataset in view; empty when it has none or no dataset
+                is in view.
+
+        Raises:
+            ValueError: If a column is not one of the dataset in view.
+        """
+        dataset = self.current_dataset()
+        known = dataset.columns if dataset is not None else ()
+        unknown = [column for column in columns if column not in known]
+        if unknown:
+            raise ValueError(f"the dataset in view has no column {unknown[0]!r}")
+        self._download_columns = tuple(columns)
+        self._update_exports()
+
+    def replace_dataset(self, dataset: Dataset) -> None:
+        """Show a dataset in place of the shown one with the same name.
+
+        This is how a dataset comes back with its ``file`` column after its files were
+        saved. The tab in view stays in view, and ``datasets()`` gives the new dataset
+        from now on, so an export includes the new column.
+
+        Args:
+            dataset: The new version of a dataset that is shown.
+
+        Raises:
+            ValueError: If no dataset of that name is shown.
+        """
+        names = [shown.name for shown in self._datasets]
+        if dataset.name not in names:
+            raise ValueError(f"no dataset named {dataset.name!r} is shown")
+        index = names.index(dataset.name)
+        refit = dataset.columns != self._datasets[index].columns
+        self._fill_table_page(index, dataset, refit=refit)
+        self._datasets = self._datasets[:index] + (dataset,) + self._datasets[index + 1 :]
+        tab = FIRST_RESULT_TAB + index
+        self._tabs.setTabText(tab, f"{dataset.name} ({len(dataset.rows):,})")
+        self._show_tab(self._tabs.currentIndex())
 
     def open_robots_txt(self) -> None:
         """Open the robots.txt of the refusal shown in the user's web browser.
@@ -282,7 +365,7 @@ class ResultsPanel(QWidget):
         layout.addWidget(self._pages, 1)
 
     def _build_export_row(self) -> QWidget:
-        """Build the summary on the left and the Export buttons on the right."""
+        """Build the summary on the left, the Export buttons and "Save files" on the right."""
         self._export_row.setObjectName("exportRow")
         self._summary.setObjectName("datasetSummary")
         self._summary.setProperty("role", "strong")
@@ -299,6 +382,16 @@ class ResultsPanel(QWidget):
             button.setObjectName(name)
             self._exports.addButton(button, button_id)
             row.addWidget(button)
+        separator = QFrame(self._export_row)
+        separator.setObjectName("saveFilesSeparator")
+        separator.setFrameShape(QFrame.Shape.VLine)
+        separator.setFrameShadow(QFrame.Shadow.Sunken)
+        row.addSpacing(SAVE_FILES_GAP)
+        row.addWidget(separator)
+        row.addSpacing(SAVE_FILES_GAP)
+        self._save_button.setObjectName("saveFilesButton")
+        self._save_button.setToolTip(SAVE_FILES_TOOLTIP)
+        row.addWidget(self._save_button)
         return self._export_row
 
     def _build_empty_page(self) -> QWidget:
@@ -500,7 +593,11 @@ class ResultsPanel(QWidget):
         self._show_tab(target)
 
     def _show_tab(self, index: int) -> None:
-        """Show the page of a tab, with the export row above dataset tables only."""
+        """Show the page of a tab, with the export row above dataset tables only.
+
+        The address columns of the dataset that was in view are forgotten, and
+        ``current_dataset_changed`` asks for those of the one in view now.
+        """
         dataset_index = index - FIRST_RESULT_TAB
         on_dataset = 0 <= dataset_index < len(self._datasets)
         if index == PREVIEW_TAB:
@@ -512,6 +609,9 @@ class ResultsPanel(QWidget):
         self._export_row.setVisible(on_dataset)
         if on_dataset:
             self._summary.setText(self._summary_text(self._datasets[dataset_index]))
+        self._download_columns = ()
+        self._update_exports()
+        self.current_dataset_changed.emit()
 
     def _selected_dataset_name(self) -> str:
         """Name of the dataset whose tab is selected; empty when another tab is."""
@@ -521,10 +621,14 @@ class ResultsPanel(QWidget):
         return ""
 
     def _update_exports(self) -> None:
-        """Enable the four export buttons while datasets are shown and no run is going."""
+        """Enable the export buttons and "Save files" when they can work and nothing runs."""
         enabled = bool(self._datasets) and not self._running
         for button in self._exports.buttons():
             button.setEnabled(enabled)
+        dataset = self.current_dataset()
+        has_rows = dataset is not None and bool(dataset.rows)
+        can_save = has_rows and bool(self._download_columns)
+        self._save_button.setEnabled(can_save and not self._running)
 
     def _fit_rule_height(self, rule: str) -> None:
         """Make the rule box tall enough for the rule, up to ``MAX_RULE_LINES`` lines."""
@@ -543,6 +647,10 @@ class ResultsPanel(QWidget):
         """Whether an address is a valid http or https address with a host."""
         url = QUrl(address.strip(), QUrl.ParsingMode.StrictMode)
         return url.isValid() and url.scheme().lower() in WEB_SCHEMES and bool(url.host())
+
+    def _request_download(self) -> None:
+        """Announce that the user pressed "Save files"."""
+        self.download_requested.emit()
 
     def _request_export(self, button_id: int) -> None:
         """Announce the format of the export button the user pressed."""

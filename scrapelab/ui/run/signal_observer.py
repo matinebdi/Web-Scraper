@@ -10,8 +10,9 @@ class SignalObserver(CrawlObserver):
 
     It is the adapter between the core and Qt: the core only knows ``CrawlObserver``, and
     this class is not a ``QObject``. Its methods are called on the worker thread that runs
-    the crawl. Emitting a signal is thread-safe and returns at once; receivers connected
-    with ``Qt.ConnectionType.QueuedConnection`` run later on the window's thread.
+    the crawl, or the download of a dataset's files. Emitting a signal is thread-safe and
+    returns at once; receivers connected with ``Qt.ConnectionType.QueuedConnection`` run
+    later on the window's thread.
     """
 
     def __init__(self, signals: RunSignals) -> None:
@@ -32,6 +33,9 @@ class SignalObserver(CrawlObserver):
 
     def progress(self, page_number: int, max_pages: int) -> None:
         """Emit ``progress_changed`` with the page now being worked on.
+
+        A download reports through the same method, with the file now being saved and
+        the number of files to save.
 
         Args:
             page_number: Position of the page in the run, starting at 1.

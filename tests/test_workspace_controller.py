@@ -1,3 +1,4 @@
+import csv
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -53,12 +54,19 @@ from scrapelab.ui.app.main_window import NO_RECIPE_TEXT, MainWindow
 from scrapelab.ui.app.theme import Theme
 from scrapelab.ui.app.theme_manager import ThemeManager
 from scrapelab.ui.app.workspace_controller import (
+    DOWNLOAD_IN_PROGRESS_MESSAGE,
+    DOWNLOAD_SEPARATOR_TEXT,
+    DOWNLOAD_STOP_MESSAGE,
     EXPORT_FAILED_TITLE,
+    NO_ADDRESS_COLUMN_MESSAGE,
+    NO_TABLE_MESSAGE,
+    RUN_BEFORE_DOWNLOAD_MESSAGE,
     NOTHING_TO_EXPORT_TITLE,
     RUN_IN_PROGRESS_MESSAGE,
     SAVE_FAILED_TITLE,
     SEPARATOR_TEXT,
     STOP_MESSAGE,
+    UNEXPECTED_DOWNLOAD_TITLE,
     UNEXPECTED_ERROR_TITLE,
     WorkspaceController,
 )
@@ -70,9 +78,11 @@ from scrapelab.ui.panels.run_status_bar import STARTING_TEXT, STATUS_WORDS, RunS
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.setup_panel import NO_ADDRESS_MESSAGE, NO_ITEM_MESSAGE, SetupPanel
 from scrapelab.ui.panels.url_bar import ALLOWED_TEXT, BLOCKED_TEXT, UrlBar
+from scrapelab.ui.run.download_runner import DownloadRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
 from scrapelab.ui.run.signal_observer import SignalObserver
+from tests.support.fake_download_service import DOWNLOAD_BUG_TEXT, FakeDownloadService
 from tests.support.fake_driver_factory import FakeDriverFactory
 from tests.support.sample_site import SampleSite
 
@@ -110,6 +120,36 @@ SHOWN_DATASETS: Final[tuple[Dataset, ...]] = (
     ),
     Dataset("Links", DatasetKind.LINKS, ("page_url", "text"), (("https://example.com/", "Next"),)),
 )
+
+
+GALLERY: Final[str] = "https://example.com/gallery.html"
+PICTURES: Final[tuple[str, ...]] = (
+    "https://example.com/a.png",
+    "https://example.com/b.png",
+    "https://example.com/c.png",
+)
+IMAGES: Final[Dataset] = Dataset(
+    "Images",
+    DatasetKind.IMAGES,
+    ("page_url", "src", "alt"),
+    tuple((GALLERY, picture, f"Picture {number}") for number, picture in enumerate(PICTURES)),
+)
+HEADINGS: Final[Dataset] = Dataset(
+    "Headings", DatasetKind.HEADINGS, ("page_url", "text"), ((GALLERY, "Gallery"),)
+)
+NO_IMAGES: Final[Dataset] = Dataset("Images", DatasetKind.IMAGES, ("page_url", "src", "alt"), ())
+PRODUCTS: Final[Dataset] = Dataset(
+    "Records",
+    DatasetKind.RECORDS,
+    ("page_url", "title", "link", "picture"),
+    (
+        (GALLERY, "Oak Side Table", "https://example.com/oak.html", PICTURES[0]),
+        (GALLERY, "Linen Cushion", "https://example.com/linen.html", PICTURES[1]),
+    ),
+)
+SAVE_BUTTON: Final[str] = "saveFilesButton"
+DOWNLOAD_EXPORT_NAME: Final[str] = "saved.csv"
+LAST_FILE_TEXT: Final[str] = f"File {len(PICTURES)} of {len(PICTURES)}"
 
 
 class FailsOnceService(ScrapeService):
@@ -187,7 +227,10 @@ class FakeUserDialogs(UserDialogs):
         recipe_name: The answer to "which name"; ``None`` answers as a cancel.
         recipe_to_open: Name of the saved recipe "chosen" in the recipe dialog, loaded
             from the store; ``None`` answers as a cancel.
+        download_column: The answer to "which column's files"; ``None`` answers as a
+            cancel.
         export_folders: Every folder an export question started in.
+        column_questions: Every set of columns the user was asked to choose from.
         name_suggestions: Every name suggested to the user.
         messages: Every message box shown, as title and text.
         history_shown: How many times the history dialog was shown.
@@ -206,7 +249,9 @@ class FakeUserDialogs(UserDialogs):
         self.export_path: Path | None = None
         self.recipe_name: str | None = None
         self.recipe_to_open: str | None = None
+        self.download_column: str | None = None
         self.export_folders: list[Path] = []
+        self.column_questions: list[tuple[str, ...]] = []
         self.name_suggestions: list[str] = []
         self.messages: list[tuple[str, str]] = []
         self.history_shown: int = 0
@@ -224,6 +269,18 @@ class FakeUserDialogs(UserDialogs):
         self.export_folders.append(folder)
         folder.mkdir(parents=True, exist_ok=True)
         return self.export_path
+
+    def choose_download_column(self, columns: tuple[str, ...]) -> str | None:
+        """Record the columns offered and give the prepared column.
+
+        Args:
+            columns: The columns the user is asked to choose from.
+
+        Returns:
+            The prepared ``download_column``.
+        """
+        self.column_questions.append(columns)
+        return self.download_column
 
     def ask_recipe_name(self, suggestion: str) -> str | None:
         """Record the suggestion and give the prepared name.
@@ -274,6 +331,8 @@ class Workspace:
         window: The main window.
         signals: The run's signals.
         runner: The real runner.
+        downloads: The stand-in download service, which saves nothing.
+        download_runner: The real download runner.
         dialogs: The stand-in asker.
         exports: The export service, rooted in the test's folder.
         recipes: The recipe store, in the test's folder.
@@ -282,11 +341,18 @@ class Workspace:
         controller: The controller under test.
     """
 
-    def __init__(self, service: ScrapeService, folder: Path, app: QApplication) -> None:
+    def __init__(
+        self,
+        service: ScrapeService,
+        downloads: FakeDownloadService,
+        folder: Path,
+        app: QApplication,
+    ) -> None:
         """Build everything around one service, with every file under one folder.
 
         Args:
             service: Runs the jobs.
+            downloads: Pretends to save the files of a dataset.
             folder: Where exports, recipes and history are written.
             app: The application the theme is applied to.
         """
@@ -299,6 +365,8 @@ class Workspace:
         self.window = MainWindow(self.url_bar, self.setup, self.results, self.log, self.status)
         self.signals = RunSignals(self.window)
         self.runner = self._new_runner(service)
+        self.downloads = downloads
+        self.download_runner = DownloadRunner(downloads, SignalObserver(self.signals), self.signals)
         self.recipes = RecipeStore(folder / "recipes", JobCodec())
         self.history = HistoryStore(folder / "history.json")
         self.dialogs = FakeUserDialogs(self.window, self.recipes, self.history)
@@ -321,9 +389,11 @@ class Workspace:
             self.log,
             self.status,
             self.runner,
+            self.download_runner,
             self.signals,
             self.dialogs,
             self.exports,
+            self.downloads,
             self.recipes,
             self.history,
             self.theme,
@@ -342,12 +412,13 @@ class Workspace:
         return ScrapeRunner(service, SignalObserver(self.signals), self.signals)
 
     def is_idle(self) -> bool:
-        """Tell whether no run is going and Run is enabled again.
+        """Tell whether no run or download is going and Run is enabled again.
 
         Returns:
-            True once the run has ended and been shown.
+            True once the run or the download has ended and been shown.
         """
-        return self._button("runButton").isEnabled() and not self.runner.isRunning()
+        threads_ended = not self.runner.isRunning() and not self.download_runner.isRunning()
+        return self._button("runButton").isEnabled() and threads_ended
 
     def has_results(self) -> bool:
         """Tell whether the results panel shows at least one dataset.
@@ -425,6 +496,43 @@ class Workspace:
         """
         return self._button(name).isEnabled()
 
+    def label_text(self, name: str) -> str:
+        """Read the label with this object name.
+
+        Args:
+            name: The label's object name, such as ``pageLabel``.
+
+        Returns:
+            The label's text.
+        """
+        return self._label(name).text()
+
+    def note(self) -> str:
+        """Read the whole note on the right of the status bar.
+
+        Returns:
+            The note's full text, as its tooltip holds it.
+        """
+        return self._label("statusNote").toolTip()
+
+    def select_tab(self, index: int) -> None:
+        """Select a results tab, as a click on it would.
+
+        Args:
+            index: The tab's position; 0 is Live preview.
+        """
+        tabs = self.window.findChild(QTabBar, "resultTabs")
+        assert isinstance(tabs, QTabBar), "the results panel has a tab bar"
+        tabs.setCurrentIndex(index)
+
+    def is_saving(self) -> bool:
+        """Tell whether the status bar reports a file being saved.
+
+        Returns:
+            True once "File n of m" is shown.
+        """
+        return self.label_text("pageLabel").startswith("File ")
+
     def header(self) -> str:
         """Read the recipe name the header shows.
 
@@ -452,9 +560,10 @@ class Workspace:
         QTest.mouseClick(self._button(name), Qt.MouseButton.LeftButton)
 
     def close(self) -> None:
-        """Stop the run, close the window and delete every widget at once."""
+        """Stop the run and the download, close the window and delete every widget at once."""
         self.controller.shutdown()
         assert self.runner.wait(THREAD_EXIT_TIMEOUT_MS), "the runner thread did not end"
+        assert self.download_runner.wait(THREAD_EXIT_TIMEOUT_MS), "the download did not end"
         self.window.close()
         self.window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -479,15 +588,22 @@ class WatchedWorkspace(Workspace):
         watching_runner: The runner, typed as the watching kind.
     """
 
-    def __init__(self, service: ScrapeService, folder: Path, app: QApplication) -> None:
+    def __init__(
+        self,
+        service: ScrapeService,
+        downloads: FakeDownloadService,
+        folder: Path,
+        app: QApplication,
+    ) -> None:
         """Build the workspace around a watching runner.
 
         Args:
             service: Runs the jobs.
+            downloads: Pretends to save the files of a dataset.
             folder: Where exports, recipes and history are written.
             app: The application the theme is applied to.
         """
-        super().__init__(service, folder, app)
+        super().__init__(service, downloads, folder, app)
         assert isinstance(self.runner, WaitWatchingRunner)
         self.watching_runner: WaitWatchingRunner = self.runner
 
@@ -539,7 +655,8 @@ def workspace(
         The workspace, idle.
     """
     service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
-    built = Workspace(service, tmp_path, app_look)
+    downloads = FakeDownloadService(http_session, tmp_path / "downloads")
+    built = Workspace(service, downloads, tmp_path, app_look)
     yield built
     built.close()
 
@@ -560,7 +677,8 @@ def failing_workspace(
         The workspace, idle.
     """
     service = FailsOnceService(JobPlanner(http_session, FakeDriverFactory(None)))
-    built = Workspace(service, tmp_path, app_look)
+    downloads = FakeDownloadService(http_session, tmp_path / "downloads")
+    built = Workspace(service, downloads, tmp_path, app_look)
     yield built
     built.close()
 
@@ -581,7 +699,8 @@ def watched_workspace(
         The workspace, idle.
     """
     service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
-    built = WatchedWorkspace(service, tmp_path, app_look)
+    downloads = FakeDownloadService(http_session, tmp_path / "downloads")
+    built = WatchedWorkspace(service, downloads, tmp_path, app_look)
     yield built
     built.close()
 
@@ -1149,3 +1268,286 @@ class TestRecipesAndHeader:
         label = workspace.window.findChild(QLabel, "recipeName")
         assert isinstance(label, QLabel)
         return label.text()
+
+
+class LabelProbe:
+    """Tells, for ``waitUntil``, whether the status bar's page label reads a given text."""
+
+    def __init__(self, workspace: Workspace, text: str) -> None:
+        """Watch the page label of one workspace.
+
+        Args:
+            workspace: The workspace whose status bar is read.
+            text: The text waited for, such as "File 3 of 3".
+        """
+        self._workspace: Final[Workspace] = workspace
+        self._text: Final[str] = text
+
+    def reads(self) -> bool:
+        """Tell whether the label reads the text.
+
+        Returns:
+            True once it does.
+        """
+        return self._workspace.label_text("pageLabel") == self._text
+
+
+class TestSaveFiles:
+    """"Save files": when it works, how it starts and stops, and what it leaves behind."""
+
+    def test_button_follows_the_dataset_in_view(self, workspace: Workspace) -> None:
+        """The button works on a tab with addresses only, and follows tab changes."""
+        assert not workspace.is_enabled(SAVE_BUTTON)
+        workspace.results.show_datasets((IMAGES, HEADINGS))
+        assert workspace.is_enabled(SAVE_BUTTON)
+        workspace.select_tab(2)
+        assert not workspace.is_enabled(SAVE_BUTTON)
+        workspace.select_tab(0)
+        assert workspace.results.current_dataset() is None
+        workspace.select_tab(1)
+        assert workspace.is_enabled(SAVE_BUTTON)
+
+    def test_button_is_off_for_empty_results_and_the_refusal(self, workspace: Workspace) -> None:
+        """A dataset without rows, the empty state and the refusal give nothing to save."""
+        workspace.results.show_datasets((NO_IMAGES,))
+        assert not workspace.is_enabled(SAVE_BUTTON)
+        workspace.results.clear()
+        assert not workspace.is_enabled(SAVE_BUTTON)
+        verdict = RobotsVerdict(GALLERY, False, "https://example.com/robots.txt", "Disallow: /")
+        workspace.results.show_refusal(verdict)
+        assert not workspace.is_enabled(SAVE_BUTTON)
+
+    def test_no_table_in_view_starts_nothing(self, workspace: Workspace) -> None:
+        """Without a dataset in view the user is told, and the service is not asked."""
+        workspace.controller.download_files()
+        assert NO_TABLE_MESSAGE in workspace.status.currentMessage()
+        assert NO_TABLE_MESSAGE in workspace.log_text()
+        workspace.results.show_datasets((NO_IMAGES,))
+        workspace.controller.download_files()
+        assert workspace.log_text().count(NO_TABLE_MESSAGE) == 2
+        assert workspace.downloads.calls == []
+        assert workspace.is_idle()
+
+    def test_table_without_addresses_starts_nothing(self, workspace: Workspace) -> None:
+        """A table with no column of web addresses is refused in plain words."""
+        workspace.results.show_datasets((HEADINGS,))
+        workspace.controller.download_files()
+        message = NO_ADDRESS_COLUMN_MESSAGE.format(name="Headings")
+        assert message in workspace.status.currentMessage()
+        assert message in workspace.log_text()
+        assert workspace.downloads.calls == []
+        assert workspace.dialogs.column_questions == []
+
+    def test_one_address_column_starts_at_once(self, workspace: Workspace, qtbot: QtBot) -> None:
+        """With one column of addresses, pressing the button saves its files without a question."""
+        workspace.results.show_datasets((IMAGES,))
+        workspace.click(SAVE_BUTTON)
+        assert not workspace.is_idle()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.dialogs.column_questions == []
+        assert workspace.downloads.calls == [("Images", "src")]
+
+    def test_several_address_columns_ask_which_one(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """Several columns are offered to the user; a cancel starts nothing."""
+        workspace.results.show_datasets((PRODUCTS,))
+        workspace.controller.download_files()
+        assert workspace.dialogs.column_questions == [("link", "picture")]
+        assert workspace.downloads.calls == []
+        assert workspace.is_idle()
+        assert workspace.log_text() == ""
+        workspace.dialogs.download_column = "picture"
+        workspace.controller.download_files()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.downloads.calls == [("Records", "picture")]
+        assert workspace.results.datasets()[0].columns[-1] == "file"
+
+    def test_panels_run_while_saving_and_stop_ends_it(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """While saving, only Stop works and the bar counts files; Stop ends it at once."""
+        workspace.results.show_datasets((IMAGES,))
+        workspace.status.show_rows(len(PICTURES))
+        workspace.downloads.hold = True
+        workspace.click(SAVE_BUTTON)
+        assert workspace.status_word() == "Saving files"
+        qtbot.waitUntil(workspace.is_saving, timeout=RUN_TIMEOUT_MS)
+        qtbot.waitUntil(LabelProbe(workspace, LAST_FILE_TEXT).reads, timeout=RUN_TIMEOUT_MS)
+        assert workspace.label_text("rowLabel") == "3 rows"
+        for name in ("runButton", "analyseButton", SAVE_BUTTON, *EXPORT_BUTTON_NAMES):
+            assert not workspace.is_enabled(name), name
+        assert workspace.is_enabled("stopButton")
+        started = time.monotonic()
+        workspace.click("stopButton")
+        assert DOWNLOAD_STOP_MESSAGE in workspace.log_text()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert time.monotonic() - started < PROMPT_STOP_SECONDS
+        assert workspace.status_word() == "Stopped"
+        assert workspace.label_text("rowLabel") == "3 rows"
+        for name in ("runButton", "analyseButton", SAVE_BUTTON, *EXPORT_BUTTON_NAMES):
+            assert workspace.is_enabled(name), name
+
+    def test_end_shows_the_file_column_in_the_same_tab_and_exports_it(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """The replaced dataset keeps its tab, shows ``file``, and the next export has it."""
+        workspace.results.show_datasets((HEADINGS, IMAGES))
+        workspace.select_tab(2)
+        workspace.click(SAVE_BUTTON)
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.tab_texts() == [PREVIEW_TAB_TEXT, "Headings (1)", "Images (3)"]
+        shown = workspace.results.current_dataset()
+        assert shown is not None
+        assert shown.columns == ("page_url", "src", "alt", "file")
+        assert workspace.results.datasets()[0] == HEADINGS
+        assert workspace.status_word() == "Files saved"
+        assert workspace.label_text("pageLabel") == "3 files"
+        message = f"Saved 3 of 3 files to {workspace.downloads.root / 'download-1'}."
+        assert workspace.note() == message
+        assert workspace.log_text().count(message) == 1
+        root = workspace.exports.root
+        workspace.dialogs.export_path = root / DOWNLOAD_EXPORT_NAME
+        workspace.click("exportCsvButton")
+        with (root / "saved-Images.csv").open(encoding="utf-8-sig", newline="") as handle:
+            table = list(csv.reader(handle))
+        assert table[0] == ["page_url", "src", "alt", "file"]
+        assert table[1][3] == shown.rows[0][3] != ""
+
+    def test_a_download_is_not_a_run(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Saving files leaves the history and the recipe name alone."""
+        job = SiteJobs.listing(sample_site, MIN_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.dialogs.recipe_name = "listing pages"
+        workspace.controller.save_recipe()
+        workspace.results.show_datasets((IMAGES,))
+        workspace.controller.download_files()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.history.records() == ()
+        assert workspace.header() == "listing pages"
+
+    def test_nothing_saved_is_said_so(self, workspace: Workspace, qtbot: QtBot) -> None:
+        """A download that saved no file says "No files saved" and warns in the log."""
+        workspace.results.show_datasets((IMAGES,))
+        workspace.downloads.saved = 0
+        workspace.controller.download_files()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.status_word() == "No files saved"
+        assert "WARNING" in workspace.log_text().splitlines()[-1]
+
+    def test_unexpected_error_returns_to_idle(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """A bug ending the download: message box, Failed, table unchanged, saving works again."""
+        workspace.results.show_datasets((IMAGES,))
+        workspace.downloads.failures_left = 1
+        workspace.controller.download_files()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert [title for title, _ in workspace.dialogs.messages] == [UNEXPECTED_DOWNLOAD_TITLE]
+        assert DOWNLOAD_BUG_TEXT in workspace.dialogs.messages[0][1]
+        assert "KeyError" in workspace.log_text()
+        assert workspace.status_word() == "Failed"
+        assert workspace.results.datasets() == (IMAGES,)
+        assert workspace.is_enabled(SAVE_BUTTON)
+        assert all(workspace.is_enabled(name) for name in EXPORT_BUTTON_NAMES)
+        workspace.controller.download_files()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.status_word() == "Files saved"
+
+    def test_no_run_starts_while_saving(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """Run and Analyse during a download are refused, and no page is requested."""
+        workspace.results.show_datasets((IMAGES,))
+        workspace.downloads.hold = True
+        workspace.controller.download_files()
+        qtbot.waitUntil(workspace.is_saving, timeout=RUN_TIMEOUT_MS)
+        workspace.controller.analyse(sample_site.url(HOME_PATH))
+        assert workspace.status.currentMessage().endswith(DOWNLOAD_IN_PROGRESS_MESSAGE)
+        workspace.url_bar.set_url(sample_site.url(HOME_PATH))
+        workspace.controller.run()
+        assert workspace.log_text().count(DOWNLOAD_IN_PROGRESS_MESSAGE) == 2
+        workspace.controller.download_files()
+        assert workspace.downloads.calls == [("Images", "src")]
+        assert sample_site.hits == ()
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert workspace.history.records() == ()
+
+    def test_no_download_starts_during_a_run(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """During a run the button is off and a download asked for is refused."""
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        workspace.results.show_datasets((IMAGES,))
+        assert not workspace.is_enabled(SAVE_BUTTON)
+        workspace.controller.download_files()
+        assert workspace.status.currentMessage().endswith(RUN_BEFORE_DOWNLOAD_MESSAGE)
+        assert workspace.downloads.calls == []
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+
+    def test_progress_goes_to_pages_in_a_run_and_files_in_a_download(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """The same progress signal counts pages during a run and files during a download."""
+        job = SiteJobs.listing(sample_site, LONG_DELAY_SECONDS)
+        workspace.setup.set_job(job)
+        workspace.url_bar.set_url(job.start_url)
+        workspace.controller.run()
+        qtbot.waitUntil(workspace.has_results, timeout=RUN_TIMEOUT_MS)
+        workspace.signals.progress_changed.emit(2, 5)
+        qtbot.waitUntil(LabelProbe(workspace, "Page 2 of 5").reads, timeout=RUN_TIMEOUT_MS)
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        workspace.results.show_datasets((IMAGES,))
+        workspace.downloads.hold = True
+        workspace.controller.download_files()
+        qtbot.waitUntil(LabelProbe(workspace, LAST_FILE_TEXT).reads, timeout=RUN_TIMEOUT_MS)
+        workspace.signals.progress_changed.emit(2, 3)
+        qtbot.waitUntil(LabelProbe(workspace, "File 2 of 3").reads, timeout=RUN_TIMEOUT_MS)
+        assert workspace.status_word() == "Saving files"
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+
+    def test_run_download_run_keeps_the_log_and_rebuilds_the_results(
+        self, workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
+    ) -> None:
+        """A download after a run gets a separator; the next run's tables have no file column."""
+        url = sample_site.url(HOME_PATH)
+        workspace.controller.analyse(url)
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        names = [dataset.name for dataset in workspace.results.datasets()]
+        workspace.select_tab(1 + names.index("Links"))
+        assert workspace.is_enabled(SAVE_BUTTON)
+        workspace.click(SAVE_BUTTON)
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.downloads.calls == [("Links", "url")]
+        links = workspace.results.current_dataset()
+        assert links is not None and links.columns[-1] == "file"
+        assert workspace.log_text().count(DOWNLOAD_SEPARATOR_TEXT) == 1
+        workspace.controller.analyse(url)
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.log_text().count(SEPARATOR_TEXT) == 1
+        assert all("file" not in dataset.columns for dataset in workspace.results.datasets())
+        assert len(workspace.history.records()) == 2
+
+    def test_closing_the_window_stops_the_download(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """Closing while files are being saved stops at once and leaves no thread running."""
+        workspace.results.show_datasets((IMAGES,))
+        workspace.downloads.hold = True
+        workspace.controller.download_files()
+        qtbot.waitUntil(workspace.is_saving, timeout=RUN_TIMEOUT_MS)
+        started = time.monotonic()
+        assert workspace.window.close()
+        assert not workspace.download_runner.isRunning()
+        assert time.monotonic() - started < PROMPT_STOP_SECONDS

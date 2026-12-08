@@ -4,7 +4,19 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QLineEdit, QMessageBox, QWidget
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from scrapelab.core.models import ExportFormat, Recipe
 from scrapelab.core.storage.history_store import HistoryStore
@@ -37,15 +49,32 @@ RECIPE_NAME_TITLE: Final[str] = "Save recipe"
 RECIPE_NAME_LABEL: Final[str] = (
     "Name of the recipe (letters, digits, spaces, hyphens or underscores, at most 64):"
 )
+DOWNLOAD_COLUMN_TITLE: Final[str] = "Save files"
+DOWNLOAD_COLUMN_LABEL: Final[str] = (
+    "This table has several columns of addresses. Which column's files should be saved?"
+)
+DOWNLOAD_COLUMN_ACCEPT: Final[str] = "Save files"
+DOWNLOAD_COLUMN_CANCEL: Final[str] = "Cancel"
+COLUMN_DIALOG_WIDTH: Final[int] = 420
+COLUMN_LIST_VISIBLE_ROWS: Final[int] = 6
+# A row is the theme's 28 px item with the list's 4 px spacing above and below it; the
+# frame is the theme's 4 px padding on both sides, the border and one more spacing.
+COLUMN_LIST_ROW_HEIGHT: Final[int] = 36
+COLUMN_LIST_FRAME: Final[int] = 18
+COLUMN_LIST_SPACING: Final[int] = 4
+DIALOG_MARGIN: Final[int] = 16
+DIALOG_SPACING: Final[int] = 10
+BUTTON_SPACING: Final[int] = 8
 
 
 class UserDialogs:
     """Asks the user the questions the controller needs answered.
 
     This is the only class of the application that opens a modal dialog: a file dialog
-    for where to save an export, an input dialog for a recipe name, the recipe and
-    history dialogs, and a message box. The controller asks through it and never opens a
-    dialog itself, so a test can hand the controller a subclass that answers at once.
+    for where to save an export, an input dialog for a recipe name, a list of columns to
+    save the files of, the recipe and history dialogs, and a message box. The controller
+    asks through it and never opens a dialog itself, so a test can hand the controller a
+    subclass that answers at once.
     Every dialog belongs to the parent window and is deleted once it is closed.
     """
 
@@ -93,6 +122,31 @@ class UserDialogs:
         if not chosen:
             return None
         return self._with_extension(Path(chosen), export_format)
+
+    def choose_download_column(self, columns: tuple[str, ...]) -> str | None:
+        """Ask which column's files to save when a dataset has several address columns.
+
+        A small modal dialog titled "Save files" lists the columns, the first one
+        selected; "Save files", Enter or a double-click on a column accepts it.
+
+        Args:
+            columns: The dataset's columns of addresses, in the dataset's order; at least
+                one.
+
+        Returns:
+            The column the user chose, or ``None`` when the dialog was cancelled.
+
+        Raises:
+            ValueError: If no column is given.
+        """
+        dialog, choices = self._column_dialog(columns)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        item = choices.currentItem()
+        chosen = item.text() if item is not None else ""
+        dialog.deleteLater()
+        if not accepted or chosen not in columns:
+            return None
+        return chosen
 
     def ask_recipe_name(self, suggestion: str) -> str | None:
         """Ask for the name a recipe is saved under.
@@ -149,6 +203,62 @@ class UserDialogs:
         )
         box.exec()
         box.deleteLater()
+
+    def _column_dialog(self, columns: tuple[str, ...]) -> tuple[QDialog, QListWidget]:
+        """Build, without showing it, the list dialog ``choose_download_column`` shows.
+
+        Its object names are ``downloadColumnDialog``, ``downloadColumnList``,
+        ``downloadColumnCancel`` and ``downloadColumnAccept``.
+
+        Returns:
+            The dialog, and the list whose current item is the chosen column.
+
+        Raises:
+            ValueError: If no column is given.
+        """
+        if not columns:
+            raise ValueError("there is no column of addresses to choose from")
+        dialog = QDialog(self._parent)
+        dialog.setObjectName("downloadColumnDialog")
+        dialog.setWindowTitle(DOWNLOAD_COLUMN_TITLE)
+        dialog.setModal(True)
+        dialog.setFixedWidth(COLUMN_DIALOG_WIDTH)
+        question = QLabel(DOWNLOAD_COLUMN_LABEL, dialog)
+        question.setWordWrap(True)
+        choices = QListWidget(dialog)
+        choices.setObjectName("downloadColumnList")
+        choices.setSpacing(COLUMN_LIST_SPACING)
+        choices.addItems(list(columns))
+        choices.setCurrentRow(0)
+        rows = min(len(columns), COLUMN_LIST_VISIBLE_ROWS)
+        choices.setFixedHeight(rows * COLUMN_LIST_ROW_HEIGHT + COLUMN_LIST_FRAME)
+        choices.itemDoubleClicked.connect(dialog.accept)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(DIALOG_MARGIN, DIALOG_MARGIN, DIALOG_MARGIN, DIALOG_MARGIN)
+        layout.setSpacing(DIALOG_SPACING)
+        layout.addWidget(question)
+        layout.addWidget(choices)
+        layout.addLayout(self._column_buttons(dialog))
+        return dialog, choices
+
+    @staticmethod
+    def _column_buttons(dialog: QDialog) -> QHBoxLayout:
+        """Build the Cancel and "Save files" buttons of the column dialog, on the right."""
+        cancel = QPushButton(DOWNLOAD_COLUMN_CANCEL, dialog)
+        cancel.setObjectName("downloadColumnCancel")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(dialog.reject)
+        accept = QPushButton(DOWNLOAD_COLUMN_ACCEPT, dialog)
+        accept.setObjectName("downloadColumnAccept")
+        accept.setProperty("role", "primary")
+        accept.setDefault(True)
+        accept.clicked.connect(dialog.accept)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(BUTTON_SPACING)
+        buttons.addStretch(1)
+        buttons.addWidget(cancel)
+        buttons.addWidget(accept)
+        return buttons
 
     @staticmethod
     def _suggested_file_name(export_format: ExportFormat, now: datetime) -> str:

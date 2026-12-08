@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -8,6 +9,7 @@ from pytestqt.qtbot import QtBot
 from scrapelab.core.models import (
     Dataset,
     DatasetKind,
+    DownloadResult,
     ExtractMode,
     FetchedPage,
     FetchMode,
@@ -46,6 +48,9 @@ JOB: Final[ScrapeJob] = ScrapeJob(
     delay_seconds=1.0,
 )
 RESULT: Final[ScrapeResult] = ScrapeResult(JOB, RunStatus.COMPLETED, DATASETS, 1, "Done.", AT, AT)
+DOWNLOAD: Final[DownloadResult] = DownloadResult(
+    DATASETS[0], Path("downloads") / "1", 0, 1, 0, False, "No file was saved."
+)
 
 
 @pytest.fixture
@@ -116,3 +121,11 @@ class TestRunSignals:
         with qtbot.waitSignal(signals.run_failed, timeout=SIGNAL_TIMEOUT_MS) as blocker:
             signals.run_failed.emit("KeyError: 'a bug'")
         assert blocker.args == ["KeyError: 'a bug'"]
+
+    def test_download_completed_carries_the_result(
+        self, signals: RunSignals, qtbot: QtBot
+    ) -> None:
+        """``download_completed`` delivers the download result object itself."""
+        with qtbot.waitSignal(signals.download_completed, timeout=SIGNAL_TIMEOUT_MS) as blocker:
+            signals.download_completed.emit(DOWNLOAD)
+        assert blocker.args[0] is DOWNLOAD

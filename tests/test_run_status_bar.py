@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -9,6 +10,7 @@ from scrapelab.core.limits import MAX_PAGES
 from scrapelab.core.models import (
     Dataset,
     DatasetKind,
+    DownloadResult,
     ExtractMode,
     FetchMode,
     RunStatus,
@@ -40,6 +42,7 @@ WINDOW_WIDTH: Final[int] = 2_400
 WINDOW_HEIGHT: Final[int] = 200
 ELLIPSIS: Final[str] = "…"
 SHORT_MESSAGE: Final[str] = "Refused before the first page."
+DOWNLOAD_FOLDER: Final[Path] = Path("C:/Users/someone/scrapelab/downloads/20261208-101500")
 
 
 class NoteProbe:
@@ -271,3 +274,129 @@ class TestRunStatusBar:
         progress = status_bar.findChild(QProgressBar, "runProgress")
         assert progress is not None
         return progress
+
+
+class TestDownloadStatus:
+    """Checks what the status bar shows while a dataset's files are saved, and after."""
+
+    def test_saving_keeps_the_row_count(self, status_bar: RunStatusBar) -> None:
+        """"Saving files" replaces the word and the page, but the rows stay as they were."""
+        status_bar.show_result(TestRunStatusBar._result(RunStatus.COMPLETED, 2, (LINKS,)))
+        status_bar.show_saving()
+        word = TestRunStatusBar._label(status_bar, "statusWord")
+        assert word.text() == "Saving files"
+        assert word.property("tone") == "ok"
+        assert not TestRunStatusBar._label(status_bar, "pageLabel").isVisibleTo(status_bar)
+        assert not TestRunStatusBar._progress(status_bar).isVisibleTo(status_bar)
+        rows = TestRunStatusBar._label(status_bar, "rowLabel")
+        assert rows.isVisibleTo(status_bar)
+        assert rows.text() == "3 rows"
+        assert TestRunStatusBar._note(status_bar).full_text == ""
+
+    def test_file_progress_shows_file_n_of_m(self, status_bar: RunStatusBar) -> None:
+        """Progress reads "File n of m" and fills the bar; the row count is kept."""
+        status_bar.show_rows(60)
+        status_bar.show_file_progress(3, 20)
+        progress = TestRunStatusBar._progress(status_bar)
+        assert TestRunStatusBar._label(status_bar, "statusWord").text() == "Saving files"
+        assert TestRunStatusBar._label(status_bar, "pageLabel").text() == "File 3 of 20"
+        assert (progress.value(), progress.maximum()) == (3, 20)
+        assert progress.isVisibleTo(status_bar)
+        assert TestRunStatusBar._label(status_bar, "rowLabel").text() == "60 rows"
+
+    def test_more_files_than_pages_are_allowed(self, status_bar: RunStatusBar) -> None:
+        """A download may have more files than a run may have pages."""
+        status_bar.show_file_progress(150, MAX_PAGES * 4)
+        page = TestRunStatusBar._label(status_bar, "pageLabel")
+        assert page.text() == f"File 150 of {MAX_PAGES * 4}"
+
+    @pytest.mark.parametrize(("file_number", "file_count"), [(0, 5), (6, 5), (1, 0), (-1, -1)])
+    def test_impossible_file_progress_is_refused(
+        self, status_bar: RunStatusBar, file_number: int, file_count: int
+    ) -> None:
+        """A file outside 1..file_count, or no file to save at all, is refused."""
+        with pytest.raises(ValueError, match="file_"):
+            status_bar.show_file_progress(file_number, file_count)
+
+    @pytest.mark.parametrize(
+        ("saved", "cancelled", "word", "tone"),
+        [
+            (3, False, "Files saved", "neutral"),
+            (0, False, "No files saved", "warn"),
+            (2, True, "Stopped", "warn"),
+            (0, True, "Stopped", "warn"),
+        ],
+    )
+    def test_result_word_says_how_saving_ended(
+        self, status_bar: RunStatusBar, saved: int, cancelled: bool, word: str, tone: str
+    ) -> None:
+        """The word is "Stopped" when stopped, else "No files saved" or "Files saved"."""
+        status_bar.show_rows(3)
+        status_bar.show_file_progress(1, 3)
+        status_bar.show_download_result(self._download(saved, cancelled, "It ended."))
+        label = TestRunStatusBar._label(status_bar, "statusWord")
+        assert label.text() == word
+        assert label.property("tone") == tone
+        assert not TestRunStatusBar._progress(status_bar).isVisibleTo(status_bar)
+        assert TestRunStatusBar._label(status_bar, "rowLabel").text() == "3 rows"
+
+    @pytest.mark.parametrize(("saved", "text"), [(1, "1 file"), (12, "12 files")])
+    def test_result_counts_the_saved_files(
+        self, status_bar: RunStatusBar, saved: int, text: str
+    ) -> None:
+        """Beside the word stands the number of files saved, in the singular for one."""
+        status_bar.show_download_result(self._download(saved, False, "It ended."))
+        page = TestRunStatusBar._label(status_bar, "pageLabel")
+        assert page.isVisibleTo(status_bar)
+        assert page.text() == text
+
+    def test_no_file_saved_shows_no_count(self, status_bar: RunStatusBar) -> None:
+        """When nothing was saved, the word says so and no count stands beside it."""
+        status_bar.show_download_result(self._download(0, False, "Nothing could be saved."))
+        assert not TestRunStatusBar._label(status_bar, "pageLabel").isVisibleTo(status_bar)
+
+    def test_note_is_the_message_when_it_names_the_folder(self, status_bar: RunStatusBar) -> None:
+        """A message that names the folder is the whole note, and its tooltip."""
+        message = f"Saved 3 files to {DOWNLOAD_FOLDER}."
+        status_bar.show_download_result(self._download(3, False, message))
+        note = TestRunStatusBar._note(status_bar)
+        assert note.full_text == message
+        assert note.toolTip() == message
+
+    def test_note_adds_the_folder_when_the_message_does_not_name_it(
+        self, status_bar: RunStatusBar
+    ) -> None:
+        """A message without the folder is followed by it, so the user knows where to look."""
+        status_bar.show_download_result(self._download(3, False, "Saved 3 files."))
+        note = TestRunStatusBar._note(status_bar)
+        assert note.full_text == f"Saved 3 files. Folder: {DOWNLOAD_FOLDER}"
+        assert note.toolTip() == note.full_text
+
+    def test_long_result_note_is_shortened(self, qtbot: QtBot) -> None:
+        """A long message is cut with "…" on screen and kept whole in the tooltip."""
+        window = TestRunStatusBar._window(qtbot)
+        status_bar = TestRunStatusBar._bar(window)
+        message = f"Saved 3 files to {DOWNLOAD_FOLDER}; " + "c" * LONG_MESSAGE_CHARS
+        status_bar.show_download_result(self._download(3, False, message))
+        note = TestRunStatusBar._note(status_bar)
+        qtbot.waitUntil(NoteProbe(note).is_cut)
+        assert note.toolTip() == message
+        assert window.width() == WINDOW_WIDTH
+
+    def test_failed_download_says_failed(self, status_bar: RunStatusBar) -> None:
+        """An unexpected error shows "Failed" in red with the sentence; rows are kept."""
+        status_bar.show_rows(4)
+        status_bar.show_file_progress(2, 4)
+        status_bar.show_download_failed("Saving the files stopped with an unexpected error.")
+        word = TestRunStatusBar._label(status_bar, "statusWord")
+        assert word.text() == "Failed"
+        assert word.property("tone") == "bad"
+        assert not TestRunStatusBar._progress(status_bar).isVisibleTo(status_bar)
+        assert not TestRunStatusBar._label(status_bar, "pageLabel").isVisibleTo(status_bar)
+        assert TestRunStatusBar._label(status_bar, "rowLabel").text() == "4 rows"
+        assert "unexpected error" in TestRunStatusBar._note(status_bar).full_text
+
+    @staticmethod
+    def _download(saved: int, cancelled: bool, message: str) -> DownloadResult:
+        """A download that saved ``saved`` files and could not save one more."""
+        return DownloadResult(LINKS, DOWNLOAD_FOLDER, saved, 0, 1, cancelled, message)
