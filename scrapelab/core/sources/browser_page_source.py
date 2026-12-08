@@ -43,7 +43,7 @@ LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
 class BrowserPageSource(PageSource):
-    """Loads pages in headless Chrome so pages built by JavaScript can be read.
+    """Loads pages in Chrome, hidden or in its own window, so pages built by JavaScript can be read.
 
     One browser serves the whole run: ``open()`` starts it and ``close()`` quits it. For each
     page, ``fetch()`` checks the address and starts loading it. Then, at every loading step,

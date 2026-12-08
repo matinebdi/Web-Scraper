@@ -41,6 +41,17 @@ AUTO_JOB: Final[ScrapeJob] = ScrapeJob(
     max_pages=1,
     delay_seconds=1.0,
 )
+WINDOW_JOB: Final[ScrapeJob] = ScrapeJob(
+    start_url="https://books.example.com/",
+    fetch_mode=FetchMode.BROWSER_WINDOW,
+    extract_mode=ExtractMode.AUTO,
+    auto_kinds=frozenset({DatasetKind.HEADINGS}),
+    item_selector="",
+    fields=(),
+    next_page="li.next a",
+    max_pages=3,
+    delay_seconds=1.0,
+)
 VALID_FIELD: Final[Mapping[str, object]] = MappingProxyType(
     {"name": "a", "selector": "b", "attribute": ""}
 )
@@ -77,13 +88,24 @@ class TestJobCodecEncode:
 class TestJobCodecRoundTrip:
     """Checks that decoding what was encoded gives the same job back."""
 
-    @pytest.mark.parametrize("job", [SELECTOR_JOB, AUTO_JOB], ids=["selectors", "auto"])
+    @pytest.mark.parametrize(
+        "job", [SELECTOR_JOB, AUTO_JOB, WINDOW_JOB], ids=["selectors", "auto", "window"]
+    )
     def test_round_trip_returns_an_equal_job(self, job: ScrapeJob) -> None:
-        """A selector-mode job and an auto-mode job survive encoding and decoding."""
+        """Selector-mode, auto-mode and browser-window jobs survive encoding and decoding."""
         codec = JobCodec()
         assert codec.decode(codec.encode(job)) == job
 
-    @pytest.mark.parametrize("job", [SELECTOR_JOB, AUTO_JOB], ids=["selectors", "auto"])
+    def test_browser_window_mode_is_written_as_its_value(self) -> None:
+        """``BROWSER_WINDOW`` is stored as ``"browser_window"`` and read back as that member."""
+        codec = JobCodec()
+        encoded = codec.encode(WINDOW_JOB)
+        assert encoded["fetch_mode"] == "browser_window"
+        assert codec.decode(encoded).fetch_mode is FetchMode.BROWSER_WINDOW
+
+    @pytest.mark.parametrize(
+        "job", [SELECTOR_JOB, AUTO_JOB, WINDOW_JOB], ids=["selectors", "auto", "window"]
+    )
     def test_round_trip_through_json_text(self, job: ScrapeJob) -> None:
         """The job survives being written as JSON text and read back."""
         codec = JobCodec()

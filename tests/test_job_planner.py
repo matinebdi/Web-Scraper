@@ -168,13 +168,42 @@ class TestJobPlanner:
             self._planner(http_session).plan(job, RecordingObserver(), CancelFlag())
 
     def test_fetch_mode_chooses_the_page_source(self, http_session: requests.Session) -> None:
-        """HTTP mode gives an ``HttpPageSource``, browser mode a ``BrowserPageSource``."""
+        """HTTP mode gives an ``HttpPageSource``, both browser modes a ``BrowserPageSource``."""
         planner = self._planner(http_session)
         http_plan = planner.plan(self._job(), RecordingObserver(), CancelFlag())
         browser_job = self._job(fetch_mode=FetchMode.BROWSER)
         browser_plan = planner.plan(browser_job, RecordingObserver(), CancelFlag())
+        window_job = self._job(fetch_mode=FetchMode.BROWSER_WINDOW)
+        window_plan = planner.plan(window_job, RecordingObserver(), CancelFlag())
         assert isinstance(http_plan.source, HttpPageSource)
         assert isinstance(browser_plan.source, BrowserPageSource)
+        assert isinstance(window_plan.source, BrowserPageSource)
+
+    def test_browser_mode_starts_the_hidden_browser(
+        self, http_session: requests.Session
+    ) -> None:
+        """A ``BROWSER`` job's source starts its browser with the first factory only."""
+        hidden = FakeDriverFactory(OutlineRecordingDriver())
+        window = FakeDriverFactory(OutlineRecordingDriver())
+        planner = JobPlanner(http_session, hidden, window)
+        job = self._job(fetch_mode=FetchMode.BROWSER)
+        self._load_once(planner.plan(job, RecordingObserver(), CancelFlag()).source)
+        assert (hidden.create_count, window.create_count) == (1, 0)
+
+    def test_window_mode_starts_the_visible_browser_and_takes_pictures(
+        self, http_session: requests.Session
+    ) -> None:
+        """A ``BROWSER_WINDOW`` job's source uses the second factory and still sends frames."""
+        hidden = FakeDriverFactory(OutlineRecordingDriver())
+        window_driver = OutlineRecordingDriver()
+        window = FakeDriverFactory(window_driver)
+        observer = RecordingObserver()
+        planner = JobPlanner(http_session, hidden, window)
+        job = self._job(fetch_mode=FetchMode.BROWSER_WINDOW)
+        self._load_once(planner.plan(job, observer, CancelFlag()).source)
+        assert (hidden.create_count, window.create_count) == (0, 1)
+        assert window_driver.outlined == (("table", "a[href]", "img", "h1, h2, h3, h4, h5, h6"),)
+        assert FrameStage.MATCHED in {frame.stage for frame in observer.frames}
 
     def test_planning_requests_nothing(
         self, sample_site: SampleSite, http_session: requests.Session
@@ -191,7 +220,7 @@ class TestJobPlanner:
         driver = OutlineRecordingDriver()
         observer = RecordingObserver()
         job = self._job(fetch_mode=FetchMode.BROWSER)
-        planner = JobPlanner(http_session, FakeDriverFactory(driver))
+        planner = JobPlanner(http_session, FakeDriverFactory(driver), FakeDriverFactory(None))
         plan = planner.plan(job, observer, CancelFlag())
         self._load_once(plan.source)
         assert driver.outlined == (("table", "a[href]", "img", "h1, h2, h3, h4, h5, h6"),)
@@ -203,7 +232,7 @@ class TestJobPlanner:
         """Selector mode outlines the item selector and nothing else."""
         driver = OutlineRecordingDriver()
         job = self._selector_job(fetch_mode=FetchMode.BROWSER)
-        planner = JobPlanner(http_session, FakeDriverFactory(driver))
+        planner = JobPlanner(http_session, FakeDriverFactory(driver), FakeDriverFactory(None))
         plan = planner.plan(job, RecordingObserver(), CancelFlag())
         self._load_once(plan.source)
         assert driver.outlined == (("article.card",),)
@@ -215,7 +244,7 @@ class TestJobPlanner:
         driver = OutlineRecordingDriver()
         kinds = frozenset({DatasetKind.METADATA, DatasetKind.JSON_LD})
         job = self._job(fetch_mode=FetchMode.BROWSER, auto_kinds=kinds)
-        planner = JobPlanner(http_session, FakeDriverFactory(driver))
+        planner = JobPlanner(http_session, FakeDriverFactory(driver), FakeDriverFactory(None))
         plan = planner.plan(job, RecordingObserver(), CancelFlag())
         self._load_once(plan.source)
         assert driver.outlined == ((),)
@@ -267,8 +296,8 @@ class TestJobPlanner:
             source.close()
 
     def _planner(self, session: requests.Session) -> JobPlanner:
-        """A planner whose browser can never start, for tests that only build plans."""
-        return JobPlanner(session, FakeDriverFactory(None))
+        """A planner whose browsers can never start, for tests that only build plans."""
+        return JobPlanner(session, FakeDriverFactory(None), FakeDriverFactory(None))
 
     def _job(
         self,

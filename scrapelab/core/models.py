@@ -177,7 +177,7 @@ class ScrapeJob:
 
     Attributes:
         start_url: First page of the run. Checked by ``UrlPolicy``, not here.
-        fetch_mode: Plain HTTP or headless Chrome.
+        fetch_mode: Plain HTTP, hidden Chrome, or Chrome in its own window.
         extract_mode: Auto-detect or selectors.
         auto_kinds: Kinds to detect in auto mode.
         item_selector: CSS selector of one record in selector mode.

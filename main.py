@@ -89,7 +89,8 @@ def main() -> int:
         # Page text can hold characters the console's code page cannot show.
         sys.stdout.reconfigure(errors="replace")
     with requests.Session() as session:
-        service = ScrapeService(JobPlanner(session, ChromeDriverFactory()))
+        planner = JobPlanner(session, ChromeDriverFactory(), ChromeDriverFactory(show_window=True))
+        service = ScrapeService(planner)
         exports = ExportService(
             EXPORTS_FOLDER,
             {

@@ -33,7 +33,7 @@ class NotAFileError(FetchError):
 
 
 class BrowserError(ScraperError):
-    """Raised when headless Chrome cannot be started or driven."""
+    """Raised when Chrome cannot be started or driven."""
 
 
 class ExtractionError(ScraperError):

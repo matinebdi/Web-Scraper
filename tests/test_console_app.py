@@ -19,6 +19,7 @@ from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.limits import MAX_PAGES
 from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
+from tests.support.fake_driver_factory import FakeDriverFactory
 from tests.support.sample_site import SampleSite
 
 ROBOTS_PATH: Final[str] = "/robots.txt"
@@ -150,6 +151,6 @@ class TestConsoleApp:
             The exit code and everything printed, observer lines included.
         """
         stream = io.StringIO()
-        service = ScrapeService(JobPlanner(session, ChromeDriverFactory()))
+        service = ScrapeService(JobPlanner(session, ChromeDriverFactory(), FakeDriverFactory(None)))
         app = ConsoleApp(service, ConsoleObserver(stream), stream)
         return app.run(url, max_pages, next_page), stream.getvalue()

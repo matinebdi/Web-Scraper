@@ -95,7 +95,7 @@ class FakeSourcePlanner(JobPlanner):
             session: HTTP session the real robots gate downloads robots.txt with.
             source: The page source every plan uses.
         """
-        super().__init__(session, FakeDriverFactory(None))
+        super().__init__(session, FakeDriverFactory(None), FakeDriverFactory(None))
         self._given_source = source
 
     def plan(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan:
@@ -126,7 +126,7 @@ class GivenExtractorsPlanner(JobPlanner):
             source: The page source every plan uses.
             extractors: The extractors every plan uses, in this order.
         """
-        super().__init__(session, FakeDriverFactory(None))
+        super().__init__(session, FakeDriverFactory(None), FakeDriverFactory(None))
         self._given_source = source
         self._given_extractors = extractors
 
@@ -173,7 +173,7 @@ class AllowingRobotsPlanner(JobPlanner):
         Args:
             session: HTTP session the pages are downloaded with.
         """
-        super().__init__(session, ChromeDriverFactory())
+        super().__init__(session, ChromeDriverFactory(), FakeDriverFactory(None))
         self._gate_session = session
 
     def plan(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan:
@@ -400,7 +400,9 @@ class TestScrapeService:
     ) -> None:
         """A browser job without Chrome ends ``FAILED``; only robots.txt was requested."""
         job = self._auto_job(sample_site.url("/index.html"), fetch_mode=FetchMode.BROWSER)
-        service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
+        service = ScrapeService(
+            JobPlanner(http_session, FakeDriverFactory(None), FakeDriverFactory(None))
+        )
         result = service.run(job, RecordingObserver(), CancelFlag())
         assert result.status is RunStatus.FAILED
         assert "Chrome" in result.message
@@ -412,7 +414,7 @@ class TestScrapeService:
         """robots.txt is asked before the browser starts: a refused start is ``BLOCKED``."""
         factory = FakeDriverFactory(None)
         job = self._auto_job(sample_site.url(STAFF_PATH), fetch_mode=FetchMode.BROWSER)
-        result = ScrapeService(JobPlanner(http_session, factory)).run(
+        result = ScrapeService(JobPlanner(http_session, factory, FakeDriverFactory(None))).run(
             job, RecordingObserver(), CancelFlag()
         )
         assert result.status is RunStatus.BLOCKED
@@ -692,7 +694,9 @@ class TestScrapeService:
         """Stop while robots.txt trickles or never comes ends ``CANCELLED`` within a second."""
         trickle_server.set_mode(mode)
         result, elapsed = self._run_stopped(
-            ScrapeService(JobPlanner(http_session, ChromeDriverFactory())),
+            ScrapeService(
+                JobPlanner(http_session, ChromeDriverFactory(), FakeDriverFactory(None))
+            ),
             self._auto_job(trickle_server.url("/index.html")),
         )
         assert result.status is RunStatus.CANCELLED
@@ -804,7 +808,9 @@ class TestScrapeService:
         cancel: CancelFlag | None = None,
     ) -> ScrapeResult:
         """Run a job with the real planner, a fresh flag unless one is given."""
-        service = ScrapeService(JobPlanner(session, ChromeDriverFactory()))
+        service = ScrapeService(
+            JobPlanner(session, ChromeDriverFactory(), FakeDriverFactory(None))
+        )
         return service.run(job, observer, CancelFlag() if cancel is None else cancel)
 
     def _run_fake(

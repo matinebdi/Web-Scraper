@@ -229,7 +229,9 @@ def runner(
     Yields:
         A runner that is not running.
     """
-    service = ScrapeService(JobPlanner(http_session, FakeDriverFactory(None)))
+    service = ScrapeService(
+        JobPlanner(http_session, FakeDriverFactory(None), FakeDriverFactory(None))
+    )
     scrape_runner = ScrapeRunner(service, SignalObserver(signals), signals)
     yield scrape_runner
     scrape_runner.stop()
@@ -250,7 +252,9 @@ def failing_runner(
     Yields:
         A runner that is not running.
     """
-    service = FailsOnceService(JobPlanner(http_session, FakeDriverFactory(None)))
+    service = FailsOnceService(
+        JobPlanner(http_session, FakeDriverFactory(None), FakeDriverFactory(None))
+    )
     scrape_runner = ScrapeRunner(service, SignalObserver(signals), signals)
     yield scrape_runner
     scrape_runner.stop()

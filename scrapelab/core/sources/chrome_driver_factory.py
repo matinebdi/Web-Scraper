@@ -29,8 +29,8 @@ POOL_MANAGER_ARGS_KEY: Final[str] = "init_args_for_pool_manager"
 RETRIES_ARGUMENT: Final[str] = "retries"
 COMMAND_RETRIES: Final[bool] = False
 PAGE_LOAD_STRATEGY: Final[str] = "none"
+HEADLESS_ARGUMENT: Final[str] = "--headless=new"
 CHROME_ARGUMENTS: Final[tuple[str, ...]] = (
-    "--headless=new",
     f"--window-size={PREVIEW_WINDOW_WIDTH},{PREVIEW_WINDOW_HEIGHT}",
     f"--user-agent={USER_AGENT}",
 )
@@ -53,7 +53,11 @@ LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
 class ChromeDriverFactory(DriverFactory):
-    """Starts headless Chrome for one run, set to hand control back while a page loads.
+    """Starts Chrome for one run, set to hand control back while a page loads.
+
+    Chrome is hidden (started with ``HEADLESS_ARGUMENT``) unless the factory was made with
+    ``show_window=True``; then its window is on the screen, where the user can watch it
+    work. Nothing else differs between the two.
 
     The window is ``PREVIEW_WINDOW_WIDTH`` by ``PREVIEW_WINDOW_HEIGHT`` and so is the visible
     page area, so every preview picture and every scroll step has that size. Requests carry
@@ -79,24 +83,41 @@ class ChromeDriverFactory(DriverFactory):
 
     Creating the factory starts and downloads nothing; Chrome is started, and chromedriver
     located by Selenium Manager, only when ``create()`` is called.
+
+    Attributes:
+        show_window: Whether Chrome's window is on the screen instead of hidden.
     """
 
+    def __init__(self, show_window: bool = False) -> None:
+        """Create a factory; nothing is started yet.
+
+        Args:
+            show_window: ``True`` to show Chrome's window on the screen, ``False`` to run it
+                hidden (headless).
+        """
+        self._show_window: Final[bool] = show_window
+
+    @property
+    def show_window(self) -> bool:
+        """Whether Chrome's window is on the screen instead of hidden."""
+        return self._show_window
+
     def create(self) -> WebDriver:
-        """Start headless Chrome.
+        """Start Chrome, hidden or with its window on the screen.
 
         The caller owns the browser and must call its ``quit()`` when done.
 
         Returns:
-            A running headless ``GuardedChrome``, ready to load pages.
+            A running ``GuardedChrome``, ready to load pages.
 
         Raises:
             BrowserError: If Chrome or chromedriver cannot be found, started or reached, or
                 the browser refuses the command timeout or the preview window size.
         """
         try:
-            driver = GuardedChrome(self._options(), self._service())
+            driver = GuardedChrome(self.options(), self._service())
         except WebDriverException as error:
-            raise BrowserError(f"headless Chrome could not be started: {error.msg}") from error
+            raise BrowserError(f"Chrome could not be started: {error.msg}") from error
         except (HTTPError, OSError) as error:
             raise BrowserError(f"chromedriver could not be run or reached: {error}") from error
         try:
@@ -115,7 +136,7 @@ class ChromeDriverFactory(DriverFactory):
         """
         executor = driver.command_executor
         if not isinstance(executor, RemoteConnection):
-            raise BrowserError("headless Chrome started without a connection to chromedriver")
+            raise BrowserError("Chrome started without a connection to chromedriver")
         executor.client_config.timeout = DRIVER_COMMAND_TIMEOUT_SECONDS
         executor.client_config.init_args_for_pool_manager = {
             POOL_MANAGER_ARGS_KEY: {RETRIES_ARGUMENT: COMMAND_RETRIES}
@@ -123,7 +144,7 @@ class ChromeDriverFactory(DriverFactory):
         try:
             driver.execute_cdp_cmd(VIEWPORT_COMMAND, dict(VIEWPORT_METRICS))
         except DRIVER_ERRORS as error:
-            message = f"headless Chrome refused the preview window size: {error}"
+            message = f"Chrome refused the preview window size: {error}"
             raise BrowserError(message) from error
 
     def _quit_quietly(self, driver: GuardedChrome) -> None:
@@ -140,9 +161,17 @@ class ChromeDriverFactory(DriverFactory):
             service.creation_flags = subprocess.CREATE_NO_WINDOW
         return service
 
-    def _options(self) -> ChromeOptions:
-        """Build the declared start-up options: headless, window size, user agent, timeouts."""
+    def options(self) -> ChromeOptions:
+        """Build the start-up options ``create()`` gives Chrome; nothing is started.
+
+        Returns:
+            New options holding ``HEADLESS_ARGUMENT`` unless the window is shown, then
+            ``CHROME_ARGUMENTS`` (window size, user agent), ``PAGE_LOAD_STRATEGY`` and
+            ``TIMEOUTS_MILLISECONDS``.
+        """
         options = ChromeOptions()
+        if not self._show_window:
+            options.add_argument(HEADLESS_ARGUMENT)
         for argument in CHROME_ARGUMENTS:
             options.add_argument(argument)
         options.page_load_strategy = PAGE_LOAD_STRATEGY

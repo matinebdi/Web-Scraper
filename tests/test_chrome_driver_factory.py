@@ -14,7 +14,11 @@ from scrapelab.core.limits import (
     PREVIEW_WINDOW_WIDTH,
     USER_AGENT,
 )
-from scrapelab.core.sources.chrome_driver_factory import ChromeDriverFactory
+from scrapelab.core.sources.chrome_driver_factory import (
+    HEADLESS_ARGUMENT,
+    TIMEOUTS_MILLISECONDS,
+    ChromeDriverFactory,
+)
 from scrapelab.core.sources.driver_factory import DriverFactory
 from scrapelab.core.sources.guarded_chrome import GuardedChrome
 from tests.support.fake_web_driver import PNG_SIGNATURE
@@ -41,6 +45,28 @@ class TestChromeDriverFactory:
     def test_is_a_driver_factory(self) -> None:
         """The factory can be used wherever a ``DriverFactory`` is expected."""
         assert isinstance(ChromeDriverFactory(), DriverFactory)
+
+    def test_hides_the_window_by_default(self) -> None:
+        """A factory made without arguments starts Chrome headless."""
+        factory = ChromeDriverFactory()
+        assert factory.show_window is False
+        assert HEADLESS_ARGUMENT in factory.options().arguments
+
+    def test_visible_factory_starts_without_headless(self) -> None:
+        """With ``show_window=True`` the start-up arguments hold no headless switch."""
+        factory = ChromeDriverFactory(show_window=True)
+        assert factory.show_window is True
+        assert not any("--headless" in argument for argument in factory.options().arguments)
+
+    @pytest.mark.parametrize("show_window", [False, True], ids=["hidden", "visible"])
+    def test_both_modes_share_size_user_agent_and_load_strategy(self, show_window: bool) -> None:
+        """Window size, user agent, page-load strategy and timeouts do not depend on the mode."""
+        options = ChromeDriverFactory(show_window=show_window).options()
+        window_size = f"--window-size={PREVIEW_WINDOW_WIDTH},{PREVIEW_WINDOW_HEIGHT}"
+        assert window_size in options.arguments
+        assert f"--user-agent={USER_AGENT}" in options.arguments
+        assert options.page_load_strategy == "none"
+        assert options.timeouts == dict(TIMEOUTS_MILLISECONDS)
 
 
 @pytest.mark.browser

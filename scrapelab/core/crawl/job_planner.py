@@ -53,8 +53,10 @@ HIGHLIGHT_SELECTORS: Final[Mapping[DatasetKind, str]] = MappingProxyType(
 class JobPlanner:
     """Builds the policy, robots gate, page source, extractors and paginator a job asks for.
 
-    The planner itself holds only what every run shares: the HTTP session and the way a
-    browser is started. Everything it builds belongs to one run.
+    The planner itself holds only what every run shares: the HTTP session and the two ways a
+    browser is started, hidden for ``FetchMode.BROWSER`` and with its window on the screen
+    for ``FetchMode.BROWSER_WINDOW``. Both browser modes take preview pictures. Everything
+    it builds belongs to one run.
 
     In auto mode the extractors are created in the fixed order of ``AUTO_EXTRACTORS``
     (tables, links, images, headings, metadata, JSON-LD), one for each kind the job lists;
@@ -73,16 +75,24 @@ class JobPlanner:
     Stop also ends a robots.txt download that is under way.
     """
 
-    def __init__(self, session: requests.Session, driver_factory: DriverFactory) -> None:
+    def __init__(
+        self,
+        session: requests.Session,
+        driver_factory: DriverFactory,
+        window_driver_factory: DriverFactory,
+    ) -> None:
         """Create a planner.
 
         Args:
             session: HTTP session every run downloads robots.txt and pages with; owned and
                 closed by the caller.
-            driver_factory: Starts headless Chrome for runs in browser mode.
+            driver_factory: Starts the hidden browser for runs in ``FetchMode.BROWSER``.
+            window_driver_factory: Starts the browser whose window is on the screen, for
+                runs in ``FetchMode.BROWSER_WINDOW``.
         """
         self._session: Final[requests.Session] = session
         self._driver_factory: Final[DriverFactory] = driver_factory
+        self._window_driver_factory: Final[DriverFactory] = window_driver_factory
 
     def plan(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> CrawlPlan:
         """Build the objects for one run of a job; nothing is requested yet.
@@ -156,8 +166,19 @@ class JobPlanner:
         observer: CrawlObserver,
         cancel: CancelFlag,
     ) -> PageSource:
-        """Create the page source for the job's fetch mode, not opened yet."""
+        """Create the page source for the job's fetch mode, not opened yet.
+
+        Raises:
+            ValueError: If the job's fetch mode is one this planner does not know, a
+                programming error.
+        """
         if job.fetch_mode is FetchMode.HTTP:
             return HttpPageSource(self._session, policy, robots, cancel)
+        if job.fetch_mode is FetchMode.BROWSER:
+            factory = self._driver_factory
+        elif job.fetch_mode is FetchMode.BROWSER_WINDOW:
+            factory = self._window_driver_factory
+        else:
+            raise ValueError(f"unknown fetch mode: {job.fetch_mode!r}")
         recorder = FrameRecorder(observer, self._highlight_selectors(job))
-        return BrowserPageSource(self._driver_factory, policy, robots, recorder, cancel)
+        return BrowserPageSource(factory, policy, robots, recorder, cancel)
