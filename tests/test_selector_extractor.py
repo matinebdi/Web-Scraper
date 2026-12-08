@@ -1,9 +1,17 @@
+import logging
+import time
 from typing import Final
 
 import pytest
-from scrapelab.core.errors import ExtractionError
+from scrapelab.core.errors import DataLimitError, ExtractionError
 from scrapelab.core.extractors.selector_extractor import SelectorExtractor
-from scrapelab.core.limits import MAX_FIELDS
+from scrapelab.core.limits import (
+    MAX_FIELDS,
+    MAX_ITEM_DEPTH,
+    MAX_NESTED_ITEM_NODES,
+    MAX_RECORD_TEXT_CHARS,
+    MAX_ROWS_PER_DATASET,
+)
 from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind, FieldSpec
 
 from tests.support.site_pages import SitePages
@@ -15,6 +23,11 @@ CARD_FIELDS: Final[tuple[FieldSpec, ...]] = (
     FieldSpec("link", "a.more", "href"),
     FieldSpec("image", "img", "src"),
     FieldSpec("alt", "img", "alt"),
+)
+EXTRACTOR_LOGGER: Final[str] = "scrapelab.core.extractors.selector_extractor"
+QUICK_SECONDS: Final[float] = 5.0
+NO_MATCH_FIELDS: Final[tuple[FieldSpec, ...]] = tuple(
+    FieldSpec(f"b{index}", "b", "") for index in range(MAX_FIELDS)
 )
 
 
@@ -106,3 +119,99 @@ class TestSelectorExtractor:
         fields = tuple(FieldSpec(f"f{index}", "b", "") for index in range(MAX_FIELDS + 1))
         with pytest.raises(ValueError, match=str(MAX_FIELDS)):
             SelectorExtractor("div", fields)
+
+    def test_first_match_is_taken_for_every_kind_of_selector(self) -> None:
+        """One step, a combinator, a group and ``::text`` all give their first match."""
+        html = "<div class='i'><p>a<b>b</b></p><section><p class='x'>c</p></section></div>"
+        fields = (
+            FieldSpec("step", "p", ""),
+            FieldSpec("combined", "section p", ""),
+            FieldSpec("group", "b, .x", ""),
+            FieldSpec("text", "p::text", ""),
+        )
+        (records,) = SelectorExtractor("div.i", fields).extract(PAGES.inline(html))
+        assert records.rows[0][1:] == ("ab", "c", "b", "a")
+
+    def test_nested_items_are_read_up_to_the_depth_limit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Items nested more than ``MAX_ITEM_DEPTH`` deep give no record and one warning."""
+        depth = MAX_ITEM_DEPTH + 3
+        html = "".join(f"<div class='c'><b>{level}</b>" for level in range(depth))
+        extractor = SelectorExtractor("div.c", (FieldSpec("level", "b", ""),))
+        with caplog.at_level(logging.WARNING, logger=EXTRACTOR_LOGGER):
+            (records,) = extractor.extract(PAGES.inline(html))
+        assert [row[1] for row in records.rows] == [str(level) for level in range(MAX_ITEM_DEPTH)]
+        assert [record.levelno for record in caplog.records] == [logging.WARNING]
+        assert "skipped 3 items" in caplog.records[0].getMessage()
+
+    def test_more_items_than_rows_are_refused_before_reading(self) -> None:
+        """One item more than ``MAX_ROWS_PER_DATASET`` is refused with ``DataLimitError``."""
+        html = "<li>x</li>" * (MAX_ROWS_PER_DATASET + 1)
+        extractor = SelectorExtractor("li", (FieldSpec("text", "li", ""),))
+        with pytest.raises(DataLimitError, match=str(MAX_ROWS_PER_DATASET)):
+            extractor.extract(PAGES.inline(html))
+
+
+class TestSelectorExtractorWorkIsBounded:
+    """Hostile pages finish quickly, with a result or ``DataLimitError``.
+
+    The bound ``QUICK_SECONDS`` is generous on purpose; the times measured on the
+    development machine are a small fraction of it.
+    """
+
+    def test_nested_items_reviewers_page_is_read_quickly(self) -> None:
+        """76 KB of nested ``<div><span>`` (263 s before) gives the readable records in time."""
+        html = "<div><span>" * 7_000
+        began = time.perf_counter()
+        (records,) = SelectorExtractor("div", (FieldSpec("s", "span", ""),)).extract(
+            PAGES.inline(html)
+        )
+        assert time.perf_counter() - began < QUICK_SECONDS
+        assert len(records.rows) == MAX_ITEM_DEPTH
+
+    @pytest.mark.parametrize(
+        ("html", "item", "fields", "message"),
+        [
+            pytest.param(
+                "<div><span>x" * 200_000,
+                "div",
+                (FieldSpec("s", "span", ""),),
+                str(MAX_ROWS_PER_DATASET),
+                id="200000-nested-items",
+            ),
+            pytest.param(
+                "<div>" * MAX_ITEM_DEPTH + "<i></i>" * 690_000,
+                "div",
+                NO_MATCH_FIELDS,
+                str(MAX_NESTED_ITEM_NODES),
+                id="nested-items-around-690000-elements",
+            ),
+            pytest.param(
+                "<div>" * MAX_ITEM_DEPTH + "<a href='" + "x" * 4_800_000 + "'>y</a>",
+                "div",
+                tuple(FieldSpec(f"a{index}", "a", "href") for index in range(MAX_FIELDS)),
+                str(MAX_RECORD_TEXT_CHARS),
+                id="4800000-character-attribute",
+            ),
+        ],
+    )
+    def test_hostile_page_is_refused_quickly(
+        self, html: str, item: str, fields: tuple[FieldSpec, ...], message: str
+    ) -> None:
+        """Too many items, too much nested searching or reading end in ``DataLimitError``."""
+        extractor = SelectorExtractor(item, fields)
+        began = time.perf_counter()
+        with pytest.raises(DataLimitError, match=message):
+            extractor.extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS
+
+    def test_items_deep_inside_nested_elements_are_read_quickly(self) -> None:
+        """20 000 items under 200 000 nested elements are read, and let go of, in time."""
+        html = "<span>" * 200_000 + "<li><b>x</b></li>" * 20_000
+        began = time.perf_counter()
+        (records,) = SelectorExtractor("li", (FieldSpec("b", "b", ""),)).extract(
+            PAGES.inline(html)
+        )
+        assert time.perf_counter() - began < QUICK_SECONDS
+        assert len(records.rows) == 20_000

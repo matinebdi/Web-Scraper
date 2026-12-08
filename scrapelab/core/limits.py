@@ -25,7 +25,20 @@ MAX_TABLES_PER_PAGE: Final[int] = 200
 MAX_TABLE_CELLS_PER_PAGE: Final[int] = 1_000_000
 # Tables read inside other tables; deeper ones are page layout, and nesting is a cheap trap.
 MAX_TABLE_DEPTH: Final[int] = 10
+# Records read inside other records; each level reads the inner part of the page again.
+MAX_ITEM_DEPTH: Final[int] = 10
+# Nodes the fields of records nested in other records may search on one page, each nested
+# record counted once per field: about eight passes over the largest page.
+MAX_NESTED_ITEM_NODES: Final[int] = 10_000_000
+# Characters read for one page's records: every field of every record reading the whole page.
+MAX_RECORD_TEXT_CHARS: Final[int] = MAX_FIELDS * MAX_RESPONSE_BYTES
+# Headings listed inside other headings; nested headings are broken markup or a trap.
+MAX_HEADING_DEPTH: Final[int] = 6
+# Links listed inside other links; nested links are broken markup or a trap.
+MAX_LINK_DEPTH: Final[int] = 6
 MAX_JSON_LD_NODES: Final[int] = 5_000
+# JSON-LD blocks read on one page; a page describes itself in a handful.
+MAX_JSON_LD_BLOCKS: Final[int] = 1_000
 MAX_LOG_LINES: Final[int] = 2_000
 
 PREVIEW_WINDOW_WIDTH: Final[int] = 1_280

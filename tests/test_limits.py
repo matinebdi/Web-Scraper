@@ -47,6 +47,17 @@ class TestLimits:
         assert limits.MAX_TABLES_PER_PAGE > limits.MAX_DATASETS
         assert limits.MAX_TABLE_CELLS_PER_PAGE >= limits.MAX_ROWS_PER_DATASET * 20
 
+    def test_extractor_limits_allow_ordinary_pages(self) -> None:
+        """The nesting and reading limits leave room for real nested data and full pages."""
+        assert limits.MAX_ITEM_DEPTH == 10
+        assert limits.MAX_NESTED_ITEM_NODES == 10_000_000
+        assert limits.MAX_RECORD_TEXT_CHARS == limits.MAX_FIELDS * limits.MAX_RESPONSE_BYTES
+        assert limits.MAX_HEADING_DEPTH == 6
+        assert limits.MAX_LINK_DEPTH == 6
+        assert limits.MAX_JSON_LD_BLOCKS == 1_000
+        assert limits.MAX_NESTED_ITEM_NODES >= limits.MAX_RESPONSE_BYTES
+        assert limits.MAX_JSON_LD_BLOCKS <= limits.MAX_JSON_LD_NODES
+
     def test_column_limit_holds_every_record_field(self) -> None:
         """A dataset can always hold ``page_url`` and every field a selector job may declare."""
         assert limits.MAX_COLUMNS_PER_DATASET == 500
@@ -76,6 +87,12 @@ class TestLimits:
             limits.MAX_TABLES_PER_PAGE,
             limits.MAX_TABLE_CELLS_PER_PAGE,
             limits.MAX_TABLE_DEPTH,
+            limits.MAX_ITEM_DEPTH,
+            limits.MAX_NESTED_ITEM_NODES,
+            limits.MAX_RECORD_TEXT_CHARS,
+            limits.MAX_HEADING_DEPTH,
+            limits.MAX_LINK_DEPTH,
+            limits.MAX_JSON_LD_BLOCKS,
             limits.MAX_JSON_LD_NODES,
             limits.MAX_LOG_LINES,
             limits.MAX_SCROLL_STEPS,

@@ -1,10 +1,11 @@
 import json
 import logging
+import time
 from typing import Final
 
 import pytest
 from scrapelab.core.extractors.json_ld_extractor import JsonLdExtractor
-from scrapelab.core.limits import MAX_JSON_LD_NODES
+from scrapelab.core.limits import MAX_JSON_LD_BLOCKS, MAX_JSON_LD_NODES
 from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind
 
 from tests.support.site_pages import SitePages
@@ -13,6 +14,9 @@ PAGES: Final[SitePages] = SitePages()
 NESTED_DEPTH: Final[int] = 300
 PARSER_BREAKING_DEPTH: Final[int] = 100_000
 VALID_BLOCK: Final[str] = '<script type="application/ld+json">{"name": "ok"}</script>'
+INVALID_BLOCK: Final[str] = '<script type="application/ld+json">x</script>'
+EXTRACTOR_LOGGER: Final[str] = "scrapelab.core.extractors.json_ld_extractor"
+QUICK_SECONDS: Final[float] = 5.0
 
 
 class TestJsonLdExtractor:
@@ -113,3 +117,35 @@ class TestJsonLdExtractor:
     def test_page_without_blocks_gives_nothing(self) -> None:
         """The empty page gives an empty tuple."""
         assert JsonLdExtractor().extract(PAGES.page("empty.html")) == ()
+
+    def test_blocks_past_the_block_limit_are_skipped(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Only the first ``MAX_JSON_LD_BLOCKS`` blocks are read; one warning names the rest."""
+        html = VALID_BLOCK * (MAX_JSON_LD_BLOCKS + 5)
+        with caplog.at_level(logging.WARNING, logger=EXTRACTOR_LOGGER):
+            (dataset,) = JsonLdExtractor().extract(PAGES.inline(html))
+        assert len(dataset.rows) == MAX_JSON_LD_BLOCKS
+        assert dataset.rows[-1][1] == str(MAX_JSON_LD_BLOCKS)
+        assert [record.levelno for record in caplog.records] == [logging.WARNING]
+        assert str(MAX_JSON_LD_BLOCKS) in caplog.records[0].getMessage()
+
+
+class TestJsonLdExtractorWorkIsBounded:
+    """Hostile pages finish quickly."""
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            pytest.param(INVALID_BLOCK * 100_000, id="100000-invalid-blocks"),
+            pytest.param("<script type=x>1</script>" * 190_000, id="190000-other-scripts"),
+            pytest.param(
+                "<span>" * 200_000 + INVALID_BLOCK * 1_000, id="deep-blocks"
+            ),
+        ],
+    )
+    def test_hostile_page_is_read_quickly(self, html: str) -> None:
+        """Numerous, foreign and deep blocks are read in time."""
+        began = time.perf_counter()
+        JsonLdExtractor().extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS

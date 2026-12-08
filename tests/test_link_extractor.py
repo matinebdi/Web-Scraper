@@ -1,14 +1,18 @@
+import logging
+import time
 from typing import Final
 
 import pytest
 from scrapelab.core.errors import DataLimitError
 from scrapelab.core.extractors.link_extractor import LinkExtractor
-from scrapelab.core.limits import MAX_ROWS_PER_DATASET
+from scrapelab.core.limits import MAX_LINK_DEPTH, MAX_ROWS_PER_DATASET
 from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind
 
 from tests.support.site_pages import SitePages
 
 PAGES: Final[SitePages] = SitePages()
+EXTRACTOR_LOGGER: Final[str] = "scrapelab.core.extractors.link_extractor"
+QUICK_SECONDS: Final[float] = 5.0
 
 
 class TestLinkExtractor:
@@ -57,3 +61,40 @@ class TestLinkExtractor:
         html = "<a href='/x'>x</a>" * (MAX_ROWS_PER_DATASET + 1)
         with pytest.raises(DataLimitError, match="Links"):
             LinkExtractor().extract(PAGES.inline(html))
+
+    def test_links_nested_past_the_depth_limit_are_skipped(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Links nested more than ``MAX_LINK_DEPTH`` deep are left out with one warning."""
+        html = "".join(f"<a href='/{level}'><div>{level}" for level in range(MAX_LINK_DEPTH + 2))
+        with caplog.at_level(logging.WARNING, logger=EXTRACTOR_LOGGER):
+            (links,) = LinkExtractor().extract(PAGES.inline(html))
+        assert [row[2] for row in links.rows] == [
+            PAGES.url(str(level)) for level in range(MAX_LINK_DEPTH)
+        ]
+        assert links.rows[0][1] == "".join(str(level) for level in range(MAX_LINK_DEPTH + 2))
+        assert "skipped 2 links" in caplog.records[0].getMessage()
+
+
+class TestLinkExtractorWorkIsBounded:
+    """Hostile pages finish quickly, with a result or ``DataLimitError``.
+
+    The bound ``QUICK_SECONDS`` is generous on purpose; the times measured on the
+    development machine are a small fraction of it.
+    """
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            pytest.param("<a href=/x><div>y" * 150_000, id="150000-nested-links"),
+            pytest.param("<a href=mailto:x>" * 150_000, id="150000-mail-links"),
+            pytest.param("<span>" * 200_000 + "<a href=/x>y</a>" * 20_000, id="deep-links"),
+            pytest.param("<a href=/x>" + "<span>x" * 600_000, id="link-around-600000-elements"),
+            pytest.param("<a href='/" + "x" * 4_900_000 + "'>y</a>", id="4900000-character-href"),
+        ],
+    )
+    def test_hostile_page_is_read_quickly(self, html: str) -> None:
+        """Nested, numerous, deep, huge and long links are read in time."""
+        began = time.perf_counter()
+        LinkExtractor().extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS

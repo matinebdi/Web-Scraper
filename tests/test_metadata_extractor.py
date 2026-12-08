@@ -1,11 +1,14 @@
+import time
 from typing import Final
 
+import pytest
 from scrapelab.core.extractors.metadata_extractor import MetadataExtractor
 from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind
 
 from tests.support.site_pages import SitePages
 
 PAGES: Final[SitePages] = SitePages()
+QUICK_SECONDS: Final[float] = 5.0
 
 
 class TestMetadataExtractor:
@@ -48,3 +51,21 @@ class TestMetadataExtractor:
     def test_page_without_metadata_gives_nothing(self) -> None:
         """A fragment with no title, language or ``meta`` gives an empty tuple."""
         assert MetadataExtractor().extract(PAGES.inline("<p>plain</p><title> </title>")) == ()
+
+
+class TestMetadataExtractorWorkIsBounded:
+    """Hostile pages finish quickly."""
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            pytest.param("<meta content=x>" * 150_000, id="150000-unnamed-metas"),
+            pytest.param("<span>" * 200_000 + "<meta name=a content=b>" * 20_000, id="deep-metas"),
+            pytest.param("<title>" + "<span>x" * 300_000, id="title-around-300000-elements"),
+        ],
+    )
+    def test_hostile_page_is_read_quickly(self, html: str) -> None:
+        """Numerous, deep and huge metadata are read in time."""
+        began = time.perf_counter()
+        MetadataExtractor().extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS

@@ -1,11 +1,15 @@
+import time
 from typing import Final
 
+import pytest
+from scrapelab.core.errors import DataLimitError
 from scrapelab.core.extractors.image_extractor import ImageExtractor
 from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind
 
 from tests.support.site_pages import SitePages
 
 PAGES: Final[SitePages] = SitePages()
+QUICK_SECONDS: Final[float] = 5.0
 
 
 class TestImageExtractor:
@@ -38,3 +42,31 @@ class TestImageExtractor:
     def test_page_without_images_gives_nothing(self) -> None:
         """The empty page gives an empty tuple."""
         assert ImageExtractor().extract(PAGES.page("empty.html")) == ()
+
+
+class TestImageExtractorWorkIsBounded:
+    """Hostile pages finish quickly, with a result or ``DataLimitError``."""
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            pytest.param("<img src=data:x>" * 150_000, id="150000-inline-images"),
+            pytest.param("<span>" * 200_000 + "<img src=/x>" * 20_000, id="deep-images"),
+            pytest.param(
+                "<img src='/" + "x" * 2_400_000 + "' alt='" + "y " * 1_200_000 + "'>",
+                id="4800000-character-attributes",
+            ),
+        ],
+    )
+    def test_hostile_page_is_read_quickly(self, html: str) -> None:
+        """Numerous, deep and huge images are read in time."""
+        began = time.perf_counter()
+        ImageExtractor().extract(PAGES.inline(html))
+        assert time.perf_counter() - began < QUICK_SECONDS
+
+    def test_too_many_images_are_refused_quickly(self) -> None:
+        """A 2.4 MB page of 200 000 images ends in ``DataLimitError`` in time."""
+        began = time.perf_counter()
+        with pytest.raises(DataLimitError):
+            ImageExtractor().extract(PAGES.inline("<img src=/x>" * 200_000))
+        assert time.perf_counter() - began < QUICK_SECONDS

@@ -1,19 +1,18 @@
 import json
 import logging
 from itertools import islice
-from typing import Final
+from typing import Any, Final
 
 from parsel import Selector
 
 from scrapelab.core.extractors.extractor import Extractor
-from scrapelab.core.limits import MAX_JSON_LD_NODES
+from scrapelab.core.limits import MAX_JSON_LD_BLOCKS, MAX_JSON_LD_NODES
 from scrapelab.core.models import Dataset, DatasetKind, FetchedPage
 
 JSON_LD_DATASET_NAME: Final[str] = "JSON-LD"
 JSON_LD_COLUMNS: Final[tuple[str, ...]] = ("block", "path", "value")
 JSON_LD_MEDIA_TYPE: Final[str] = "application/ld+json"
 SCRIPT_XPATH: Final[str] = "//script[@type]"
-TEXT_XPATH: Final[str] = "string(.)"
 ROOT_PATH: Final[str] = ""
 LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
@@ -33,7 +32,8 @@ class JsonLdExtractor(Extractor):
     more, the rows found so far are kept and the rest is skipped with a logged warning.
     A block that is not valid JSON, or nests deeper than the JSON parser accepts, is
     skipped with a logged warning; its number is not reused, and the other blocks still
-    count.
+    count. Only the first ``MAX_JSON_LD_BLOCKS`` blocks of a page are read, valid or not;
+    when a page has more, the rest is skipped with a logged warning.
     """
 
     def extract(self, page: FetchedPage) -> tuple[Dataset, ...]:
@@ -51,7 +51,7 @@ class JsonLdExtractor(Extractor):
         """
         rows: list[tuple[str, ...]] = []
         budget = MAX_JSON_LD_NODES
-        for number, text in enumerate(self._blocks(self._parse(page)), start=1):
+        for number, text in enumerate(self._blocks(self._parse(page), page.url), start=1):
             for data in self._load(text, number, page.url):
                 leaves, visited, truncated = self._leaves(data, budget)
                 budget -= visited
@@ -70,17 +70,33 @@ class JsonLdExtractor(Extractor):
         name, kind = JSON_LD_DATASET_NAME, DatasetKind.JSON_LD
         return (self._dataset(page, name, kind, JSON_LD_COLUMNS, rows),)
 
-    def _blocks(self, document: Selector) -> tuple[str, ...]:
-        """The text of every JSON-LD script, in document order.
+    def _blocks(self, document: Selector, page_url: str) -> tuple[str, ...]:
+        """The text of the first ``MAX_JSON_LD_BLOCKS`` JSON-LD scripts, in document order.
 
         The ``type`` is compared without regard to case or surrounding whitespace, and a
-        parameter such as ``; charset=utf-8`` is ignored.
+        parameter such as ``; charset=utf-8`` is ignored. When the page has more blocks,
+        a warning says the rest is skipped.
         """
+        # lxml elements, not parsel Selectors: a page may hold a million scripts to look at.
+        scripts: list[Any] = document.root.xpath(SCRIPT_XPATH)
+        held = self._hold(scripts, page_url)
+        try:
+            return self._block_texts(scripts, page_url)
+        finally:
+            self._release(scripts, held)
+
+    def _block_texts(self, scripts: list[Any], page_url: str) -> tuple[str, ...]:
+        """The text of the first ``MAX_JSON_LD_BLOCKS`` scripts whose type is JSON-LD."""
         blocks: list[str] = []
-        for script in document.xpath(SCRIPT_XPATH):
-            media_type = script.attrib.get("type", "").split(";")[0].strip().lower()
-            if media_type == JSON_LD_MEDIA_TYPE:
-                blocks.append(script.xpath(TEXT_XPATH).get(default=""))
+        for script in scripts:
+            media_type = script.get("type", "").split(";")[0].strip().lower()
+            if media_type != JSON_LD_MEDIA_TYPE:
+                continue
+            if len(blocks) == MAX_JSON_LD_BLOCKS:
+                message = "%s has more than %d JSON-LD blocks; the rest is skipped"
+                LOGGER.warning(message, page_url, MAX_JSON_LD_BLOCKS)
+                break
+            blocks.append(self._raw_element_text(script))
         return tuple(blocks)
 
     def _load(self, text: str, number: int, page_url: str) -> tuple[object, ...]:

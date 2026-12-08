@@ -1,4 +1,4 @@
-from typing import Final
+from typing import Any, Final
 
 from parsel import Selector
 
@@ -27,6 +27,10 @@ class MetadataExtractor(Extractor):
     its ``name`` (or its ``property`` when ``name`` is blank) in document order. The first
     three are left out when the page does not have them; meta values are kept as written,
     with whitespace runs turned into single spaces.
+
+    The ``meta`` elements are read as lxml elements, without building a parsel
+    ``Selector`` for each, and let go of deepest first (see ``Extractor._hold``), so a
+    page of a million of them, or of many deep inside nested elements, is read in time.
     """
 
     def extract(self, page: FetchedPage) -> tuple[Dataset, ...]:
@@ -47,11 +51,16 @@ class MetadataExtractor(Extractor):
         rows: list[tuple[str, ...]] = []
         for row in self._page_values(document, page.url):
             self._add_row(rows, row, METADATA_DATASET_NAME)
-        for meta in document.xpath(META_XPATH):
-            name = (meta.attrib.get("name", "").strip() or meta.attrib.get("property", "")).strip()
-            if name:
-                value = " ".join(meta.attrib.get("content", "").split())
-                self._add_row(rows, (name, value), METADATA_DATASET_NAME)
+        metas: list[Any] = document.root.xpath(META_XPATH)
+        held = self._hold(metas, page.url)
+        try:
+            for meta in metas:
+                name = (meta.get("name", "").strip() or meta.get("property", "")).strip()
+                if name:
+                    value = " ".join(meta.get("content", "").split())
+                    self._add_row(rows, (name, value), METADATA_DATASET_NAME)
+        finally:
+            self._release(metas, held)
         if not rows:
             return ()
         name, kind = METADATA_DATASET_NAME, DatasetKind.METADATA
