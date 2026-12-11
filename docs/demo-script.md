@@ -206,7 +206,7 @@ Press **View robots.txt** to open the file in your browser if you want to show w
 3. Press **CSV** and open the export: the **file** column holds the full path of each saved picture.
 4. Open the `scrapelab` folder in your home folder, then `downloads`: there is one folder for this run, named after the table and the time, with the 20 pictures in it.
 
-**Say:** "Every picture was fetched under the same rules as a page: robots.txt is asked for each file, files on another site are left alone, and there are limits on how many and how large. The export tells me which file belongs to which row."
+**Say:** "Every picture was fetched under the same rules as a page: robots.txt is asked for each file, also on the image server a site keeps its pictures on, and there are limits on how many and how large. The export tells me which file belongs to which row."
 
 **The button:** **Save files**, to the right of the export buttons, does the same for any table that has a column of addresses, for example a table of links to PDF documents. A link that leads to an ordinary web page is skipped, because a page is scraped, not saved.
 
@@ -260,7 +260,7 @@ The first prints four datasets with 141 rows. The second follows three pages. Th
 | "robots.txt could not be read" | The site did not answer, or you are offline. The application asks nothing of a site whose rules it cannot read. | Check the connection and run again. |
 | A run fails and the log says to choose "Fast, no browser" | Chrome could not be started: it is not installed, or its first-run driver download failed. | Install Google Chrome, or choose **Fast, no browser**. |
 | The first Chrome run is slow | It downloads the Chrome driver and needs the internet. | Run one page once before recording. |
-| No pictures in the Images table, and the status bar says some were skipped | The pictures are kept on another site than the page, and a run stays on one site. | Nothing: the addresses are still in the table. |
+| No pictures in the Images table, and the status bar says some were skipped | The image server's robots.txt refuses them, they are not served over https, or the page uses more than 8 image servers. | Nothing: the addresses are still in the table. |
 | A row has a file but no picture | The file is not a picture the table can draw, for example an SVG drawing. | Nothing: the file is saved and its path is in the row. |
 | Fewer rows than written here | The practice sites change now and then. | The demo still works; say the number you see. |
 | A run takes long | The pause between pages, and Chrome itself. | Lower **Delay, seconds** to `1`, the shortest allowed, or choose **Fast, no browser**. |
