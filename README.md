@@ -53,8 +53,16 @@ The project is a course exercise. It is built to be polite to the sites it visit
 
 There are two ways to get the application:
 
-- **On Windows, without Python:** build or receive `WebScraper-Setup.exe` (see [Windows installer](#windows-installer)), run it, and start **Web Scraper** from the Start menu. Nothing else is needed apart from Google Chrome.
-- **From the source, on Windows, Linux or macOS:** the steps below.
+- **On Windows, with the installer:** no Python and no terminal are needed. See [Install on Windows](#install-on-windows) just below.
+- **From the source, on Windows, Linux or macOS:** the numbered steps after it.
+
+### Install on Windows
+
+1. Download [**WebScraper-Setup.exe**](https://github.com/matinebdi/Web-Scraper/releases/latest/download/WebScraper-Setup.exe) (about 34 MB), from the [latest release](https://github.com/matinebdi/Web-Scraper/releases/latest).
+2. Run it. Windows may say the publisher is unknown, because the file is not signed: choose **More info**, then **Run anyway**. It installs for your account only and asks for no administrator rights.
+3. Start **Web Scraper** from the Start menu.
+
+Install [Google Chrome](https://www.google.com/chrome/) too if the computer does not have it; without it, choose "Fast, no browser" in the window. To update, close Web Scraper and run a newer installer over the old one. To remove it, use **Installed apps** in Windows settings; the work folder with your results is left in place.
 
 ### 1. Install the tools
 
@@ -129,7 +137,7 @@ Export to SQLite from the application first. [`docker/README.md`](docker/README.
 
 ## Windows installer
 
-The installer and the portable folder are built from the source; they are not stored in this repository.
+The installer of each version is attached to its [release](https://github.com/matinebdi/Web-Scraper/releases) on GitHub; it is not stored among the files of the repository. To build it yourself from the source, with the portable folder:
 
 ```sh
 uv run pyinstaller packaging/web_scraper.spec --noconfirm
