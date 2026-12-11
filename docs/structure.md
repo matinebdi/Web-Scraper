@@ -29,10 +29,6 @@ UI mockup (artifact): <https://claude.ai/artifact/F6vMfPgi32tJDgAVgf775E>
 
 ![Classes in scrapelab/core/sources](diagrams/scrapelab-core-sources.svg)
 
-### `scrapelab/core/extractors`
-
-![Classes in scrapelab/core/extractors](diagrams/scrapelab-core-extractors.svg)
-
 ### `scrapelab/core/paginators`
 
 ![Classes in scrapelab/core/paginators](diagrams/scrapelab-core-paginators.svg)
@@ -44,6 +40,14 @@ UI mockup (artifact): <https://claude.ai/artifact/F6vMfPgi32tJDgAVgf775E>
 ### `scrapelab/core/crawl`
 
 ![Classes in scrapelab/core/crawl](diagrams/scrapelab-core-crawl.svg)
+
+### `scrapelab/core/pick`
+
+![Classes in scrapelab/core/pick](diagrams/scrapelab-core-pick.svg)
+
+### `scrapelab/core/extractors`
+
+![Classes in scrapelab/core/extractors](diagrams/scrapelab-core-extractors.svg)
 
 ### `scrapelab/core/downloads`
 
@@ -78,9 +82,10 @@ project-final/                  the repository root
 ├── pyproject.toml              dependencies and pytest settings; `uv.lock` pins the versions
 ├── .claude/skills/coding-standards/   the standards the code is written to, with the checker and the diagram generator
 ├── packaging/                  Windows build: PyInstaller description, Inno Setup script, application icon
+├── docker/                     the `webscraper-sqlite` image: shows the newest SQLite export in the browser (see its README.md)
 ├── docs/
 │   ├── structure.md            this document
-│   ├── demo-script.md          six short demos to record, step by step
+│   ├── demo-script.md          nine short demos to record, step by step
 │   └── diagrams/               generated: index.html and one .svg per figure
 ├── main.py                     composition root: builds the objects, then starts the window or a console run
 ├── scrapelab/
@@ -97,13 +102,16 @@ project-final/                  the repository root
 │   │   ├── exporters/          writing datasets to files
 │   │   ├── crawl/              the bounded crawl loop and what it reports to
 │   │   ├── downloads/          saving the files behind a column of addresses
+│   │   ├── pick/               letting the user pick a part of a page in Chrome's window
 │   │   └── storage/            recipes and run history on disk
 │   └── ui/                     PySide6 only
 │       ├── __init__.py
-│       ├── run/                the worker thread and its signals
+│       ├── run/                the worker threads and their signals
+│       │   └── pick_runner.py  runs one pick off the window's thread
 │       ├── panels/             the parts of the workspace window
 │       ├── dialogs/            recipe and history dialogs, and the questions asked of the user
 │       └── app/                window, controller, theme, start-up
+│           └── work_folder.py  the one folder the application writes in
 └── tests/
     ├── conftest.py             shared fixtures
     ├── support/                local test site and fake collaborators
@@ -119,7 +127,7 @@ Files that hold a family of classes or no class at all:
 
 | File | Classes | Purpose |
 | --- | --- | --- |
-| `main.py` | - | Builds the shared objects (HTTP session, planner, service, exporters, download service, stores), then runs `ConsoleApp` when `--headless URL` is given and `DesktopApp` otherwise. Declares where the application keeps its data: `~/scrapelab/recipes`, `~/scrapelab/history.json`, `~/scrapelab/exports` and `~/scrapelab/downloads`. |
+| `main.py` | - | Builds the shared objects (HTTP session, planner, service, exporters, download service, stores), then runs `ConsoleApp` when `--headless URL` is given and `DesktopApp` otherwise, the latter with a `PickService`. Chooses the work folder (`WorkFolder.choose`): `--work-dir PATH`, else the environment variable `SCRAPELAB_WORK`, else `~/scrapelab`, and makes it at start; recipes, `history.json`, `exports` and `downloads` live inside it. A work folder that is a file or cannot be made ends with the bad-input exit code. |
 | `scrapelab/__init__.py` | - | Marks the package. Empty. |
 | `scrapelab/core/__init__.py` | - | Marks the package. Empty, so importing it can never pull in Qt. |
 | `scrapelab/core/limits.py` | - | The one place where every limit, timeout and default is declared as a `Final` constant. |
@@ -188,6 +196,9 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/core/downloads/file_namer.py` | `FileNamer` | Gives each downloaded file a safe name that is unique within one download: the last part of the address that finally answered, reduced to ASCII letters, digits, hyphens, underscores and dots, at most `FILE_NAME_MAX_CHARS` long, never starting or ending with a dot, with the extension of the address (one to eight letters or digits) or else one that fits the content type, or `bin`. A Windows device name gets an underscore in front (`_CON.png`), a name without a letter or digit becomes `file`, and a name already given, compared without regard to letter case, gets a number (`photo-2.png`). |
 | `scrapelab/core/downloads/file_fetcher.py` | `FileFetcher` | Downloads one file to disk under the same rules as a page: the address and every redirect hop are checked by the policy and by robots.txt before they are requested, each hop is held to `FILE_TIMEOUT_SECONDS` and to Stop, and at most `MAX_FILE_BYTES` are written, counted after decoding so a small compressed answer cannot unpack into more. An answer that is an HTML page is refused with `NotAFileError`, because a page is scraped, not saved. The file is written under a temporary name and renamed when complete, so a stopped or failed download leaves nothing behind. On Windows a saved file is marked as coming from the Internet, the way a browser marks what it downloads, so Windows warns before a saved program or document is opened. |
 | `scrapelab/core/downloads/download_tally.py` | `DownloadTally` | Keeps what one download has done so far: its folder, which rows hold which address, the saved files and the counts, so a download that ends early still reports everything. |
+| `scrapelab/core/pick/element_picker.py` | `ElementPicker` | Lets the user pick a part of a page that Chrome shows. `arm` sends the picking script (`pick_script.py`): the element under the pointer is outlined, and a click is taken by the script instead of the page, so no link is followed and no button pressed. The script climbs from the clicked element to the largest element around it that repeats as often as it does (the whole product card and not only its title), writes a short selector from tag and class names that matches all of those, and proposes the default fields from the first of them. Only the clicked element or its parent may start that climb: a part that stands alone on the page (a page title) is itself the item, with a selector that matches it alone. `poll` reads the answer back and checks every part of it before it becomes a `PickedPart`: types, lengths (`MAX_PICK_SELECTOR_CHARS`), number of fields (`MAX_PICK_FIELDS`), and that a `SelectorExtractor` accepts the selectors; an answer that fails is dropped and logged, never trusted, because it comes from the page. |
+| `scrapelab/core/pick/pick_service.py` | `PickService` | Runs one pick from start to end. The address passes a `UrlPolicy` and the site's robots.txt (`RobotsGate`, verdict reported through `CrawlObserver.robots_checked`) before Chrome is started; a refused address is never loaded. Chrome then opens in its own window on a profile of its own, loads the page with the same checks as a run (the address it ended on must pass the policy and robots.txt), and the service waits, at most `timeout_seconds`, looking every `PICK_POLL_SECONDS`, until the user clicks a part, presses Stop, or closes the window. Chrome is quit in every case. Nothing of the page is kept besides the picked selectors. |
+| `scrapelab/core/extractors/image_address.py` | `ImageAddress` | Finds the web address of one image element, in this order: the usual lazy-loading attributes, `src`, the first address of its `srcset`, then the first `<source>` of its `<picture>`. `ImageExtractor` uses it for every image, and `SelectorExtractor` for a field that reads `src` from an `<img>`, so a picked product card gives its picture also when a script fills `src` in later. |
 | `scrapelab/core/downloads/download_sites.py` | `DownloadSites` | Holds the sites one download may take files from, each held to its own rules: the home site (the site of the page the files were listed on) and, for pictures, at most `max_other_sites` other sites in the order their addresses are first checked. Another site is accepted only over https on port 443 and only under a host name with a dot in it, never a bare name or a numeric address, so a page cannot send the program to a machine of the user's own network. An address and each of its redirect hops stay on the site of the address, and that site's robots.txt is asked before anything is requested from it. |
 | `scrapelab/core/downloads/download_service.py` | `DownloadService` | Saves the files behind one column of a dataset as a bounded loop: at most `MAX_DOWNLOAD_FILES` different addresses and `MAX_DOWNLOAD_BYTES` in all, a pause of `FILE_DELAY_SECONDS` between requested files, each address downloaded once however many rows hold it. The site is the one of the dataset's first page address; a file on another site is skipped and counted, like one robots.txt refuses, a page, and a file that is too large. The one exception is the pictures of an `Images` dataset: they may also come from at most `MAX_PICTURE_SITES` other sites over https, each with its own robots.txt asked first (`DownloadSites`), because pages usually keep their pictures on a separate image server; when the robots.txt of such a site cannot be read, its pictures are skipped and the download goes on. Each download gets its own new folder under `root`, named after the dataset and the time (`Images_2026-12-08_14-30-05`), and a folder in which nothing was saved is removed again. A relative address in a cell is read against its row's page address. An unexpected error ends the download with what was saved so far and is written to Python's `logging`. The limits can be passed smaller than the declared ones, never larger, which is how the tests reach them quickly. |
 | `scrapelab/core/storage/job_codec.py` | `JobCodec` | Converts a job to and from plain JSON-ready values. |
@@ -195,13 +206,14 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/core/storage/history_store.py` | `HistoryStore` | Keeps the last `MAX_HISTORY_RECORDS` runs in one JSON file. |
 | `scrapelab/ui/run/run_signals.py` | `RunSignals` | Declares the Qt signals a run emits, so they arrive on the window's thread. |
 | `scrapelab/ui/run/signal_observer.py` | `SignalObserver` | Turns each report from the crawl into the matching Qt signal. |
+| `scrapelab/ui/run/pick_runner.py` | `PickRunner` | Runs one pick on a worker thread, like `DownloadRunner` runs one download, and reports the outcome through `RunSignals.pick_completed` (a `PickedPart`, or `None` when nothing was picked) or `RunSignals.run_failed` for an unexpected error. |
 | `scrapelab/ui/run/download_runner.py` | `DownloadRunner` | Runs one file download at a time off the window's thread, the way `ScrapeRunner` runs a job, and announces its end through `RunSignals`. |
 | `scrapelab/ui/run/scrape_runner.py` | `ScrapeRunner` | Runs one job at a time on a worker thread so the window stays responsive. |
 | `scrapelab/ui/panels/thumbnail_cache.py` | `ThumbnailCache` | Makes and keeps the small pictures shown in tables. Only a file inside its root folder (the downloads folder) is read, only when its name ends in a raster picture type (`png`, `jpg`, `jpeg`, `gif`, `webp`, `bmp`), and only when its declared size is at most `MAX_THUMBNAIL_SOURCE_PIXELS`; it is decoded straight to `THUMBNAIL_HEIGHT`, never at full size, and at most `MAX_THUMBNAILS` are kept. Anything else, and a file that cannot be read as a picture, gives no picture and is remembered as such, so it is not tried again. |
 | `scrapelab/ui/panels/dataset_table_model.py` | `DatasetTableModel` | Presents one dataset to a Qt table view. A cell that holds the path of a saved picture is shown as that picture, small, with the file's name beside it and the full path as its tooltip; the dataset itself, and so every export, keeps the path. |
 | `scrapelab/ui/panels/url_bar.py` | `UrlBar` | Holds the page address field, the Analyse button and the robots.txt chip. |
-| `scrapelab/ui/panels/selector_fields_editor.py` | `SelectorFieldsEditor` | Lets the user edit the list of field names and selectors. Rows are as tall as the theme's text fields, and selector and attribute cells are shown and edited in the theme's monospace font. |
-| `scrapelab/ui/panels/setup_panel.py` | `SetupPanel` | Holds the left side of the workspace: what to extract, crawl options, how pages are loaded, Run and Stop. "How to load pages" is a clearly visible choice of three: "Chrome, shown here" (the default: the page appears in the Live preview while it loads), "Chrome, in its own window" and "Fast, no browser", each with one line saying what it means. A tick "Show the pictures", on by default, says whether the images a run finds are fetched and shown in the Images table. The choice is a combo box with the meaning of the current choice in a line under it. |
+| `scrapelab/ui/panels/selector_fields_editor.py` | `SelectorFieldsEditor` | Lets the user edit the list of field names and selectors. Rows are as tall as the theme's text fields, and selector and attribute cells are shown and edited in the theme's monospace font. A cell's text stays on one line, shortened with "…" when the column is too narrow, and its tooltip holds the whole text. |
+| `scrapelab/ui/panels/setup_panel.py` | `SetupPanel` | Holds the left side of the workspace: what to extract, crawl options, how pages are loaded, Run and Stop. "How to load pages" is a clearly visible choice of three: "Chrome, shown here" (the default: the page appears in the Live preview while it loads), "Chrome, in its own window" and "Fast, no browser", each with one line saying what it means. A tick "Show the pictures", on by default, says whether the images a run finds are fetched and shown in the Images table. The choice is a combo box with the meaning of the current choice in a line under it. In "My selectors", the button "Pick on the page" under the item selector asks for a pick, and the part the user clicked in Chrome's window then fills in the item selector and the fields. |
 | `scrapelab/ui/panels/preview_panel.py` | `PreviewPanel` | Shows the live preview: the newest picture of the hidden browser, a strip with the last picture of each of the last `MAX_PREVIEW_PAGES` pages, and the retrieved HTML. |
 | `scrapelab/ui/panels/results_panel.py` | `ResultsPanel` | Holds the right side of the workspace: the live preview tab first, then one tab per dataset (or one tab for the empty state or the refusal), the export buttons, which work only when there is data and no run is going, and the refusal message with its two buttons, "View robots.txt" and "Enter another address". Dataset tables show no row numbers. A table with saved pictures shows them: the picture column is moved to the front and its rows are made tall enough. |
 | `scrapelab/ui/panels/elided_label.py` | `ElidedLabel` | Shows one line of text shortened with "…" to the room there is, keeps the whole text in its tooltip, and never asks its window to grow. |
@@ -211,12 +223,13 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `scrapelab/ui/panels/run_status_bar.py` | `RunStatusBar` | Shows the state of the run: status word, progress bar, row count, and a note that is shortened to the room there is. |
 | `scrapelab/ui/dialogs/recipe_dialog.py` | `RecipeDialog` | Lets the user pick a saved recipe to open or delete. |
 | `scrapelab/ui/dialogs/history_dialog.py` | `HistoryDialog` | Lists past runs, newest first. |
-| `scrapelab/ui/dialogs/user_dialogs.py` | `UserDialogs` | Asks the user the questions the controller needs answered, so the controller never opens a dialog itself and can be tested with a stand-in. |
+| `scrapelab/ui/dialogs/user_dialogs.py` | `UserDialogs` | Asks the user the questions the controller needs answered, and opens the work folder in the file manager, so the controller never opens a dialog itself and can be tested with a stand-in. |
 | `scrapelab/ui/app/theme.py` | `Theme` | Names the window's colour theme. |
 | `scrapelab/ui/app/theme_manager.py` | `ThemeManager` | Applies the Fusion style, the application font, and the light or dark palette and style sheet to the application. Its docstring lists the `role` and `tone` properties widgets are styled by. |
-| `scrapelab/ui/app/main_window.py` | `MainWindow` | Lays out the workspace: header buttons, address bar, setup panel, results panel, activity log and status bar. |
-| `scrapelab/ui/app/workspace_controller.py` | `WorkspaceController` | Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data. |
-| `scrapelab/ui/app/desktop_app.py` | `DesktopApp` | Builds the Qt application, the window with its panels, the runner and the controller, then runs the event loop. |
+| `scrapelab/ui/app/main_window.py` | `MainWindow` | Lays out the workspace: header buttons (Open recipe, Save recipe, History, Work folder and the theme button), address bar, setup panel, results panel, activity log and status bar. |
+| `scrapelab/ui/app/workspace_controller.py` | `WorkspaceController` | Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data. It also starts and stops a pick ("Pick on the page"), fills "My selectors" with the picked part, and opens the work folder from the header's Work folder button. |
+| `scrapelab/ui/app/desktop_app.py` | `DesktopApp` | Builds the Qt application, the window with its panels, the scrape, download and pick runners and the controller, then runs the event loop. |
+| `scrapelab/ui/app/work_folder.py` | `WorkFolder` | Names the one folder that holds everything the application keeps: recipes, the run history, exports and the files a run saves, the pictures among them. It is chosen from `--work-dir PATH`, else the environment variable `SCRAPELAB_WORK` (`WORK_FOLDER_VARIABLE`), else a default, and made at start. |
 <!-- files:end -->
 
 ## Classes
@@ -369,6 +382,19 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `stage: FrameStage`: when the picture was taken
   - `png: bytes`: the picture, at most `MAX_SCREENSHOT_BYTES`
   - `matched_count: int`: elements outlined in the picture; 0 before the `MATCHED` stage
+
+### `PickedPart`
+
+- **Kind:** dataclass
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/models.py`
+- **Responsibility:** Says which part of a page the user picked by clicking it, ready to be used as a job's selectors.
+- **Works with:** `FieldSpec` (holds)
+- **Public attributes:**
+  - `page_url: str`: address of the page the part was picked on
+  - `item_selector: str`: CSS selector of the part; when the part repeats on the page (a product card, a row), the selector matches every one of them. Never blank
+  - `fields: tuple[FieldSpec, ...]`: the fields read from each item by default: its whole text, and where the first item has them its heading, its first link, its first image and its labelled pieces of text (a price, a rating), at most `MAX_PICK_FIELDS`
+  - `match_count: int`: how many parts of the page the selector matched when it was picked, at least 1
 
 ### `DownloadResult`
 
@@ -586,7 +612,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **File:** `scrapelab/core/sources/browser_page_source.py`
 - **Responsibility:** Loads pages in Chrome, hidden or in its own window, so pages built by JavaScript can be read. It waits for each page in at most `MAX_LOADING_FRAMES` short steps and for at most `PAGE_LOAD_TIMEOUT_SECONDS` on a clock; each step reads the ready state, then checks the address the browser shows, then takes a picture. While a page loads, a command to the page may take at most `LOADING_STEP_TIMEOUT_SECONDS`, so Stop is answered within about one step even when the server has not answered yet. The pause between steps and the clock limit are the declared ones unless a test builds the source with shorter ones. A lost browser driver is reported as `BrowserError`, or as `RunCancelledError` when the user had already stopped the run; a page whose JavaScript keeps Chrome busy ends within `DRIVER_COMMAND_TIMEOUT_SECONDS`; closing never raises, and a browser that will not quit is written to Python's `logging`, not to the activity log.
 - **Works with:** `DriverFactory` (starts Chrome with); `UrlPolicy` (checks the address before loading, at every loading step and after loading with); `RobotsGate` (checks the address the page ended on with); `FrameRecorder` (takes pictures with); `CancelFlag` (stops waiting on)
-- **Notes:** `present(url)` navigates the browser to the address and returns at once, without waiting for the page, reading it or taking a picture; it is refused with `BrowserError` unless the source was built on the factory that shows a window. While the user signs in no command is sent to the browser. The sign-in itself may pass through other sites (a sign-in service); the application requests nothing there and reads nothing: when the run goes on, `fetch()` loads the start address anew and checks the address it ends on as always.
+- **Notes:** `present(url)` navigates the browser to the address and returns at once, without waiting for the page, reading it or taking a picture; it is refused with `BrowserError` unless the source was built on the factory that shows a window. While the user signs in no command is sent to the browser. The sign-in itself may pass through other sites (a sign-in service); the application requests nothing there and reads nothing: when the run goes on, `fetch()` loads the start address anew and checks the address it ends on as always. For picking, `load(url) -> str` loads a page with every check `fetch()` makes (policy before and during loading, Chrome's error pages, robots.txt for the address the page ended on) but takes no picture, does not scroll and does not read the HTML; it returns the address the page shows and leaves the page in the browser. The property `driver` gives the open browser to the caller that works on that page (`PickService`), and raises `RuntimeError` before `open()`.
 
 ### `FrameRecorder`
 
@@ -728,7 +754,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `Extractor`
 - **File:** `scrapelab/core/extractors/image_extractor.py`
 - **Responsibility:** Lists the address and description of every image on a page.
-- **Notes:** Pages that load their pictures with JavaScript keep the real address somewhere else than `src` until the picture is needed, so the address of an `<img>` is looked for in this order: the usual lazy-loading attributes (`data-src`, `data-lazy-src`, `data-original`, `data-lazy`), `src`, the first address of the image's own `srcset` (or `data-srcset`, `data-lazy-srcset`), then the first address of a `<source>` of its `<picture>`, looking at no more than `MAX_PICTURE_SOURCES` elements. An element of another kind is listed too when its own `style` draws a picture as its background (`background` or `background-image` with `url(...)`), with an empty `alt`. Inline `data:` images with no other address and backgrounds set in a style sheet are left out. The columns are `page_url`, `src`, `alt` and `heading`. `heading` is the first heading (`h1` to `h6`) of the block the image stands in: the nearest element around the image, at most `MAX_HEADING_REACH` levels up, that holds a heading. A block holding more than `MAX_BLOCK_HEADINGS` headings is a list or a whole page, so the cell stays empty. A product card thus gives its name next to its picture. Only the first `MAX_IMAGE_HEADINGS` headings of a page take part, each read up to `MAX_IMAGE_HEADING_CHARS` characters.
+- **Works with:** `ImageAddress` (finds the address of each image with)
+- **Notes:** Pages that load their pictures with JavaScript keep the real address somewhere else than `src` until the picture is needed, so the address of an `<img>` is looked for in this order: the usual lazy-loading attributes (`data-src`, `data-lazy-src`, `data-original`, `data-lazy`), `src`, the first address of the image's own `srcset` (or `data-srcset`, `data-lazy-srcset`), then the first address of a `<source>` of its `<picture>`, looking at no more than `MAX_PICTURE_SOURCES` elements. An element of another kind is listed too when its own `style` draws a picture as its background (`background` or `background-image` with `url(...)`), with an empty `alt`. Inline `data:` images with no other address and backgrounds set in a style sheet are left out. The rows of the `<img>` elements come first, then those of the backgrounds. The columns are `page_url`, `src`, `alt` and `heading`. `heading` is the highest heading (`h1` before `h2`, and so on down to `h6`; the first one of that level) of the block the image stands in: the nearest element around the image, at most `MAX_HEADING_REACH` levels up, that holds a heading. A block holding more than `MAX_BLOCK_HEADINGS` headings is a list or a whole page, so the cell stays empty. A product card thus gives its name next to its picture. Only the first `MAX_IMAGE_HEADINGS` headings of a page take part, each read up to `MAX_IMAGE_HEADING_CHARS` characters. The address of an `<img>` is found by `ImageAddress`; the background part stays here.
 
 ### `HeadingExtractor`
 
@@ -759,8 +786,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `Extractor`
 - **File:** `scrapelab/core/extractors/selector_extractor.py`
 - **Responsibility:** Builds one record per item the user's item selector matches, with one cell per field.
-- **Works with:** `FieldSpec` (reads each cell with)
-- **Notes:** only the first match of each field is evaluated. The items are counted before any is read, and more than `MAX_ROWS_PER_DATASET`, nested ones included, is refused with `DataLimitError` ("the item selector matches more than 50000 items on …, nested ones included"). Items nested more than `MAX_ITEM_DEPTH` deep are skipped with one logged warning. Reading nested items is charged against `MAX_NESTED_ITEM_NODES` and the text of cells against `MAX_RECORD_TEXT_CHARS`; going over either raises `DataLimitError`. A selector with a combinator over a huge page is still evaluated by lxml as written and can take many seconds.
+- **Works with:** `FieldSpec` (reads each cell with); `ImageAddress` (finds the address of a picture with)
+- **Notes:** only the first match of each field is evaluated. The items are counted before any is read, and more than `MAX_ROWS_PER_DATASET`, nested ones included, is refused with `DataLimitError` ("the item selector matches more than 50000 items on …, nested ones included"). Items nested more than `MAX_ITEM_DEPTH` deep are skipped with one logged warning. Reading nested items is charged against `MAX_NESTED_ITEM_NODES` and the text of cells against `MAX_RECORD_TEXT_CHARS`; going over either raises `DataLimitError`. A selector with a combinator over a huge page is still evaluated by lxml as written and can take many seconds. A field that reads `src` from an `<img>` asks `ImageAddress`, so a picture that a script fills in later (only `srcset`, `data-src` or a `<picture>` source) still gives its address; when that finds nothing the `src` as written is used. A field whose selector is `:scope` reads the item itself: its whole text, or one of its attributes.
 
 ### `Paginator`
 
@@ -1006,6 +1033,38 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `requested: bool`: whether a file was requested yet
   - `cancelled: bool`: whether the user stopped it
 
+### `ElementPicker`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/pick/element_picker.py`
+- **Responsibility:** Lets the user pick a part of a page that Chrome shows. `arm` sends the picking script (`pick_script.py`): the element under the pointer is outlined, and a click is taken by the script instead of the page, so no link is followed and no button pressed. The script climbs from the clicked element to the largest element around it that repeats as often as it does (the whole product card and not only its title), writes a short selector from tag and class names that matches all of those, and proposes the default fields from the first of them. Only the clicked element or its parent may start that climb: a part that stands alone on the page (a page title) is itself the item, with a selector that matches it alone. `poll` reads the answer back and checks every part of it before it becomes a `PickedPart`: types, lengths (`MAX_PICK_SELECTOR_CHARS`), number of fields (`MAX_PICK_FIELDS`), and that a `SelectorExtractor` accepts the selectors; an answer that fails is dropped and logged, never trusted, because it comes from the page.
+- **Works with:** `PickedPart`, `FieldSpec` (builds); `SelectorExtractor` (checks the selectors with); Selenium's `WebDriver` (sends the script to)
+- **Public methods:**
+  - `arm(driver: WebDriver, page_url: str) -> None`: starts picking on the loaded page; raises `BrowserError` when the script cannot be sent
+  - `poll(driver: WebDriver, page_url: str) -> PickedPart | None`: the part the user clicked, or `None` while they have not; arms the page again when it was reloaded meanwhile; raises `BrowserError` when the browser does not answer
+
+### `PickService`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/pick/pick_service.py`
+- **Responsibility:** Runs one pick from start to end. The address passes a `UrlPolicy` and the site's robots.txt (`RobotsGate`, verdict reported through `CrawlObserver.robots_checked`) before Chrome is started; a refused address is never loaded. Chrome then opens in its own window on a profile of its own, loads the page with the same checks as a run (the address it ended on must pass the policy and robots.txt), and the service waits, at most `timeout_seconds`, looking every `PICK_POLL_SECONDS`, until the user clicks a part, presses Stop, or closes the window. Chrome is quit in every case. Nothing of the page is kept besides the picked selectors.
+- **Works with:** `DriverFactory` (starts Chrome with; must show a window); `ElementPicker` (arms and polls); `UrlPolicy`, `RobotsGate`, `RobotsRuleFinder` (creates per pick); `CrawlObserver` (reports the verdict and log lines to); `CancelFlag` (stops on); `PickedPart` (returns)
+- **Public methods:**
+  - `pick(url: str, observer: CrawlObserver, cancel: CancelFlag) -> PickedPart | None`: the part the user clicked, or `None` when nothing was picked (refused address, Stop, time up, window closed, browser failure). Never raises a `ScraperError`; the last log line says how it ended
+- **Notes:** created as `PickService(session, driver_factory, timeout_seconds=PICK_TIMEOUT_SECONDS)`; raises `ValueError` for a factory that shows no window or a timeout out of range.
+
+### `ImageAddress`
+
+- **Kind:** concrete class
+- **Inherits from:** nothing
+- **File:** `scrapelab/core/extractors/image_address.py`
+- **Responsibility:** Finds the web address of one image element, in this order: the usual lazy-loading attributes, `src`, the first address of its `srcset`, then the first `<source>` of its `<picture>`. `ImageExtractor` uses it for every image, and `SelectorExtractor` for a field that reads `src` from an `<img>`, so a picked product card gives its picture also when a script fills `src` in later.
+- **Works with:** lxml elements (reads)
+- **Public methods:**
+  - `of(page_url: str, image: Any) -> str | None`: the absolute http or https address, or `None` when the image has none
+
 ### `DownloadSites`
 
 - **Kind:** concrete class
@@ -1089,6 +1148,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `run_failed: Signal(str)`: an unexpected error, as text
   - `download_completed: Signal(object)`: the `DownloadResult`
   - `sign_in_requested: Signal(str)`: the run waits for the user to sign in on this address
+  - `pick_completed: Signal(object)`: the end of a pick, with the `PickedPart` the user clicked, or `None` when nothing was picked
 
 ### `SignalObserver`
 
@@ -1097,6 +1157,19 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **File:** `scrapelab/ui/run/signal_observer.py`
 - **Responsibility:** Turns each report from the crawl into the matching Qt signal.
 - **Works with:** `RunSignals` (emits through)
+
+### `PickRunner`
+
+- **Kind:** concrete class
+- **Inherits from:** `QThread`
+- **File:** `scrapelab/ui/run/pick_runner.py`
+- **Responsibility:** Runs one pick on a worker thread, like `DownloadRunner` runs one download, and reports the outcome through `RunSignals.pick_completed` (a `PickedPart`, or `None` when nothing was picked) or `RunSignals.run_failed` for an unexpected error.
+- **Works with:** `PickService` (runs); `SignalObserver` (hands to the service); `RunSignals` (emits through); `CancelFlag` (creates per pick)
+- **Public methods:**
+  - `start_pick(url: str) -> None`: starts the pick on the worker thread and returns at once, with a fresh `CancelFlag`; raises `ValueError` for a blank address and `RuntimeError` while a pick is under way or the previous pick's thread does not end within `RUNNER_STOP_TIMEOUT_SECONDS`
+  - `stop() -> None`: asks the pick to stop waiting for the click; it then ends with `None`. Does nothing when no pick is going
+  - `run() -> None`: Qt's thread body; emits `pick_completed`, or `run_failed` for an unexpected error
+- **Notes:** created as `PickRunner(service: PickService, observer: SignalObserver, signals: RunSignals, parent=None)`. It is reusable: once a pick has ended, `start_pick()` starts the next one on the same object.
 
 ### `DownloadRunner`
 
@@ -1175,7 +1248,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QWidget`
 - **File:** `scrapelab/ui/panels/selector_fields_editor.py`
-- **Responsibility:** Lets the user edit the list of field names and selectors. Rows are as tall as the theme's text fields, and selector and attribute cells are shown and edited in the theme's monospace font.
+- **Responsibility:** Lets the user edit the list of field names and selectors. Rows are as tall as the theme's text fields, and selector and attribute cells are shown and edited in the theme's monospace font. A cell's text stays on one line, shortened with "…" when the column is too narrow, and its tooltip holds the whole text.
 - **Works with:** `FieldSpec` (edits); `ThemeManager` (takes the monospace font families from)
 - **Public methods:**
   - `fields() -> tuple[FieldSpec, ...]`: the rows that have a name and a selector
@@ -1186,17 +1259,19 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QWidget`
 - **File:** `scrapelab/ui/panels/setup_panel.py`
-- **Responsibility:** Holds the left side of the workspace: what to extract, crawl options, how pages are loaded, Run and Stop. "How to load pages" is a clearly visible choice of three: "Chrome, shown here" (the default: the page appears in the Live preview while it loads), "Chrome, in its own window" and "Fast, no browser", each with one line saying what it means. A tick "Show the pictures", on by default, says whether the images a run finds are fetched and shown in the Images table. The choice is a combo box with the meaning of the current choice in a line under it.
-- **Works with:** `SelectorFieldsEditor` (contains); `ScrapeJob` (builds and shows); `BoundedSpinBox`, `BoundedDoubleSpinBox` (takes the page limit and the delay with); `ElidedLabel` (describes each kind in)
+- **Responsibility:** Holds the left side of the workspace: what to extract, crawl options, how pages are loaded, Run and Stop. "How to load pages" is a clearly visible choice of three: "Chrome, shown here" (the default: the page appears in the Live preview while it loads), "Chrome, in its own window" and "Fast, no browser", each with one line saying what it means. A tick "Show the pictures", on by default, says whether the images a run finds are fetched and shown in the Images table. The choice is a combo box with the meaning of the current choice in a line under it. In "My selectors", the button "Pick on the page" under the item selector asks for a pick, and the part the user clicked in Chrome's window then fills in the item selector and the fields.
+- **Works with:** `SelectorFieldsEditor` (contains); `ScrapeJob` (builds and shows); `PickedPart` (shows); `BoundedSpinBox`, `BoundedDoubleSpinBox` (takes the page limit and the delay with); `ElidedLabel` (describes each kind in)
 - **Public methods:**
   - `job(start_url: str) -> ScrapeJob`: the job the controls describe; raises `ValueError` with a message for the user
   - `set_job(job: ScrapeJob) -> None`: sets every control from a job
-  - `set_running(running: bool) -> None`: enables Run or Stop
+  - `set_picked(part: PickedPart) -> None`: switches to "My selectors", puts the part's item selector in its field and replaces the fields table with the part's fields; the crawl and loading options stay as they are. Raises `ValueError` when the part has more fields than the editor holds
+  - `set_running(running: bool) -> None`: enables Run or Stop; "Pick on the page" is disabled with the other settings while something runs
   - `fetch_mode() -> FetchMode`: how the user chose to load pages; Analyse uses it too
   - `shows_pictures() -> bool`: whether the pictures a run finds are to be fetched and shown
 - **Public attributes:**
   - `run_requested: Signal()`: the user pressed Run
   - `stop_requested: Signal()`: the user pressed Stop
+  - `pick_requested: Signal()`: the user pressed "Pick on the page"
 - **Notes:** a tick "Sign in first" under the page-loading choice, off at the start, with the line "Chrome opens the page and waits while you sign in yourself." Ticking it chooses "Chrome, in its own window", the only way it works, and choosing another way unticks it. It becomes `ScrapeJob.sign_in_first`, so a recipe keeps it.
 
 ### `PreviewPanel`
@@ -1212,6 +1287,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `end_run() -> None`: takes the "Live" badge away when a run ends, however it ends; the last picture, the strip and the HTML stay until the next `clear()`
   - `clear() -> None`: empties the panel before a run
   - `show_sign_in(url: str) -> None`: shows, in place of the picture, that the run is waiting for the user to sign in in the Chrome window, with a Continue button; `clear()`, `end_run()` and the first picture take it away
+  - `show_picking(url: str) -> None`: brings the Picture view to the front and shows, in place of the picture and without a button, that the user is to click the part they want in Chrome's window, with the page's address in the toolbar; `end_run()` and `clear()` take it away
 - **Notes:** `continue_requested: Signal()` is emitted when the user presses Continue on the sign-in message. The message says: sign in in the Chrome window, then press Continue; the application does not see or keep what you type there; nothing of the session is kept after the run; reading pages behind a sign-in is subject to that site's terms, so use it for your own account.
 
 ### `ResultsPanel`
@@ -1308,6 +1384,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `show_download_result(result: DownloadResult) -> None`: shows how saving the files ended ("Files saved", "Stopped" or "No files saved"), the number of files saved, and the result's message with the folder in the note
   - `show_download_failed(message: str) -> None`: says "Failed" after an unexpected error while files were saved
   - `show_idle() -> None`: resets to "Ready"
+  - `show_picking() -> None`: says "Waiting for you to pick a part of the page", with the page, the progress bar and the row count hidden and the note emptied
 
 ### `RecipeDialog`
 
@@ -1332,7 +1409,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/ui/dialogs/user_dialogs.py`
-- **Responsibility:** Asks the user the questions the controller needs answered, so the controller never opens a dialog itself and can be tested with a stand-in.
+- **Responsibility:** Asks the user the questions the controller needs answered, and opens the work folder in the file manager, so the controller never opens a dialog itself and can be tested with a stand-in.
 - **Works with:** `RecipeDialog` (shows); `HistoryDialog` (shows); `RecipeStore` (passes on); `HistoryStore` (passes on); `ExportFormat` (names the file type by)
 - **Public methods:**
   - `choose_download_column(columns: tuple[str, ...]) -> str | None`: asks which column's files to save when a dataset has several address columns, in a small list dialog titled "Save files"; `None` when the user cancels
@@ -1340,6 +1417,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `ask_recipe_name(suggestion: str) -> str | None`: asks for a recipe name; `None` when cancelled
   - `choose_recipe() -> Recipe | None`: shows the recipe dialog and returns the recipe to open
   - `show_history() -> None`: shows the history dialog
+  - `open_folder(folder: Path) -> None`: opens a folder in the system's file manager, such as Explorer, making it first when it does not exist yet; tells the user in a message box when it cannot be made or the file manager does not open
   - `show_message(title: str, text: str) -> None`: tells the user something went wrong, in plain words
 
 ### `Theme`
@@ -1368,7 +1446,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QMainWindow`
 - **File:** `scrapelab/ui/app/main_window.py`
-- **Responsibility:** Lays out the workspace: header buttons, address bar, setup panel, results panel, activity log and status bar.
+- **Responsibility:** Lays out the workspace: header buttons (Open recipe, Save recipe, History, Work folder and the theme button), address bar, setup panel, results panel, activity log and status bar.
 - **Works with:** `UrlBar` (contains); `SetupPanel` (contains); `ResultsPanel` (contains); `LogPanel` (contains); `RunStatusBar` (contains)
 - **Public methods:**
   - `set_recipe_name(name: str, edited: bool = False) -> None`: shows the open recipe's name in the header, followed by "(edited)" when the settings no longer match it
@@ -1377,6 +1455,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
   - `open_recipe_requested: Signal()`: the user pressed Open recipe
   - `save_recipe_requested: Signal()`: the user pressed Save recipe
   - `history_requested: Signal()`: the user pressed History
+  - `work_folder_requested: Signal()`: the user pressed Work folder
   - `theme_toggle_requested: Signal()`: the user pressed the theme button
   - `closing: Signal()`: the window is about to close
 
@@ -1385,36 +1464,58 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Kind:** concrete class
 - **Inherits from:** `QObject`
 - **File:** `scrapelab/ui/app/workspace_controller.py`
-- **Responsibility:** Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data.
-- **Works with:** `MainWindow` (listens to); `UrlBar` (reads and updates); `SetupPanel` (reads and updates); `ResultsPanel` (updates); `PreviewPanel` (updates); `LogPanel` (updates); `RunStatusBar` (updates); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `UserDialogs` (asks the user through); `ExportService` (exports with); `DownloadService` (asks which columns hold addresses); `DownloadRunner` (starts and stops); `RecipeStore` (saves with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
+- **Responsibility:** Connects the window's requests to the runner, the stores and the exporters, and the run's signals back to the panels. It completes an address typed without a scheme, refuses a blank or unusable one before anything starts, switches the panels between running and idle together, and shows the refusal view when a blocked run has no data. It also starts and stops a pick ("Pick on the page"), fills "My selectors" with the picked part, and opens the work folder from the header's Work folder button.
+- **Works with:** `MainWindow` (listens to); `UrlBar` (reads and updates); `SetupPanel` (reads and updates); `ResultsPanel` (updates); `PreviewPanel` (updates); `LogPanel` (updates); `RunStatusBar` (updates); `ScrapeRunner` (starts and stops); `RunSignals` (listens to); `UserDialogs` (asks the user through); `ExportService` (exports with); `DownloadService` (asks which columns hold addresses); `DownloadRunner` (starts and stops); `PickRunner` (starts and stops); `PickedPart` (hands to the setup panel); `RecipeStore` (saves with); `HistoryStore` (records runs in); `ThemeManager` (switches theme with)
 - **Public methods:**
   - `analyse(url: str) -> None`: runs a one-page auto-detect job on the address, loaded the way the setup panel says (`SetupPanel.fetch_mode()`)
   - `run() -> None`: runs the job the setup panel describes
-  - `stop() -> None`: asks the current run, or the current download, to stop
+  - `pick() -> None`: completes the address bar's address with `https://` when it has no scheme and starts `PickRunner` on it; while the pick waits, the panels are in their running state, the Live preview shows the picking message (`PreviewPanel.show_picking()`) and the status bar says so (`RunStatusBar.show_picking()`). A blank address, another scheme, and a start while a run, a download or another pick is going start nothing and are told in the status bar and the log
+  - `open_work_folder() -> None`: opens the work folder in the system's file manager (`UserDialogs.open_folder()`)
+  - `stop() -> None`: asks the current run, download or pick to stop
   - `export(export_format: ExportFormat) -> None`: asks where to save, then exports what the results panel shows
   - `open_recipe() -> None`: shows the recipe dialog and loads the choice into the panels
   - `save_recipe() -> None`: asks for a name and saves the current settings
   - `download_files() -> None`: saves the files of the dataset in view, asking which column when there are several; while it runs the panels are in their running state and Stop stops it; at the end the results show the new `file` column. It refuses, with a line in the log and the status bar, when no table with rows is in view, the table has no address column, or a run or a download is going; a run is refused the same way while files are being saved. A download is not written to the history and leaves the recipe name alone
   - `show_history() -> None`: shows the history dialog
   - `toggle_theme() -> None`: switches between light and dark
-  - `shutdown() -> None`: hides the window at once, then stops the run and the download and waits for their threads, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
+  - `shutdown() -> None`: hides the window at once, then stops the run, the download and the pick and waits for their threads, for at most `RUNNER_STOP_TIMEOUT_SECONDS`; the thread is never forced to end
 - **Notes:** when a run starts in one of the Chrome modes, the controller brings the Live preview into view (`ResultsPanel.show_preview()`); when it ends with data and the preview is still in view, the first table (a table the user opened meanwhile stays in view). When Chrome cannot be started, the message names the remedy: choose "Fast, no browser", or install Google Chrome.
 - **Notes:** when a run ends as completed or at the page limit, `SetupPanel.shows_pictures()` is on and the result has an Images table with rows, the controller starts `DownloadRunner` for its `src` column by itself, as if the user had pressed "Save files" on it: same rules, same limits, same folder, Stop works. It does not do so after Stop, a refusal or a failure. The run's history record is written first, and when the pictures are in, the Images tab comes into view.
 - **Notes:** signing in. On `RunSignals.sign_in_requested` the controller shows the sign-in message in the Live preview, brings it into view, and says "Waiting for you to sign in" in the status bar and the log. Continue calls `ScrapeRunner.continue_after_sign_in()`; Stop and closing the window work as during any run. Analyse uses the tick too. The pictures and files of a signed-in run are fetched outside Chrome, without the session, so those behind the sign-in are reported as not saved.
+- **Notes:** picking. On `RunSignals.pick_completed` with a `PickedPart`, the controller ends the running state, calls `SetupPanel.set_picked()` and writes one log line saying how many parts of the page match; with `None` it only ends the running state, since the pick's own last log line says why nothing was picked. A `run_failed` during a pick is shown in a message box, and nothing is filled in. A pick is not a run: it is not written to the history.
+- **Notes:** created with, besides the panels, runners, services and stores, `pick_runner: PickRunner` and `work_folder: Path`; the first line of the activity log names the work folder and says that pictures and files go in its `downloads` folder and exports in its `exports` folder.
 
 ### `DesktopApp`
 
 - **Kind:** concrete class
 - **Inherits from:** nothing
 - **File:** `scrapelab/ui/app/desktop_app.py`
-- **Responsibility:** Builds the Qt application, the window with its panels, the runner and the controller, then runs the event loop.
-- **Works with:** `MainWindow` (creates); `WorkspaceController` (creates); `ScrapeRunner` (creates); `ThemeManager` (creates); `UserDialogs` (creates); `DownloadRunner` (creates); `ScrapeService` (passes on); `ExportService` (passes on); `DownloadService` (passes on); `RecipeStore` (passes on); `HistoryStore` (passes on)
+- **Responsibility:** Builds the Qt application, the window with its panels, the scrape, download and pick runners and the controller, then runs the event loop.
+- **Works with:** `MainWindow` (creates); `WorkspaceController` (creates); `ScrapeRunner` (creates); `ThemeManager` (creates); `UserDialogs` (creates); `DownloadRunner` (creates); `PickRunner` (creates); `ScrapeService` (passes on); `ExportService` (passes on); `DownloadService` (passes on); `PickService` (passes on); `RecipeStore` (passes on); `HistoryStore` (passes on)
 - **Public methods:**
   - `run() -> int`: shows the window and returns the process exit code
+- **Notes:** created as `DesktopApp(service, exports, recipes, history, downloads, picks: PickService, work_folder: Path)`. `picks` runs each pick on the pick runner's worker thread; `work_folder` is the folder the stores, the exports and the downloads live in, named in the activity log and opened by the header's Work folder button.
+
+### `WorkFolder`
+
+- **Kind:** dataclass
+- **Inherits from:** nothing
+- **File:** `scrapelab/ui/app/work_folder.py`
+- **Responsibility:** Names the one folder that holds everything the application keeps: recipes, the run history, exports and the files a run saves, the pictures among them. It is chosen from `--work-dir PATH`, else the environment variable `SCRAPELAB_WORK` (`WORK_FOLDER_VARIABLE`), else a default, and made at start.
+- **Public attributes:**
+  - `root: Path`: absolute path of the work folder; a relative path raises `ValueError`
+  - `recipes: Path`: the `recipes` folder inside it (property)
+  - `history_file: Path`: the `history.json` file inside it (property)
+  - `exports: Path`: the `exports` folder inside it (property)
+  - `downloads: Path`: the `downloads` folder inside it, where saved files and pictures go (property)
+- **Public methods:**
+  - `choose(argument: str | None, environment: Mapping[str, str], default: Path) -> WorkFolder`: the folder named by `--work-dir`, else by `SCRAPELAB_WORK` in `environment`, else `default`; a blank value counts as not given, `~` is expanded and the path made absolute; nothing is created (class method)
+  - `create() -> None`: makes the folder with its parents when it does not exist yet; raises `ValueError` with a sentence for the user when the path is an existing file or the folder cannot be made
+- **Notes:** frozen. `main.py` uses `~/scrapelab` as the default. Nothing is written inside the folder until a recipe, a run record, an export or a downloaded file is saved.
 
 ## Data flow
 
-1. `main()` creates one `requests.Session`, two `ChromeDriverFactory` objects (hidden Chrome, and Chrome in its own window), a `JobPlanner`, a `ScrapeService`, an `ExportService` with its four exporters, a `JobCodec`, a `RecipeStore` and a `HistoryStore`, then starts `ConsoleApp` with a `ConsoleObserver` (with `--headless URL`, and optionally `--max-pages N` and `--next SELECTOR_OR_PATTERN`) or `DesktopApp`.
+1. `main()` chooses the work folder (`WorkFolder.choose()`: `--work-dir PATH`, else `SCRAPELAB_WORK`, else `~/scrapelab`) and makes it, then creates one `requests.Session`, two `ChromeDriverFactory` objects (hidden Chrome, and Chrome in its own window), a `JobPlanner`, a `ScrapeService`, an `ExportService` with its four exporters, a `JobCodec`, a `RecipeStore` and a `HistoryStore`, then starts `ConsoleApp` with a `ConsoleObserver` (with `--headless URL`, and optionally `--max-pages N` and `--next SELECTOR_OR_PATTERN`) or `DesktopApp`, which also gets a `PickService` and the work folder.
 2. In the window, the user types an address and presses Analyse or Run. `WorkspaceController` asks `SetupPanel.job()` for a `ScrapeJob` and hands it to `ScrapeRunner.start_job()`, which runs `ScrapeService.run()` on a worker thread.
 3. `ScrapeService` asks `JobPlanner.plan()` for a `CrawlPlan`. The planner creates a `UrlPolicy` for the start address, and the address is refused here if it is not plain http or https, or if its path is written with a backslash or an encoded slash.
 4. When the job says to sign in first, the service shows the start address in the Chrome window (`PageSource.present()`), reports `CrawlObserver.sign_in_requested()` and waits on the run's `SignInGate` until the user presses Continue, Stop, or `SIGN_IN_TIMEOUT_SECONDS` pass; meanwhile nothing is read and no picture is taken. robots.txt is asked about the start address before the window opens. Before each page, `RobotsGate.check()` answers for that address. A blocked address ends the run with status `BLOCKED`; nothing is requested from the page, and the verdict with its rule goes to `CrawlObserver.robots_checked()`. The same question is asked for every redirect: `HttpPageSource` asks before it requests each hop, and `BrowserPageSource` asks about the address the page ended on before its HTML is read. A refused redirect raises `RobotsDisallowedError`, which ends the run with status `BLOCKED` in the same way.
@@ -1424,7 +1525,8 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 8. `PageSource.close()` runs whenever `open()` did; a source that was never opened, because robots.txt refused the first address, is not closed. `ScrapeService.run()` returns a `ScrapeResult`.
 9. `SignalObserver` turns every report into a signal on `RunSignals`; `WorkspaceController` passes them to `LogPanel`, `RunStatusBar`, `UrlBar`, `PreviewPanel` and `ResultsPanel`, and adds a `RunRecord` to `HistoryStore`.
 10. When the user presses an export button, `UserDialogs.ask_export_path()` asks where to save, and `ExportService.export()` writes the datasets with the matching `Exporter` and returns the files created.
-11. When a run ends well with an Images table and "Show the pictures" is on, or when the user presses "Save files", `WorkspaceController.download_files()` takes the dataset in view and its address column (`DownloadService.address_columns()`, and `UserDialogs.choose_download_column()` when there are several) and starts `DownloadRunner`. `DownloadService.run()` makes a new folder under `~/scrapelab/downloads`, then for each different address in the column: `UrlPolicy` keeps it to the site of the dataset's first page, `RobotsGate` is asked, `FileFetcher.fetch()` saves the file, and the service waits `FILE_DELAY_SECONDS`. Another site, a refusal by robots.txt, a page, a file over `MAX_FILE_BYTES` and a failed download are counted and logged, and the loop goes on; Stop, `MAX_DOWNLOAD_FILES` and `MAX_DOWNLOAD_BYTES` end it. The `DownloadResult` carries the dataset with its new `file` column, which the results panel shows and every export then includes. A download is not a run: it is not written to the history.
+11. When a run ends well with an Images table and "Show the pictures" is on, or when the user presses "Save files", `WorkspaceController.download_files()` takes the dataset in view and its address column (`DownloadService.address_columns()`, and `UserDialogs.choose_download_column()` when there are several) and starts `DownloadRunner`. `DownloadService.run()` makes a new folder under the work folder's `downloads` folder, then for each different address in the column: `UrlPolicy` keeps it to the site of the dataset's first page, `RobotsGate` is asked, `FileFetcher.fetch()` saves the file, and the service waits `FILE_DELAY_SECONDS`. Another site, a refusal by robots.txt, a page, a file over `MAX_FILE_BYTES` and a failed download are counted and logged, and the loop goes on; Stop, `MAX_DOWNLOAD_FILES` and `MAX_DOWNLOAD_BYTES` end it. The `DownloadResult` carries the dataset with its new `file` column, which the results panel shows and every export then includes. A download is not a run: it is not written to the history.
+12. When the user presses "Pick on the page" in "My selectors", `SetupPanel` emits `pick_requested` and `WorkspaceController.pick()` completes the address bar's address and hands it to `PickRunner.start_pick()`; the Live preview and the status bar say that the program waits for the user's pick. On the worker thread `PickService.pick()` checks the address with `UrlPolicy` and robots.txt, opens it in Chrome's own window, and `ElementPicker` arms the page: the element under the pointer is outlined, and the click is taken by the script, so nothing on the page is followed or pressed. The clicked part comes back, checked, as a `PickedPart`, and Chrome is quit. `PickRunner` emits `RunSignals.pick_completed`; the controller calls `SetupPanel.set_picked()`, which fills in the item selector and the default fields, and logs how many parts of the page match. The user then presses Run, which goes on from step 2. Stop, closing the Chrome window or `PICK_TIMEOUT_SECONDS` end the pick with `None`, and nothing is filled in.
 
 ## Declared limits
 
@@ -1497,6 +1599,10 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `FOLDER_NAME_MAX_CHARS` | 40 | `scrapelab/core/downloads/download_service.py` | Length of the dataset name used in a download folder's name. |
 | `MAX_FOLDER_ATTEMPTS` | 100 | `scrapelab/core/downloads/download_service.py` | Numbered folder names tried when one is taken. |
 | `MAX_NAMES` | 200 | `scrapelab/core/downloads/file_namer.py` | Names one download gives; equal to `MAX_DOWNLOAD_FILES`. |
+| `PICK_TIMEOUT_SECONDS` | 300.0 | `scrapelab/core/limits.py` | Longest a pick waits for the user's click; a forgotten Chrome window does not stay open for ever. |
+| `PICK_POLL_SECONDS` | 0.3 | `scrapelab/core/limits.py` | Pause between two looks at whether the user has clicked. |
+| `MAX_PICK_FIELDS` | 8 | `scrapelab/core/limits.py` | Default fields proposed for a picked part. |
+| `MAX_PICK_SELECTOR_CHARS` | 500 | `scrapelab/core/limits.py` | Longest selector accepted from the picking script. |
 | `SIGN_IN_TIMEOUT_SECONDS` | 600.0 | `scrapelab/core/limits.py` | Longest a run waits for the user to sign in; ten minutes is enough for a password and a second factor, and a forgotten window does not hold the application for ever. |
 | `PROFILE_REMOVE_ATTEMPTS` | 5 | `scrapelab/core/sources/browser_profile.py` | Tries to remove a closed browser's profile folder, a short pause apart. |
 | `CONSOLE_PAGES` | 1 | `scrapelab/core/crawl/console_app.py` | Pages a command-line run scrapes unless `--max-pages` says otherwise. |
@@ -1522,12 +1628,26 @@ uv sync
 uv run python main.py
 uv run python main.py --headless https://books.toscrape.com/
 uv run python main.py --headless https://books.toscrape.com/ --max-pages 3 --next "li.next a"
+uv run python main.py --work-dir ~/scrapelab-demo
 uv run pytest
 uv run python .claude/skills/coding-standards/scripts/check_style.py .
 uv run python .claude/skills/coding-standards/scripts/build_diagram.py . --title "Web Scraper Class Diagram"
 ```
 
 `main.py` opens the window; with `--headless URL` it scrapes in the terminal instead, where `--max-pages N` and `--next SELECTOR_OR_PATTERN` let it follow several pages. Tests marked `browser` start a real headless Chrome; `uv run pytest -m "not browser"` leaves them out. The last command redraws `docs/diagrams/` and rewrites the generated blocks of this document.
+
+Everything the application writes goes into one work folder (`WorkFolder`): `recipes/`, `history.json`, `exports/` and `downloads/`. It is `~/scrapelab` unless `--work-dir PATH` names another folder or, without that option, the environment variable `SCRAPELAB_WORK` does. The header's Work folder button opens it in the file manager.
+
+## Docker
+
+The `docker/` folder holds no application code. It builds a small image, `webscraper-sqlite`, that shows the newest SQLite export in the work folder's `exports` folder in the browser, read-only, at <http://127.0.0.1:8765/>. Docker Desktop must be running. From inside the `docker` folder:
+
+```sh
+docker compose up -d --build --wait
+docker compose down
+```
+
+The first command builds and starts it, the second stops it. It reads `~/scrapelab` unless `SCRAPELAB_WORK` names another work folder. [`docker/README.md`](../docker/README.md) says how to open a particular export and what the viewer does not do.
 
 ## How to build the Windows application
 
@@ -1544,4 +1664,4 @@ uv run pyinstaller packaging/web_scraper.spec --noconfirm
 | `packaging/web_scraper.iss` | Tells Inno Setup 6 to wrap that folder into `dist/WebScraper-Setup.exe`, which installs for the current user without administrator rights and adds a Start menu entry and an uninstaller. |
 | `packaging/web_scraper.ico` | The application icon: the header's symbol on the light theme's accent colour. |
 
-`build/` and `dist/` are not kept in the repository. Google Chrome is not bundled; it is needed only for JavaScript pages and the live preview. The built application keeps its data in the same place as the source version, the `scrapelab` folder in the user's home folder, and uninstalling leaves that folder alone.
+`build/` and `dist/` are not kept in the repository. Google Chrome is not bundled; it is needed only for JavaScript pages and the live preview. The built application keeps its data in the same place as the source version, the work folder (`scrapelab` in the user's home folder unless `SCRAPELAB_WORK` names another), and uninstalling leaves that folder alone.

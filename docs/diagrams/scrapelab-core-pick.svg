@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1304" height="268" viewBox="0 0 1304 268" role="img" aria-label="The 2 classes in scrapelab/core/pick."><style>svg{--panel:#FFFFFF;--line:#B9C4C0;--muted:#51605B;--accent:#0B6E63;--soft:#DFF0EC;--sans:'IBM Plex Sans','Segoe UI',system-ui,sans-serif;--mono:'IBM Plex Mono',Consolas,monospace;color:#17201E}.bg{fill:#F1F4F3}
+.bx{fill:var(--panel);stroke:var(--line);stroke-width:1.4}
+.bx.new{stroke:var(--accent);stroke-width:2.4}
+.bx.plan{stroke-dasharray:6 4}
+.hd{fill:var(--soft)}
+.sep{stroke:var(--line);stroke-width:1}
+.kd{fill:var(--muted);font-family:var(--sans);font-size:10px;font-weight:600;letter-spacing:0.08em}
+.nm{fill:currentColor;font-family:var(--sans);font-size:14px;font-weight:600}
+.nm.ab{font-style:italic}
+.ex{fill:var(--muted);font-family:var(--sans);font-size:11px}
+.tx{fill:currentColor;font-family:var(--mono);font-size:11.5px}
+.co{fill:var(--muted);font-family:var(--mono);font-size:11.5px}
+.inh{stroke:currentColor;stroke-width:1.3;fill:none}
+.tri{fill:var(--panel);stroke:currentColor;stroke-width:1.3}
+</style><rect class="bg" width="100%" height="100%"/><rect class="bx" x="20" y="20" width="384" height="164" rx="5"/><text class="kd" x="32" y="37">CLASS</text><text class="nm" x="32" y="55">ElementPicker</text><line class="sep" x1="20" y1="64" x2="404" y2="64"/><text class="tx" x="32" y="82">arm(driver: WebDriver, page_url: str) -&gt; None</text><text class="tx" x="32" y="98">poll(driver: WebDriver, page_url: str) -&gt;</text><text class="tx" x="46" y="114">PickedPart | None</text><line class="sep" x1="20" y1="124" x2="404" y2="124"/><text class="co" x="32" y="142">→ FieldSpec: builds</text><text class="co" x="32" y="158">→ SelectorExtractor: checks the selectors with</text><text class="co" x="32" y="174">→ WebDriver: sends the script to</text><rect class="bx" x="460" y="20" width="384" height="228" rx="5"/><text class="kd" x="472" y="37">CLASS</text><text class="nm" x="472" y="55">PickService</text><line class="sep" x1="460" y1="64" x2="844" y2="64"/><text class="tx" x="472" y="82">pick(url: str, observer: CrawlObserver, cancel:</text><text class="tx" x="486" y="98">CancelFlag) -&gt; PickedPart | None</text><line class="sep" x1="460" y1="108" x2="844" y2="108"/><text class="co" x="472" y="126">→ DriverFactory: starts Chrome with; must show a</text><text class="co" x="486" y="142">window</text><text class="co" x="472" y="158">→ ElementPicker: arms and polls</text><text class="co" x="472" y="174">→ RobotsRuleFinder: creates per pick</text><text class="co" x="472" y="190">→ CrawlObserver: reports the verdict and log lines</text><text class="co" x="486" y="206">to</text><text class="co" x="472" y="222">→ CancelFlag: stops on</text><text class="co" x="472" y="238">→ PickedPart: returns</text></svg>

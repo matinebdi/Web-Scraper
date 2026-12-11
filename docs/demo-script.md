@@ -1,6 +1,6 @@
 # Demo script
 
-Eight short demos of Web Scraper, each one a single idea you can record on its own. Together they take about ten minutes. The addresses and selectors below were run through the application's engine on 2026-12-07 and 2026-12-08 and gave the results written next to them.
+Nine short demos of Web Scraper, each one a single idea you can record on its own. Together they take about eleven minutes. The addresses and selectors of demos 1 to 8 were run through the application's engine on 2026-12-07 and 2026-12-08 and gave the results written next to them. In demo 9 the selectors are made by your click, so say the ones you see.
 
 The demos use two practice sites that exist to be scraped, [toscrape.com](https://toscrape.com/) and [scrapethissite.com](https://www.scrapethissite.com/). Keep the page counts as written: the point of the application is to be polite.
 
@@ -10,7 +10,7 @@ The demos use two practice sites that exist to be scraped, [toscrape.com](https:
 - Google Chrome must be installed: the application loads pages with Chrome unless you choose otherwise.
 - Run one page once before recording. The very first Chrome run downloads the Chrome driver and takes longer.
 - Check your internet connection by opening `https://books.toscrape.com/` in a browser.
-- For a clean first frame, start with an empty history and no recipes: close the application and move the `scrapelab` folder in your home folder somewhere else. Skip this if you want to keep what is in it.
+- For a clean first frame, start with an empty history and no recipes: close the application and move the work folder (`scrapelab` in your home folder) somewhere else, or start with another one: `uv run python main.py --work-dir ~/scrapelab-demo`. Skip this if you want to keep what is in it. The **Work folder** button in the header opens the folder in use.
 - Record at the window's starting size. Pick the theme first with the **☼** button; the dark theme reads well on video.
 - Each run pauses between pages (2 seconds unless you change **Delay, seconds**). Leave the pause in the recording once, in demo 2, and say why it is there. Cut it in the others if you need the time.
 
@@ -38,6 +38,7 @@ Below it, **Show the pictures** (ticked at the start) fetches the images a run f
 | 6 | A page the site does not want scraped | The refusal, with the rule | 1 min |
 | 7 | Saving the files | The files themselves, and where they go | 1 min |
 | 8 | Stop, recipes and history | Staying in control | 1 min |
+| 9 | Pick on the page | Selectors from one click | 1 min |
 
 If you only record one, record demo 1. If you record two, add demo 6.
 
@@ -92,7 +93,7 @@ Click through the tabs slowly. End on **Images**.
 
 **Say, during the pause between pages:** "It waits between pages on purpose. A scraper that asks for pages as fast as it can is a burden on the site. The shortest pause the application allows is one second, and it never visits more than 50 pages in one run."
 
-8. Press **CSV** next to **Export** and save the file. Open it to show the 60 rows.
+8. Press **CSV** next to **Export** and save the file; the save dialog starts in the `exports` folder of the work folder. Open it to show the 60 rows.
 
 ---
 
@@ -204,7 +205,7 @@ Press **View robots.txt** to open the file in your browser if you want to show w
 1. Run demo 1 again and wait for the covers to appear in the **Images** tab.
 2. Point at the first column: each row has its picture, and the column is called **file**.
 3. Press **CSV** and open the export: the **file** column holds the full path of each saved picture.
-4. Open the `scrapelab` folder in your home folder, then `downloads`: there is one folder for this run, named after the table and the time, with the 20 pictures in it.
+4. Press **Work folder** in the header: the file manager opens the work folder (`scrapelab` in your home folder unless you chose another). Open `downloads`: there is one folder for this run, named after the table and the time, with the 20 pictures in it. The exports are in `exports` beside it.
 
 **Say:** "Every picture was fetched under the same rules as a page: robots.txt is asked for each file, also on the image server a site keeps its pictures on, and there are limits on how many and how large. The export tells me which file belongs to which row."
 
@@ -241,6 +242,37 @@ Press **View robots.txt** to open the file in your browser if you want to show w
 
 ---
 
+## Demo 9: pick on the page
+
+**The idea:** you do not have to know CSS. Click the part you want, and the application writes the selectors for you.
+
+1. **Page address:** `https://books.toscrape.com/`
+2. Under **WHAT TO EXTRACT**, choose **My selectors**. Leave **Each item on the page** and **Fields** empty.
+3. Press **Pick on the page**, under the item selector.
+
+**What appears**
+
+- A Chrome window opens on the book list. In the application, the **Live preview** says **Click the part you want in the Chrome window.** and the status bar says **Waiting for you to pick a part of the page**.
+- In the Chrome window, move the pointer over the books: the element under it is outlined.
+
+4. In the Chrome window, click any part of the first book: its title, its cover or its price.
+
+**What appears**
+
+- The Chrome window closes.
+- **Each item on the page** now holds a selector that matches every book card on the page, `li.col-xs-6.col-sm-4.col-md-3`, and the **Fields** table holds the default fields: `text`, `title`, `link`, `image`, `price_color`, `availability` and `btn_block`. Long selectors are shortened with "…"; point at a cell to read the whole text.
+- The log says **The selectors are filled in: 20 parts of the page match. Press Run to scrape them.**
+
+5. **Max pages:** `1`. Press **Run**.
+
+**What appears:** a **Records** tab with 20 rows, one per book, with the fields that were filled in.
+
+**Say:** "I clicked one book, and the application found the whole book card around my click, and every other card like it. While I picked, the click went to the application, not to the page, so no link was followed. The page was checked against robots.txt before Chrome loaded it, as for a run."
+
+To give up, press **Stop**: the Chrome window closes and nothing is filled in.
+
+---
+
 ## The same thing without the window
 
 For a terminal demo, from the project folder:
@@ -265,3 +297,4 @@ The first prints four datasets with 141 rows. The second follows three pages. Th
 | Fewer rows than written here | The practice sites change now and then. | The demo still works; say the number you see. |
 | A run takes long | The pause between pages, and Chrome itself. | Lower **Delay, seconds** to `1`, the shortest allowed, or choose **Fast, no browser**. |
 | An address is refused as "another site" | A run stays on the site of the address you typed. | Start from a page on the site you want. |
+| Nothing happens after I press **Pick on the page** | The application is waiting for your click in the Chrome window that opened, which may be behind the application's window. | Look at the Chrome window that opened and click the part you want; press **Stop** to give up. |
