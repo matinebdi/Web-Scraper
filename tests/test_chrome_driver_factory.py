@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from selenium.webdriver import Chrome
@@ -14,8 +15,10 @@ from scrapelab.core.limits import (
     PREVIEW_WINDOW_WIDTH,
     USER_AGENT,
 )
+from scrapelab.core.sources.browser_profile import BrowserProfile
 from scrapelab.core.sources.chrome_driver_factory import (
     HEADLESS_ARGUMENT,
+    PROFILE_ARGUMENT,
     TIMEOUTS_MILLISECONDS,
     ChromeDriverFactory,
 )
@@ -46,22 +49,36 @@ class TestChromeDriverFactory:
         """The factory can be used wherever a ``DriverFactory`` is expected."""
         assert isinstance(ChromeDriverFactory(), DriverFactory)
 
-    def test_hides_the_window_by_default(self) -> None:
+    def test_hides_the_window_by_default(self, tmp_path: Path) -> None:
         """A factory made without arguments starts Chrome headless."""
         factory = ChromeDriverFactory()
         assert factory.show_window is False
-        assert HEADLESS_ARGUMENT in factory.options().arguments
+        assert HEADLESS_ARGUMENT in factory.options(BrowserProfile(tmp_path)).arguments
 
-    def test_visible_factory_starts_without_headless(self) -> None:
+    def test_visible_factory_starts_without_headless(self, tmp_path: Path) -> None:
         """With ``show_window=True`` the start-up arguments hold no headless switch."""
         factory = ChromeDriverFactory(show_window=True)
         assert factory.show_window is True
-        assert not any("--headless" in argument for argument in factory.options().arguments)
+        arguments = factory.options(BrowserProfile(tmp_path)).arguments
+        assert not any("--headless" in argument for argument in arguments)
 
     @pytest.mark.parametrize("show_window", [False, True], ids=["hidden", "visible"])
-    def test_both_modes_share_size_user_agent_and_load_strategy(self, show_window: bool) -> None:
+    def test_starts_chrome_on_the_given_profile_folder(
+        self, show_window: bool, tmp_path: Path
+    ) -> None:
+        """Chrome is told to keep its session in the profile folder the application made."""
+        profile = BrowserProfile(tmp_path)
+        options = ChromeDriverFactory(show_window=show_window).options(profile)
+        assert f"{PROFILE_ARGUMENT}{profile.folder}" in options.arguments
+        assert profile.folder.is_dir()
+        assert profile.folder.parent == tmp_path
+
+    @pytest.mark.parametrize("show_window", [False, True], ids=["hidden", "visible"])
+    def test_both_modes_share_size_user_agent_and_load_strategy(
+        self, show_window: bool, tmp_path: Path
+    ) -> None:
         """Window size, user agent, page-load strategy and timeouts do not depend on the mode."""
-        options = ChromeDriverFactory(show_window=show_window).options()
+        options = ChromeDriverFactory(show_window=show_window).options(BrowserProfile(tmp_path))
         window_size = f"--window-size={PREVIEW_WINDOW_WIDTH},{PREVIEW_WINDOW_HEIGHT}"
         assert window_size in options.arguments
         assert f"--user-agent={USER_AGENT}" in options.arguments

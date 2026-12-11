@@ -81,6 +81,14 @@ class ConsoleObserver(CrawlObserver):
         self._frames_since_page = 0
         self._print(line + ")")
 
+    def sign_in_requested(self, url: str) -> None:
+        """Print that the run waits for the user to sign in.
+
+        Args:
+            url: The address shown in Chrome's window for signing in.
+        """
+        self._print(f"Waiting for you to sign in at {url} in the Chrome window")
+
     def _count(self, number: int, noun: str) -> str:
         """A number with its noun, plural unless the number is 1, such as ``2 rows``."""
         return f"{number} {noun}" if number == 1 else f"{number} {noun}s"

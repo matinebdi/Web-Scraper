@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 
+from scrapelab.core.errors import BrowserError
 from scrapelab.core.models import FetchedPage
 
 
@@ -46,3 +47,20 @@ class PageSource(ABC):
     @abstractmethod
     def close(self) -> None:
         """Release what ``open()`` acquired; always called, also after an error."""
+
+    def present(self, url: str) -> None:
+        """Show a page to the user without reading it, so they can sign in there.
+
+        Only a source with a window on the screen can; this one has none.
+
+        Args:
+            url: Absolute address of the page.
+
+        Raises:
+            BrowserError: Always, since this way of loading pages has no window to sign in
+                with.
+            UrlNotAllowedError: In a subclass that can, if the address is refused.
+            RunCancelledError: In a subclass that can, if the user stopped the run meanwhile.
+        """
+        message = "this way of loading pages has no window to sign in with"
+        raise BrowserError(f"{message}; choose Chrome, in its own window, to sign in at {url}")

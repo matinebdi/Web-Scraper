@@ -9,6 +9,7 @@ from scrapelab.core.crawl.crawl_observer import CrawlObserver
 from scrapelab.core.crawl.crawl_plan import CrawlPlan
 from scrapelab.core.crawl.dataset_merger import DatasetMerger
 from scrapelab.core.crawl.job_planner import JobPlanner
+from scrapelab.core.crawl.sign_in_gate import SignInGate
 from scrapelab.core.errors import (
     FetchError,
     RobotsDisallowedError,
@@ -16,7 +17,7 @@ from scrapelab.core.errors import (
     RunCancelledError,
     ScraperError,
 )
-from scrapelab.core.limits import MAX_DATASETS
+from scrapelab.core.limits import MAX_DATASETS, SIGN_IN_TIMEOUT_SECONDS
 from scrapelab.core.models import (
     Dataset,
     DatasetKind,
@@ -41,6 +42,12 @@ ENDING_LEVELS: Final[Mapping[RunStatus, LogLevel]] = MappingProxyType(
 )
 SENTENCE_ENDINGS: Final[tuple[str, ...]] = (".", "!", "?")
 RULE_LINE_SEPARATOR: Final[str] = "; "
+SECONDS_PER_MINUTE: Final[int] = 60
+SIGN_IN_WAIT_TEXT: Final[str] = (
+    "Waiting for you to sign in at {url} in the Chrome window; press Continue when you are "
+    "signed in."
+)
+SIGN_IN_TIMEOUT_TEXT: Final[str] = "Nobody pressed Continue within {duration}, so the run stopped."
 LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
@@ -91,17 +98,43 @@ class ScrapeService:
     test declares that it expects it. An unexpected error while the source is closed is
     recorded the same way and added to the activity log as a warning. Errors from
     planning are not caught: planning raises before anything is scraped.
+
+    Signing in: when ``job.sign_in_first`` is set, after robots.txt has allowed the start
+    address and the source is open, the service shows the start address in Chrome's window
+    (``PageSource.present()``), reports ``CrawlObserver.sign_in_requested()``, logs one
+    line, and waits on the run's ``SignInGate`` for at most the sign-in timeout. During that
+    wait no command goes to the browser and no picture is taken. Stop ends the run as
+    ``CANCELLED``, the time running out as ``FAILED``, and a source without a window as
+    ``FAILED`` with its ``BrowserError``. Once the gate opens the loop runs as always: the
+    start address is fetched again, now signed in, under the same rules and limits.
     """
 
-    def __init__(self, planner: JobPlanner) -> None:
+    def __init__(
+        self, planner: JobPlanner, sign_in_timeout_seconds: float = SIGN_IN_TIMEOUT_SECONDS
+    ) -> None:
         """Create the service.
 
         Args:
             planner: Builds the objects each run needs.
-        """
-        self._planner: Final[JobPlanner] = planner
+            sign_in_timeout_seconds: Longest wait for the user to sign in, in seconds, from
+                0 (excluded) to ``SIGN_IN_TIMEOUT_SECONDS``; tests pass a shorter one.
 
-    def run(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> ScrapeResult:
+        Raises:
+            ValueError: If ``sign_in_timeout_seconds`` is out of range.
+        """
+        if not 0 < sign_in_timeout_seconds <= SIGN_IN_TIMEOUT_SECONDS:
+            message = f"sign_in_timeout_seconds must be in (0, {SIGN_IN_TIMEOUT_SECONDS}]"
+            raise ValueError(f"{message}, got {sign_in_timeout_seconds}")
+        self._planner: Final[JobPlanner] = planner
+        self._sign_in_timeout_seconds: Final[float] = sign_in_timeout_seconds
+
+    def run(
+        self,
+        job: ScrapeJob,
+        observer: CrawlObserver,
+        cancel: CancelFlag,
+        sign_in: SignInGate | None = None,
+    ) -> ScrapeResult:
         """Run one job to its end and report what happens along the way.
 
         Args:
@@ -109,12 +142,20 @@ class ScrapeService:
             observer: Receives the log lines, progress, robots verdicts, preview pictures
                 and scraped pages while the run goes on.
             cancel: Ends the run before the next page, between two extractors, during the
-                delay, or during a download or page load, once raised.
+                delay, during a download or page load, or while waiting for the user to
+                sign in, once raised.
+            sign_in: Opened by the user once signed in; required when
+                ``job.sign_in_first`` is set, ignored otherwise.
 
         Returns:
             How the run ended, with everything extracted until then. A failure is
             reported as status ``FAILED`` and a message; no ``ScraperError`` is raised.
+
+        Raises:
+            ValueError: If ``job.sign_in_first`` is set and no gate is given.
         """
+        if job.sign_in_first and sign_in is None:
+            raise ValueError("a job that signs in first needs a SignInGate")
         started_at = self._now()
         merger = DatasetMerger()
         message = f"Starting at {job.start_url}, at most {self._pages(job.max_pages)}."
@@ -124,7 +165,7 @@ class ScrapeService:
         except ScraperError as error:
             ending = (RunStatus.FAILED, self._sentence(f"The run could not start: {error}"), 0)
         else:
-            ending = self._run_plan(job, plan, observer, cancel, merger)
+            ending = self._run_plan(job, plan, observer, cancel, merger, sign_in)
         status, message, pages_scraped = ending
         self._log(observer, ENDING_LEVELS[status], message)
         return ScrapeResult(
@@ -144,6 +185,7 @@ class ScrapeService:
         observer: CrawlObserver,
         cancel: CancelFlag,
         merger: DatasetMerger,
+        sign_in: SignInGate | None,
     ) -> tuple[RunStatus, str, int]:
         """Ask robots.txt about the first address, then open the source, crawl and close it.
 
@@ -162,7 +204,7 @@ class ScrapeService:
         if not first.allowed:
             return RunStatus.BLOCKED, self._blocked_message(first), 0
         try:
-            return self._open_and_crawl(job, plan, observer, cancel, merger, first)
+            return self._open_and_crawl(job, plan, observer, cancel, merger, first, sign_in)
         finally:
             self._close(plan.source, observer)
 
@@ -174,8 +216,11 @@ class ScrapeService:
         cancel: CancelFlag,
         merger: DatasetMerger,
         first: RobotsVerdict,
+        sign_in: SignInGate | None,
     ) -> tuple[RunStatus, str, int]:
-        """Open the page source, then crawl; the caller closes the source.
+        """Open the page source, wait for the user to sign in if asked, then crawl.
+
+        The caller closes the source.
 
         Returns:
             The ending status, the message for the user and the number of pages scraped.
@@ -187,7 +232,48 @@ class ScrapeService:
             return RunStatus.FAILED, message, 0
         except Exception as error:  # noqa: BLE001 - the last line: keep the run's result
             return self._crash(error, 1, 0, merger)
+        if sign_in is not None and job.sign_in_first:
+            ending = self._sign_in(job.start_url, plan.source, observer, cancel, sign_in, merger)
+            if ending is not None:
+                return ending
         return self._crawl(job, plan, observer, cancel, merger, first)
+
+    def _sign_in(
+        self,
+        url: str,
+        source: PageSource,
+        observer: CrawlObserver,
+        cancel: CancelFlag,
+        gate: SignInGate,
+        merger: DatasetMerger,
+    ) -> tuple[RunStatus, str, int] | None:
+        """Show the start address for signing in and wait until the user says they are done.
+
+        Returns:
+            None when the gate opened and the run goes on; otherwise how the run ends:
+            ``CANCELLED`` after Stop, ``FAILED`` when the time ran out, the source has no
+            window or the address is refused.
+        """
+        try:
+            source.present(url)
+            observer.sign_in_requested(url)
+            self._log(observer, LogLevel.INFO, SIGN_IN_WAIT_TEXT.format(url=url))
+            opened = gate.wait(cancel, self._sign_in_timeout_seconds)
+        except ScraperError as error:
+            return self._failure(error, 1, 0, observer, merger)
+        except Exception as error:  # noqa: BLE001 - the last line: keep the run's result
+            return self._crash(error, 1, 0, merger)
+        if opened:
+            return None
+        duration = self._duration(self._sign_in_timeout_seconds)
+        return RunStatus.FAILED, SIGN_IN_TIMEOUT_TEXT.format(duration=duration), 0
+
+    def _duration(self, seconds: float) -> str:
+        """A time in words, in whole minutes when it is, such as ``10 minutes`` or ``0.2 s``."""
+        if seconds >= SECONDS_PER_MINUTE and seconds % SECONDS_PER_MINUTE == 0:
+            minutes = round(seconds / SECONDS_PER_MINUTE)
+            return "1 minute" if minutes == 1 else f"{minutes} minutes"
+        return f"{seconds:g} seconds"
 
     def _verdict(self, plan: CrawlPlan, url: str, observer: CrawlObserver) -> RobotsVerdict:
         """Ask robots.txt about an address and report the answer.

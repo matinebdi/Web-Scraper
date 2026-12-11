@@ -187,6 +187,9 @@ class ScrapeJob:
         max_pages: Most pages the run may scrape, between 1 and ``MAX_PAGES``.
         delay_seconds: Pause between pages, in seconds, between ``MIN_DELAY_SECONDS``
             and ``MAX_DELAY_SECONDS``.
+        sign_in_first: Whether the run opens the start address in Chrome's window and waits
+            for the user to sign in before it reads anything; only with
+            ``FetchMode.BROWSER_WINDOW``.
     """
 
     start_url: str
@@ -198,14 +201,19 @@ class ScrapeJob:
     next_page: str
     max_pages: int
     delay_seconds: float
+    sign_in_first: bool = False
 
     def __post_init__(self) -> None:
         """Reject settings outside the declared limits.
 
         Raises:
-            ValueError: If ``max_pages`` or ``delay_seconds`` is out of range, or the fields
-                are too many or share a name.
+            ValueError: If ``max_pages`` or ``delay_seconds`` is out of range, the fields
+                are too many or share a name, or ``sign_in_first`` is set without
+                ``FetchMode.BROWSER_WINDOW``.
         """
+        if self.sign_in_first and self.fetch_mode is not FetchMode.BROWSER_WINDOW:
+            needed = FetchMode.BROWSER_WINDOW.name
+            raise ValueError(f"sign_in_first needs {needed}, got {self.fetch_mode.name}")
         if not 1 <= self.max_pages <= MAX_PAGES:
             raise ValueError(f"max_pages must be between 1 and {MAX_PAGES}, got {self.max_pages}")
         if not MIN_DELAY_SECONDS <= self.delay_seconds <= MAX_DELAY_SECONDS:

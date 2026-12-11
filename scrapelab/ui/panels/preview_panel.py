@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -35,6 +35,16 @@ STRIP_TITLE: Final[str] = "Pages so far"
 STRIP_NOTE: Final[str] = (
     "Live picture of Chrome, about 3 a second. Shown here only, never saved."
 )
+SIGN_IN_TITLE: Final[str] = "Sign in in the Chrome window, then press Continue."
+SIGN_IN_NOTE: Final[str] = (
+    "The application does not see or keep what you type there, and nothing of the session "
+    "is kept after the run. Reading pages behind a sign-in is subject to that site's terms: "
+    "use it for your own account."
+)
+CONTINUE_TEXT: Final[str] = "Continue"
+SIGN_IN_STAGE: Final[str] = "Waiting for you to sign in"
+SIGN_IN_TEXT_WIDTH: Final[int] = 420
+SIGN_IN_SPACING: Final[int] = 12
 HTML_PLACEHOLDER: Final[str] = "The HTML of each downloaded page appears here, as plain text."
 STAGE_WORDS: Final[Mapping[FrameStage, str]] = MappingProxyType(
     {
@@ -69,13 +79,23 @@ class PreviewPanel(QWidget):
     that pictures need Chrome. The HTML view shows the newest page's HTML as plain text,
     never rendered, cut at ``MAX_HTML_PREVIEW_CHARS`` characters with a note.
 
+    While a run waits for the user to sign in (``show_sign_in()``), the picture card shows,
+    in place of the picture, a message saying to sign in in the Chrome window and a
+    primary Continue button; ``clear()``, ``end_run()`` and the next picture take it away.
+
     Memory stays bounded: one full picture, at most ``MAX_PREVIEW_PAGES`` thumbnails
     (only the latest per page number) and at most ``MAX_HTML_PREVIEW_CHARS`` characters.
     Child object names: ``pictureButton``, ``htmlButton``, ``previewPage``,
     ``previewUrl``, ``previewLive``, ``previewStage``, ``previewPicture``,
     ``previewThumb`` (with ``previewThumbPicture`` and ``previewThumbCaption``),
-    ``previewHtml`` and ``previewHtmlNote``.
+    ``previewHtml``, ``previewHtmlNote``, ``signInMessage`` (with ``signInTitle``,
+    ``signInNote`` and ``continueButton``).
+
+    Attributes:
+        continue_requested: Emitted when the user presses Continue on the sign-in message.
     """
+
+    continue_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Build an empty preview showing the Picture view.
@@ -99,9 +119,12 @@ class PreviewPanel(QWidget):
         )
         self._html_view: Final[QPlainTextEdit] = QPlainTextEdit(self)
         self._html_note: Final[QLabel] = QLabel(self)
+        self._sign_in_box: Final[QWidget] = QWidget(self)
+        self._continue_button: Final[QPushButton] = QPushButton(CONTINUE_TEXT, self)
         self._build()
         self._picture_label.installEventFilter(self)
         self._views.idClicked.connect(self._stack.setCurrentIndex)
+        self._continue_button.clicked.connect(self._request_continue)
         self.clear()
 
     def show_frame(self, frame: PreviewFrame) -> None:
@@ -115,6 +138,7 @@ class PreviewPanel(QWidget):
         picture = QPixmap()
         if not picture.loadFromData(frame.png):
             return
+        self._hide_sign_in()
         self._picture = picture
         self._show_scaled_picture()
         self._remember_thumb(frame.page_number, frame.page_url, picture)
@@ -146,17 +170,45 @@ class PreviewPanel(QWidget):
         self._html_note.setText(note)
         self._html_note.setVisible(True)
 
+    def show_sign_in(self, url: str) -> None:
+        """Show, in place of the picture, that the run waits for the user to sign in.
+
+        The Picture view comes to the front, the address is shown in the toolbar, and the
+        message offers a Continue button, which emits ``continue_requested``.
+
+        Args:
+            url: The address shown in Chrome's window for signing in.
+        """
+        button = self._views.button(PICTURE_VIEW)
+        assert button is not None, "both view buttons are added in _build_toolbar"
+        button.setChecked(True)
+        self._stack.setCurrentIndex(PICTURE_VIEW)
+        self._picture_label.setVisible(False)
+        self._sign_in_box.setVisible(True)
+        self._page_label.setVisible(False)
+        self._url_label.setText(url)
+        self._url_label.setToolTip(url)
+        self._stage_label.setText(SIGN_IN_STAGE)
+        for label in (self._url_label, self._stage_label):
+            label.setVisible(True)
+        self._continue_button.setEnabled(True)
+        self._continue_button.setFocus()
+
     def end_run(self) -> None:
-        """Take the "Live" badge away because the run has ended, however it ended.
+        """Take the "Live" badge and any sign-in message away because the run has ended.
 
         The last picture, its page, address and stage, the strip and the HTML stay on
         show until the next ``clear()``. A picture arriving afterwards shows the badge
         again.
         """
         self._live_label.setVisible(False)
+        if not self._sign_in_box.isHidden():
+            self._hide_sign_in()
+            self._stage_label.clear()
 
     def clear(self) -> None:
-        """Empty the panel before a run: no picture, no thumbnails, no HTML."""
+        """Empty the panel before a run: no picture, no thumbnails, no HTML, no message."""
+        self._hide_sign_in()
         self._picture = QPixmap()
         self._picture_label.setText(HINT_TEXT)
         self._thumbs.clear()
@@ -246,12 +298,65 @@ class PreviewPanel(QWidget):
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(1, 1, 1, 1)
         card_layout.addWidget(self._picture_label)
+        card_layout.addWidget(self._build_sign_in(card))
         layout = QVBoxLayout(view)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(SPACING)
         layout.addWidget(card, 1)
         layout.addLayout(self._build_strip(view))
         return view
+
+    def _build_sign_in(self, card: QFrame) -> QWidget:
+        """Build the sign-in message: a line, a smaller note and the Continue button."""
+        self._sign_in_box.setParent(card)
+        self._sign_in_box.setObjectName("signInMessage")
+        title = QLabel(SIGN_IN_TITLE, self._sign_in_box)
+        title.setObjectName("signInTitle")
+        title.setProperty("role", "heading")
+        note = QLabel(SIGN_IN_NOTE, self._sign_in_box)
+        note.setObjectName("signInNote")
+        note.setProperty("role", "muted")
+        for label in (title, note):
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setFixedWidth(SIGN_IN_TEXT_WIDTH)
+        self._continue_button.setParent(self._sign_in_box)
+        self._continue_button.setObjectName("continueButton")
+        self._continue_button.setProperty("role", "primary")
+        centre = Qt.AlignmentFlag.AlignHCenter
+        column = QVBoxLayout(self._sign_in_box)
+        column.setSpacing(SIGN_IN_SPACING)
+        column.addStretch(1)
+        column.addLayout(self._centred(title))
+        column.addLayout(self._centred(note))
+        column.addSpacing(SIGN_IN_SPACING)
+        column.addWidget(self._continue_button, 0, centre)
+        column.addStretch(1)
+        self._sign_in_box.setVisible(False)
+        return self._sign_in_box
+
+    def _centred(self, label: QLabel) -> QHBoxLayout:
+        """Centre a wrapped label of fixed width in a row of its own.
+
+        A label added to a column with an alignment is given the height of its unwrapped
+        text and loses its last lines; between two stretches it gets the height its
+        width needs.
+        """
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(label)
+        row.addStretch(1)
+        return row
+
+    def _hide_sign_in(self) -> None:
+        """Put the picture back in place of the sign-in message."""
+        self._sign_in_box.setVisible(False)
+        self._picture_label.setVisible(True)
+
+    def _request_continue(self) -> None:
+        """Pass the press of Continue on, once: the button is disabled until shown again."""
+        self._continue_button.setEnabled(False)
+        self.continue_requested.emit()
 
     def _build_strip(self, view: QWidget) -> QHBoxLayout:
         """Build the "Pages so far" row: a title, the thumbnail slots and a note."""

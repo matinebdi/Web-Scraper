@@ -11,6 +11,7 @@ from scrapelab.ui.panels.elided_label import ElidedLabel
 
 READY_TEXT: Final[str] = "Ready"
 STARTING_TEXT: Final[str] = "Starting…"
+SIGN_IN_TEXT: Final[str] = "Waiting for you to sign in"
 RUNNING_TEXT: Final[str] = "Running"
 NOTHING_DOWNLOADED_TEXT: Final[str] = "Nothing downloaded"
 SAVING_TEXT: Final[str] = "Saving files"
@@ -216,6 +217,15 @@ class RunStatusBar(QStatusBar):
         """Show "Starting…" with no progress, rows or note, until the run first reports."""
         self._set_word(STARTING_TEXT, "ok")
         self._clear_details()
+
+    def show_waiting_for_sign_in(self) -> None:
+        """Show "Waiting for you to sign in" with no progress bar or note.
+
+        The page and the row count are kept as they were.
+        """
+        self._set_word(SIGN_IN_TEXT, "warn")
+        self._progress.setVisible(False)
+        self._note.set_full_text("")
 
     def _clear_details(self) -> None:
         """Hide the page, the progress bar and the row count, and empty the note."""

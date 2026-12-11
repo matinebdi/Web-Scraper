@@ -8,7 +8,17 @@ if TYPE_CHECKING:
 
 
 class DriverFactory(ABC):
-    """Base class for how a browser is started for one run."""
+    """Base class for how a browser is started for one run.
+
+    Attributes:
+        show_window: Whether the browsers this factory starts have a window on the screen;
+            ``False`` unless a subclass says otherwise.
+    """
+
+    @property
+    def show_window(self) -> bool:
+        """Whether the browsers this factory starts have a window on the screen."""
+        return False
 
     @abstractmethod
     def create(self) -> WebDriver:

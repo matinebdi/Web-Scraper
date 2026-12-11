@@ -102,6 +102,7 @@ class TestDataclassShape:
             "next_page",
             "max_pages",
             "delay_seconds",
+            "sign_in_first",
         ]
 
 
@@ -161,6 +162,21 @@ class TestScrapeJob:
         """Two fields with the same name would produce two columns with one name."""
         with pytest.raises(ValueError, match="unique"):
             dataclasses.replace(JOB, fields=(TITLE_FIELD, FieldSpec("title", "h1", "")))
+
+    def test_does_not_sign_in_first_unless_asked(self) -> None:
+        """A job made without the tick reads pages without waiting for a sign-in."""
+        assert JOB.sign_in_first is False
+
+    def test_sign_in_first_is_allowed_with_chrome_in_its_window(self) -> None:
+        """Signing in first works only where the user can see the browser."""
+        job = dataclasses.replace(JOB, fetch_mode=FetchMode.BROWSER_WINDOW, sign_in_first=True)
+        assert job.sign_in_first is True
+
+    @pytest.mark.parametrize("mode", [FetchMode.HTTP, FetchMode.BROWSER], ids=["http", "hidden"])
+    def test_sign_in_first_without_a_window_is_rejected(self, mode: FetchMode) -> None:
+        """Without Chrome's window there is nowhere to sign in."""
+        with pytest.raises(ValueError, match="sign_in_first"):
+            dataclasses.replace(JOB, fetch_mode=mode, sign_in_first=True)
 
 
 class TestFetchedPage:

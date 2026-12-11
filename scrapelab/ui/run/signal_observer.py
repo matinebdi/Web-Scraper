@@ -67,3 +67,11 @@ class SignalObserver(CrawlObserver):
             datasets: What the extractors found on that page alone, before merging.
         """
         self._signals.page_scraped.emit(page, datasets)
+
+    def sign_in_requested(self, url: str) -> None:
+        """Emit ``sign_in_requested`` with the address the user is to sign in on.
+
+        Args:
+            url: The address shown in Chrome's window for signing in.
+        """
+        self._signals.sign_in_requested.emit(url)

@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, QThread
 
 from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.scrape_service import ScrapeService
+from scrapelab.core.crawl.sign_in_gate import SignInGate
 from scrapelab.core.errors import RunInProgressError
 from scrapelab.core.limits import RUNNER_STOP_TIMEOUT_SECONDS
 from scrapelab.core.models import ScrapeJob, ScrapeResult
@@ -31,7 +32,9 @@ class ScrapeRunner(QThread):
     so neither thread sees a half-made change. The job and the flag are set before
     ``QThread.start()`` and are never replaced while the mark is set, so the worker reads
     the same pair for the whole run. The flag itself is thread-safe, which is what lets
-    ``stop()`` reach a run that is waiting out its politeness delay.
+    ``stop()`` reach a run that is waiting out its politeness delay. Each run also gets its
+    own ``SignInGate``, handed over the same way; ``continue_after_sign_in()`` opens it, and
+    Stop ends a run waiting at it, since the gate looks at the run's flag while it waits.
 
     At shutdown the owner calls ``stop()`` and then Qt's ``wait()`` with
     ``RUNNER_STOP_TIMEOUT_SECONDS`` in milliseconds before the runner is destroyed; the
@@ -60,6 +63,7 @@ class ScrapeRunner(QThread):
         self._lock: Final[threading.Lock] = threading.Lock()
         self._job: ScrapeJob | None = None
         self._cancel: CancelFlag = CancelFlag()
+        self._gate: SignInGate = SignInGate()
         self._busy: bool = False
 
     def start_job(self, job: ScrapeJob) -> None:
@@ -84,6 +88,7 @@ class ScrapeRunner(QThread):
                 raise RunInProgressError("the thread of the previous run has not ended")
             self._job = job
             self._cancel = CancelFlag()
+            self._gate = SignInGate()
             self._busy = True
         self.start()
 
@@ -96,6 +101,19 @@ class ScrapeRunner(QThread):
         with self._lock:
             cancel = self._cancel
         cancel.cancel()
+
+    def continue_after_sign_in(self) -> None:
+        """Let the run that waits for the user to sign in go on.
+
+        Returns at once. When no run is going, or the run does not sign in first, the call
+        does nothing; the window offers Continue only once the run waits.
+        """
+        with self._lock:
+            job = self._job
+            if not self._busy or job is None or not job.sign_in_first:
+                return
+            gate = self._gate
+        gate.open()
 
     def run(self) -> None:
         """Run the job given to ``start_job()`` and announce how it ended.
@@ -129,9 +147,10 @@ class ScrapeRunner(QThread):
         with self._lock:
             job = self._job
             cancel = self._cancel
+            gate = self._gate
         if job is None:
             raise RuntimeError("the thread was started without a job; use start_job()")
-        return self._service.run(job, self._observer, cancel)
+        return self._service.run(job, self._observer, cancel, gate)
 
     def _end_run(self) -> None:
         """Forget the job and mark the run as ended, so the next one may start."""

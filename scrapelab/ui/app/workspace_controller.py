@@ -215,6 +215,12 @@ class WorkspaceController(QObject):
     after the run is in the history, and brings the Images tab into view when it ends,
     so its pictures are seen.
 
+    A run that signs in first waits, after robots.txt allowed its address, until the user
+    has signed in in the Chrome window: the Live preview comes into view with the sign-in
+    message, the status bar says "Waiting for you to sign in", and Continue on the message
+    lets the run go on (``ScrapeRunner.continue_after_sign_in``). Stop and closing the
+    window end such a run as any other.
+
     Closing the window hides it at once, then stops the run and the download and waits
     for their threads (see ``shutdown``), so a slow page or file never leaves a frozen
     window on the screen. From then on nothing starts: a run's end handled afterwards
@@ -303,7 +309,8 @@ class WorkspaceController(QObject):
     def analyse(self, url: str) -> None:
         """Run a one-page job that auto-detects every kind of content.
 
-        Pages are loaded the way the setup panel says (``SetupPanel.fetch_mode()``).
+        Pages are loaded the way the setup panel says (``SetupPanel.fetch_mode()``), after
+        the user has signed in when "Sign in first" is ticked (``SetupPanel.signs_in_first()``).
         An address without a scheme is completed with ``https://``; when it came from the
         address bar, the bar shows the completed address once the run has started.
 
@@ -328,6 +335,7 @@ class WorkspaceController(QObject):
             next_page="",
             max_pages=ANALYSE_PAGES,
             delay_seconds=DEFAULT_DELAY_SECONDS,
+            sign_in_first=self._setup.signs_in_first(),
         )
         if self._start(job) and self._url_bar.url() == typed:
             self._url_bar.set_url(address)
@@ -553,6 +561,7 @@ class WorkspaceController(QObject):
         self._window.history_requested.connect(self.show_history)
         self._window.theme_toggle_requested.connect(self.toggle_theme)
         self._window.closing.connect(self.shutdown)
+        self._preview.continue_requested.connect(self._runner.continue_after_sign_in)
 
     def _connect_run(self, signals: RunSignals) -> None:
         """Connect every run signal to its handler, queued onto the window's thread."""
@@ -565,6 +574,7 @@ class WorkspaceController(QObject):
         signals.run_completed.connect(self._on_completed, queued)
         signals.run_failed.connect(self._on_failed, queued)
         signals.download_completed.connect(self._on_download_completed, queued)
+        signals.sign_in_requested.connect(self._on_sign_in, queued)
 
     def _start(self, job: ScrapeJob) -> bool:
         """Hand a job to the runner, then reset the panels for the new run.
@@ -652,6 +662,16 @@ class WorkspaceController(QObject):
         self._url_bar.show_verdict(verdict)
         if not verdict.allowed:
             self._blocking_verdict = verdict
+
+    def _on_sign_in(self, url: str) -> None:
+        """Ask the user to sign in: the message in the Live preview, brought into view.
+
+        The status bar says "Waiting for you to sign in"; the run's own log line says the
+        same in the activity log. Continue on the message lets the run go on.
+        """
+        self._preview.show_sign_in(url)
+        self._results.show_preview()
+        self._status.show_waiting_for_sign_in()
 
     def _on_frame(self, frame: PreviewFrame) -> None:
         """Show a new picture of the hidden browser."""

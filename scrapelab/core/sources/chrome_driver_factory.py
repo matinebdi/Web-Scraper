@@ -20,6 +20,7 @@ from scrapelab.core.limits import (
     PREVIEW_WINDOW_WIDTH,
     USER_AGENT,
 )
+from scrapelab.core.sources.browser_profile import BrowserProfile
 from scrapelab.core.sources.driver_factory import DriverFactory
 from scrapelab.core.sources.guarded_chrome import GuardedChrome
 
@@ -30,6 +31,7 @@ RETRIES_ARGUMENT: Final[str] = "retries"
 COMMAND_RETRIES: Final[bool] = False
 PAGE_LOAD_STRATEGY: Final[str] = "none"
 HEADLESS_ARGUMENT: Final[str] = "--headless=new"
+PROFILE_ARGUMENT: Final[str] = "--user-data-dir="
 CHROME_ARGUMENTS: Final[tuple[str, ...]] = (
     f"--window-size={PREVIEW_WINDOW_WIDTH},{PREVIEW_WINDOW_HEIGHT}",
     f"--user-agent={USER_AGENT}",
@@ -77,6 +79,11 @@ class ChromeDriverFactory(DriverFactory):
     Selenium's own default for Chrome (120 s in Selenium 4.54), since Selenium offers no
     supported way to change it for ``Chrome``.
 
+    Each browser runs on its own ``BrowserProfile``, a folder the factory makes in the
+    system's temporary folder and names with ``PROFILE_ARGUMENT``; ``GuardedChrome.quit()``
+    removes it, and ``create()`` removes it itself when Chrome cannot be started. Nothing
+    of a session, signed in or not, is kept after a run.
+
     On Windows, chromedriver (a console program) is started with
     ``subprocess.CREATE_NO_WINDOW``, so a windowed build of the application without a
     console never flashes a black console window. Other platforms start it unchanged.
@@ -111,14 +118,21 @@ class ChromeDriverFactory(DriverFactory):
             A running ``GuardedChrome``, ready to load pages.
 
         Raises:
-            BrowserError: If Chrome or chromedriver cannot be found, started or reached, or
-                the browser refuses the command timeout or the preview window size.
+            BrowserError: If Chrome or chromedriver cannot be found, started or reached, the
+                browser refuses the command timeout or the preview window size, or its
+                profile folder cannot be made.
         """
         try:
-            driver = GuardedChrome(self.options(), self._service())
+            profile = BrowserProfile()
+        except OSError as error:
+            raise BrowserError(f"Chrome's profile folder could not be made: {error}") from error
+        try:
+            driver = GuardedChrome(self.options(profile), self._service(), profile)
         except WebDriverException as error:
+            profile.remove()
             raise BrowserError(f"Chrome could not be started: {error.msg}") from error
         except (HTTPError, OSError) as error:
+            profile.remove()
             raise BrowserError(f"chromedriver could not be run or reached: {error}") from error
         try:
             self._configure(driver)
@@ -161,19 +175,23 @@ class ChromeDriverFactory(DriverFactory):
             service.creation_flags = subprocess.CREATE_NO_WINDOW
         return service
 
-    def options(self) -> ChromeOptions:
+    def options(self, profile: BrowserProfile) -> ChromeOptions:
         """Build the start-up options ``create()`` gives Chrome; nothing is started.
+
+        Args:
+            profile: The folder the browser is to keep its session in.
 
         Returns:
             New options holding ``HEADLESS_ARGUMENT`` unless the window is shown, then
-            ``CHROME_ARGUMENTS`` (window size, user agent), ``PAGE_LOAD_STRATEGY`` and
-            ``TIMEOUTS_MILLISECONDS``.
+            ``CHROME_ARGUMENTS`` (window size, user agent), ``PROFILE_ARGUMENT`` with the
+            profile's folder, ``PAGE_LOAD_STRATEGY`` and ``TIMEOUTS_MILLISECONDS``.
         """
         options = ChromeOptions()
         if not self._show_window:
             options.add_argument(HEADLESS_ARGUMENT)
         for argument in CHROME_ARGUMENTS:
             options.add_argument(argument)
+        options.add_argument(f"{PROFILE_ARGUMENT}{profile.folder}")
         options.page_load_strategy = PAGE_LOAD_STRATEGY
         options.timeouts = dict(TIMEOUTS_MILLISECONDS)
         return options

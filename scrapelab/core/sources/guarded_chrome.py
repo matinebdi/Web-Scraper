@@ -10,6 +10,8 @@ from selenium.webdriver import Chrome, ChromeOptions
 from selenium.webdriver.chrome.service import Service
 from urllib3.exceptions import HTTPError
 
+from scrapelab.core.sources.browser_profile import BrowserProfile
+
 CONNECTION_ERRORS: Final[tuple[type[Exception], ...]] = (HTTPError, OSError)
 SYSTEM_ROOT_VARIABLE: Final[str] = "SystemRoot"
 DEFAULT_SYSTEM_ROOT: Final[str] = "C:\\Windows"
@@ -37,26 +39,33 @@ class GuardedChrome(Chrome):
     cannot be ended is a warning in Python's ``logging``; ``quit()`` still never raises more
     than Selenium's own ``quit()`` does.
 
+    The browser runs on a ``BrowserProfile`` the application made for it, and ``quit()``
+    removes that folder at its end, after the processes have ended, whether the browser
+    closed by itself or was given up, so nothing of the session is kept.
+
     Attributes:
         is_given_up: Whether a command failed to reach chromedriver or was not answered in
             time, so no further command is sent.
     """
 
-    def __init__(self, options: ChromeOptions, service: Service) -> None:
+    def __init__(self, options: ChromeOptions, service: Service, profile: BrowserProfile) -> None:
         """Start chromedriver and Chrome, with a new connection for every command.
 
         A connection per command (``keep_alive=False``) is what lets
-        ``ChromeDriverFactory`` change how the connection behaves after start-up.
+        ``ChromeDriverFactory`` change how the connection behaves after start-up. When
+        starting fails, the caller still owns the profile and removes it.
 
         Args:
-            options: The browser's start-up options.
+            options: The browser's start-up options, which name the profile's folder.
             service: The chromedriver service to start.
+            profile: The folder the browser keeps its session in; removed by ``quit()``.
 
         Raises:
             WebDriverException: If Chrome or chromedriver cannot be found or started.
             OSError: If chromedriver cannot be run.
         """
         self._is_given_up = False
+        self._profile: Final[BrowserProfile] = profile
         super().__init__(options=options, service=service, keep_alive=False)
 
     @property
@@ -94,6 +103,20 @@ class GuardedChrome(Chrome):
         except CONNECTION_ERRORS:
             self._is_given_up = True
             raise
+
+    def quit(self) -> None:
+        """Quit the browser and chromedriver, then remove the browser's profile folder.
+
+        The folder is removed also when quitting fails; a folder that cannot be removed is
+        logged by ``BrowserProfile``.
+
+        Raises:
+            ConnectionAbortedError: As Selenium's ``quit()`` may for a given-up browser.
+        """
+        try:
+            super().quit()
+        finally:
+            self._profile.remove()
 
     def stop_client(self) -> None:
         """End chromedriver's whole process tree if the browser was given up.

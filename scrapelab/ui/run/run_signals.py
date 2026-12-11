@@ -29,6 +29,8 @@ class RunSignals(QObject):
             programming error, never a ``ScraperError``).
         download_completed: Emitted once with the ``DownloadResult`` when a download of a
             dataset's files ends, however it ended (saved, stopped or nothing saved).
+        sign_in_requested: Emitted with the address when the run waits for the user to
+            sign in there in Chrome's window.
     """
 
     log_added = Signal(object)
@@ -39,6 +41,7 @@ class RunSignals(QObject):
     run_completed = Signal(object)
     run_failed = Signal(str)
     download_completed = Signal(object)
+    sign_in_requested = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         """Create the signals of one window.

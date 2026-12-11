@@ -71,6 +71,9 @@ FETCH_CHOICES: Final[tuple[tuple[FetchMode, str, str], ...]] = (
     (FetchMode.HTTP, "Fast, no browser", "Quicker, but misses content built by JavaScript."),
 )
 DEFAULT_FETCH_MODE: Final[FetchMode] = FetchMode.BROWSER
+SIGN_IN_MODE: Final[FetchMode] = FetchMode.BROWSER_WINDOW
+SIGN_IN_TEXT: Final[str] = "Sign in first"
+SIGN_IN_HINT: Final[str] = "Chrome opens the page and waits while you sign in yourself."
 PICTURES_TEXT: Final[str] = "Show the pictures"
 PICTURES_HINT: Final[str] = "Fetches the images a run finds and shows them in the Images table."
 RUN_TEXT: Final[str] = "Run"
@@ -123,7 +126,10 @@ class SetupPanel(QWidget):
     field has a one-line hint below it; the full explanation is the tooltip of both.
     "How to load pages" is one choice of three in a drop-down list, "Chrome, shown here"
     (the default), "Chrome, in its own window" and "Fast, no browser", with one muted
-    line under it saying what the current choice means. Below it the tick "Show the
+    line under it saying what the current choice means. Below it the tick "Sign in
+    first", off at first, with its own muted line: ticking it chooses "Chrome, in its own
+    window", the only way it works, and choosing another way unticks it. Below that the
+    tick "Show the
     pictures", on at first, with its own muted line, says whether the pictures a run
     finds are fetched and shown; it belongs to the window, not to the job. A number typed into a spin box
     beyond its limits becomes the nearest allowed number. The panel never shows a
@@ -135,7 +141,7 @@ class SetupPanel(QWidget):
     ``kindTables``, ``kindLinks``, ``kindImages``, ``kindHeadings``, ``kindMetadata``,
     ``kindJsonLd``, ``itemSelectorField``, ``nextPageField``, ``nextPageHint``,
     ``maxPagesSpin``, ``delaySpin``, ``fetchModeCombo``, ``fetchModeHint``,
-    ``picturesCheck``, ``picturesHint``, ``runButton`` and ``stopButton``.
+    ``signInCheck``, ``signInHint``, ``picturesCheck``, ``picturesHint``, ``runButton`` and ``stopButton``.
 
     Attributes:
         run_requested: Emitted when the user presses Run.
@@ -170,12 +176,14 @@ class SetupPanel(QWidget):
         self._delay_spin: Final[BoundedDoubleSpinBox] = BoundedDoubleSpinBox(self._settings)
         self._fetch_combo: Final[QComboBox] = QComboBox(self._settings)
         self._fetch_hint: Final[QLabel] = QLabel(self._settings)
+        self._sign_in_check: Final[QCheckBox] = QCheckBox(SIGN_IN_TEXT, self._settings)
         self._pictures_check: Final[QCheckBox] = QCheckBox(PICTURES_TEXT, self._settings)
         self._run_button: Final[QPushButton] = QPushButton(RUN_TEXT, self)
         self._stop_button: Final[QPushButton] = QPushButton(STOP_TEXT, self)
         self._build()
         self._modes.idClicked.connect(self._choose_mode)
-        self._fetch_combo.currentIndexChanged.connect(self._show_fetch_hint)
+        self._fetch_combo.currentIndexChanged.connect(self._fetch_mode_changed)
+        self._sign_in_check.toggled.connect(self._sign_in_toggled)
         self._run_button.clicked.connect(self._request_run)
         self._stop_button.clicked.connect(self._request_stop)
         self._apply_mode(ExtractMode.AUTO)
@@ -219,6 +227,7 @@ class SetupPanel(QWidget):
                 next_page=self._next_field.text().strip(),
                 max_pages=self._pages_spin.value(),
                 delay_seconds=self._delay_spin.value(),
+                sign_in_first=self.signs_in_first(),
             )
         except ValueError as error:
             raise ValueError(INVALID_SETTINGS_MESSAGE.format(reason=error)) from error
@@ -248,6 +257,7 @@ class SetupPanel(QWidget):
         self._pages_spin.setValue(job.max_pages)
         self._delay_spin.setValue(job.delay_seconds)
         self._apply_fetch_mode(job.fetch_mode)
+        self._sign_in_check.setChecked(job.sign_in_first)
 
     def fetch_mode(self) -> FetchMode:
         """Give how the user chose to load pages; Analyse uses it too.
@@ -260,6 +270,14 @@ class SetupPanel(QWidget):
             return FETCH_CHOICES[index][0]
         return DEFAULT_FETCH_MODE
 
+    def signs_in_first(self) -> bool:
+        """Tell whether the run waits for the user to sign in before it reads anything.
+
+        Returns:
+            Whether "Sign in first" is ticked; Analyse uses it too.
+        """
+        return self._sign_in_check.isChecked()
+
     def shows_pictures(self) -> bool:
         """Tell whether the pictures a run finds are to be fetched and shown.
 
@@ -271,8 +289,8 @@ class SetupPanel(QWidget):
     def set_running(self, running: bool) -> None:
         """Switch between the idle and the running state.
 
-        Idle: Run and the settings, "How to load pages" and "Show the pictures" included,
-        are enabled, Stop is disabled. Running: the reverse.
+        Idle: Run and the settings, "How to load pages", "Sign in first" and "Show the
+        pictures" included, are enabled, Stop is disabled. Running: the reverse.
 
         Args:
             running: Whether a run is going on.
@@ -418,6 +436,14 @@ class SetupPanel(QWidget):
         self._fetch_hint.setObjectName("fetchModeHint")
         self._fetch_hint.setProperty("role", "muted")
         self._fetch_hint.setWordWrap(True)
+        self._sign_in_check.setParent(box)
+        self._sign_in_check.setObjectName("signInCheck")
+        self._sign_in_check.setChecked(False)
+        self._sign_in_check.setToolTip(SIGN_IN_HINT)
+        sign_in_hint = QLabel(SIGN_IN_HINT, box)
+        sign_in_hint.setObjectName("signInHint")
+        sign_in_hint.setProperty("role", "muted")
+        sign_in_hint.setWordWrap(True)
         self._pictures_check.setParent(box)
         self._pictures_check.setObjectName("picturesCheck")
         self._pictures_check.setChecked(True)
@@ -431,6 +457,9 @@ class SetupPanel(QWidget):
         column.setSpacing(LOAD_SPACING)
         column.addWidget(self._fetch_combo)
         column.addWidget(self._fetch_hint)
+        column.addSpacing(PICTURES_GAP)
+        column.addWidget(self._sign_in_check)
+        column.addWidget(sign_in_hint)
         column.addSpacing(PICTURES_GAP)
         column.addWidget(self._pictures_check)
         column.addWidget(pictures_hint)
@@ -487,6 +516,17 @@ class SetupPanel(QWidget):
             if known is mode:
                 self._fetch_combo.setCurrentIndex(index)
         self._show_fetch_hint(self._fetch_combo.currentIndex())
+
+    def _fetch_mode_changed(self, index: int) -> None:
+        """Show the new way's line; untick "Sign in first" unless it is Chrome's window."""
+        self._show_fetch_hint(index)
+        if self.fetch_mode() is not SIGN_IN_MODE:
+            self._sign_in_check.setChecked(False)
+
+    def _sign_in_toggled(self, checked: bool) -> None:
+        """Choose Chrome in its own window when "Sign in first" is ticked."""
+        if checked:
+            self._apply_fetch_mode(SIGN_IN_MODE)
 
     def _show_fetch_hint(self, index: int) -> None:
         """Say under the drop-down list what the chosen way of loading pages means."""

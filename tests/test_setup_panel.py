@@ -26,6 +26,8 @@ from scrapelab.ui.panels.setup_panel import (
     LOAD_SECTION,
     PICTURES_HINT,
     PICTURES_TEXT,
+    SIGN_IN_HINT,
+    SIGN_IN_TEXT,
     SetupPanel,
 )
 
@@ -318,3 +320,63 @@ class TestSetupPanelControls(SetupPanelChecks):
         assert spin.value() == expected
         job = panel.job(ADDRESS)
         assert expected in (job.max_pages, job.delay_seconds)
+
+
+class TestSetupPanelSignIn(SetupPanelChecks):
+    """Checks the "Sign in first" tick and how it goes with the way pages load."""
+
+    def test_tick_is_off_at_the_start_with_its_line(self, panel: SetupPanel) -> None:
+        """A fresh panel does not sign in first and says what the tick does."""
+        box = self._find(panel, QCheckBox, "signInCheck")
+        hint = self._find(panel, QLabel, "signInHint")
+        assert isinstance(box, QCheckBox) and isinstance(hint, QLabel)
+        assert box.text() == SIGN_IN_TEXT == "Sign in first"
+        assert not box.isChecked()
+        assert hint.text() == SIGN_IN_HINT
+        assert SIGN_IN_HINT == "Chrome opens the page and waits while you sign in yourself."
+        assert panel.job(ADDRESS).sign_in_first is False
+
+    def test_ticking_chooses_chrome_in_its_own_window(self, panel: SetupPanel) -> None:
+        """Signing in works only in Chrome's window, so the tick chooses it."""
+        self._choose(panel, FetchMode.HTTP)
+        self._sign_in_box(panel).setChecked(True)
+        assert panel.fetch_mode() is FetchMode.BROWSER_WINDOW
+        assert panel.signs_in_first() is True
+        job = panel.job(ADDRESS)
+        assert (job.fetch_mode, job.sign_in_first) == (FetchMode.BROWSER_WINDOW, True)
+
+    @pytest.mark.parametrize("mode", [FetchMode.BROWSER, FetchMode.HTTP], ids=["shown", "http"])
+    def test_choosing_another_way_unticks(self, panel: SetupPanel, mode: FetchMode) -> None:
+        """Any way of loading pages other than Chrome's window takes the tick away."""
+        self._sign_in_box(panel).setChecked(True)
+        self._choose(panel, mode)
+        assert panel.signs_in_first() is False
+        assert panel.job(ADDRESS).sign_in_first is False
+
+    def test_set_job_restores_the_tick(self, panel: SetupPanel) -> None:
+        """A recipe that signs in first comes back ticked, and one that does not unticked."""
+        signing = replace(AUTO_JOB, fetch_mode=FetchMode.BROWSER_WINDOW, sign_in_first=True)
+        panel.set_job(signing)
+        assert panel.job(ADDRESS) == signing
+        panel.set_job(replace(signing, sign_in_first=False))
+        assert panel.signs_in_first() is False
+        assert panel.fetch_mode() is FetchMode.BROWSER_WINDOW
+
+    def test_tick_is_disabled_while_running(self, panel: SetupPanel) -> None:
+        """The tick cannot change during a run."""
+        panel.set_running(True)
+        assert not self._sign_in_box(panel).isEnabled()
+        panel.set_running(False)
+        assert self._sign_in_box(panel).isEnabled()
+
+    def _sign_in_box(self, panel: SetupPanel) -> QCheckBox:
+        """The "Sign in first" tick."""
+        box = self._find(panel, QCheckBox, "signInCheck")
+        assert isinstance(box, QCheckBox)
+        return box
+
+    def _choose(self, panel: SetupPanel, mode: FetchMode) -> None:
+        """Choose a way of loading pages in the drop-down list, as the user would."""
+        combo = self._find(panel, QComboBox, "fetchModeCombo")
+        assert isinstance(combo, QComboBox)
+        combo.setCurrentIndex([choice[0] for choice in FETCH_CHOICES].index(mode))

@@ -23,6 +23,9 @@ JOB_KEYS: Final[frozenset[str]] = frozenset(
         "delay_seconds",
     }
 )
+SIGN_IN_KEY: Final[str] = "sign_in_first"
+OPTIONAL_JOB_KEYS: Final[frozenset[str]] = frozenset({SIGN_IN_KEY})
+NO_KEYS: Final[frozenset[str]] = frozenset()
 FIELD_KEYS: Final[frozenset[str]] = frozenset({"name", "selector", "attribute"})
 
 EnumT = TypeVar("EnumT", bound=Enum)
@@ -35,7 +38,8 @@ class JobCodec:
     sorted list of values, ``fields`` as a list of objects with ``name``, ``selector`` and
     ``attribute``, and ``version`` holds ``JOB_FORMAT_VERSION``. Decoding trusts nothing: every
     key and every type is checked, ``true`` and ``false`` are never read as numbers, and the
-    job's own invariants run last.
+    job's own invariants run last. ``sign_in_first`` is always written; a saved job without
+    it, from an earlier version, reads as ``False``.
     """
 
     def encode(self, job: ScrapeJob) -> dict[str, object]:
@@ -62,6 +66,7 @@ class JobCodec:
             "next_page": job.next_page,
             "max_pages": job.max_pages,
             "delay_seconds": job.delay_seconds,
+            SIGN_IN_KEY: job.sign_in_first,
         }
 
     def decode(self, data: Mapping[str, object]) -> ScrapeJob:
@@ -84,7 +89,7 @@ class JobCodec:
         if version != JOB_FORMAT_VERSION:
             message = f"unknown job format version {version}; expected {JOB_FORMAT_VERSION}"
             raise StorageError(message)
-        self._check_keys(data, JOB_KEYS, "job")
+        self._check_keys(data, JOB_KEYS, "job", OPTIONAL_JOB_KEYS)
         try:
             return ScrapeJob(
                 start_url=self._text(data["start_url"], "start_url"),
@@ -96,12 +101,19 @@ class JobCodec:
                 next_page=self._text(data["next_page"], "next_page"),
                 max_pages=self._whole_number(data["max_pages"], "max_pages"),
                 delay_seconds=self._number(data["delay_seconds"], "delay_seconds"),
+                sign_in_first=self._flag(data.get(SIGN_IN_KEY, False), SIGN_IN_KEY),
             )
         except ValueError as error:
             raise StorageError(f"the saved job is not valid: {error}") from error
 
-    def _check_keys(self, data: Mapping[str, object], expected: frozenset[str], where: str) -> None:
-        """Require exactly the expected keys, naming what is missing or extra.
+    def _check_keys(
+        self,
+        data: Mapping[str, object],
+        expected: frozenset[str],
+        where: str,
+        optional: frozenset[str] = NO_KEYS,
+    ) -> None:
+        """Require the expected keys and allow only those and the optional ones.
 
         Raises:
             StorageError: If a key is missing or an unexpected key is present.
@@ -109,7 +121,8 @@ class JobCodec:
         missing = sorted(expected.difference(data.keys()))
         if missing:
             raise StorageError(f"{where} is missing {', '.join(missing)}")
-        unexpected = sorted(repr(key) for key in data if key not in expected)
+        allowed = expected | optional
+        unexpected = sorted(repr(key) for key in data if key not in allowed)
         if unexpected:
             raise StorageError(f"{where} has unexpected keys {', '.join(unexpected)}")
 
@@ -121,6 +134,16 @@ class JobCodec:
         """
         if not isinstance(value, str):
             raise StorageError(f"{where} must be text, got {type(value).__name__}")
+        return value
+
+    def _flag(self, value: object, where: str) -> bool:
+        """Return a value that must be ``true`` or ``false``.
+
+        Raises:
+            StorageError: If the value is not a boolean.
+        """
+        if not isinstance(value, bool):
+            raise StorageError(f"{where} must be true or false, got {type(value).__name__}")
         return value
 
     def _whole_number(self, value: object, where: str) -> int:

@@ -2,9 +2,16 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QWidget,
+)
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
@@ -12,6 +19,7 @@ from scrapelab.core.limits import MAX_HTML_PREVIEW_CHARS, MAX_PREVIEW_PAGES
 from scrapelab.core.models import FetchedPage, FrameStage, PreviewFrame
 from scrapelab.ui.panels.preview_panel import PreviewPanel
 
+SIGN_IN_URL: Final[str] = "https://books.example.com/account/orders"
 PAGE_URL: Final[str] = "https://books.example.com/page-{}.html"
 PICTURE_WIDTH: Final[int] = 64
 PICTURE_HEIGHT: Final[int] = 40
@@ -272,3 +280,80 @@ class TestPreviewPanelHtml:
         button = preview.findChild(QPushButton, name)
         assert button is not None
         return button
+
+
+class TestPreviewPanelSignIn:
+    """Checks the message that asks the user to sign in, and its Continue button."""
+
+    def test_message_takes_the_place_of_the_picture(self, preview: PreviewPanel) -> None:
+        """The message says what to do, what is kept, and offers Continue."""
+        preview.show_sign_in(SIGN_IN_URL)
+        message = preview.findChild(QWidget, "signInMessage")
+        assert message is not None and message.isVisibleTo(preview)
+        assert not self._label(preview, "previewPicture").isVisibleTo(preview)
+        assert self._label(preview, "signInTitle").text() == (
+            "Sign in in the Chrome window, then press Continue."
+        )
+        assert self._label(preview, "signInNote").text() == (
+            "The application does not see or keep what you type there, and nothing of the "
+            "session is kept after the run. Reading pages behind a sign-in is subject to that "
+            "site's terms: use it for your own account."
+        )
+        assert self._label(preview, "previewUrl").text() == SIGN_IN_URL
+        button = self._continue(preview)
+        assert button.text() == "Continue"
+        assert button.property("role") == "primary"
+
+    def test_continue_emits_once(self, preview: PreviewPanel) -> None:
+        """Pressing Continue tells the window once; the button then waits for the run."""
+        preview.show_sign_in(SIGN_IN_URL)
+        recorder = ContinueRecorder()
+        preview.continue_requested.connect(recorder.on_continue)
+        self._continue(preview).click()
+        self._continue(preview).click()
+        assert recorder.count == 1
+
+    @pytest.mark.parametrize("ending", ["clear", "end_run", "frame"])
+    def test_message_goes_away(self, preview: PreviewPanel, png: bytes, ending: str) -> None:
+        """Clearing, the run's end and the first picture take the message away."""
+        preview.show_sign_in(SIGN_IN_URL)
+        if ending == "clear":
+            preview.clear()
+        elif ending == "end_run":
+            preview.end_run()
+        else:
+            preview.show_frame(TestPreviewPanelPictures._frame(1, png, FrameStage.LOADING))
+        message = preview.findChild(QWidget, "signInMessage")
+        assert message is not None and not message.isVisibleTo(preview)
+        assert self._label(preview, "previewPicture").isVisibleTo(preview)
+
+    @staticmethod
+    def _label(preview: PreviewPanel, name: str) -> QLabel:
+        """One of the panel's labels, by object name."""
+        label = preview.findChild(QLabel, name)
+        assert label is not None, name
+        return label
+
+    @staticmethod
+    def _continue(preview: PreviewPanel) -> QPushButton:
+        """The Continue button of the sign-in message."""
+        button = preview.findChild(QPushButton, "continueButton")
+        assert button is not None
+        return button
+
+
+class ContinueRecorder(QObject):
+    """Counts how often Continue was passed on.
+
+    Attributes:
+        count: How many times ``continue_requested`` arrived.
+    """
+
+    def __init__(self) -> None:
+        """Start at zero."""
+        super().__init__()
+        self.count = 0
+
+    def on_continue(self) -> None:
+        """Count one press."""
+        self.count += 1

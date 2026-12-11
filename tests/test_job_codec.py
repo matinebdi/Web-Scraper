@@ -13,7 +13,13 @@ from scrapelab.core.models import (
     FieldSpec,
     ScrapeJob,
 )
-from scrapelab.core.storage.job_codec import JOB_FORMAT_VERSION, JOB_KEYS, JobCodec
+from scrapelab.core.storage.job_codec import (
+    JOB_FORMAT_VERSION,
+    JOB_KEYS,
+    OPTIONAL_JOB_KEYS,
+    SIGN_IN_KEY,
+    JobCodec,
+)
 
 SELECTOR_JOB: Final[ScrapeJob] = ScrapeJob(
     start_url="https://books.example.com/catalogue/page-1.html",
@@ -52,6 +58,18 @@ WINDOW_JOB: Final[ScrapeJob] = ScrapeJob(
     max_pages=3,
     delay_seconds=1.0,
 )
+SIGN_IN_JOB: Final[ScrapeJob] = ScrapeJob(
+    start_url="https://books.example.com/account/orders",
+    fetch_mode=FetchMode.BROWSER_WINDOW,
+    extract_mode=ExtractMode.AUTO,
+    auto_kinds=frozenset({DatasetKind.TABLE}),
+    item_selector="",
+    fields=(),
+    next_page="",
+    max_pages=1,
+    delay_seconds=1.0,
+    sign_in_first=True,
+)
 VALID_FIELD: Final[Mapping[str, object]] = MappingProxyType(
     {"name": "a", "selector": "b", "attribute": ""}
 )
@@ -76,8 +94,8 @@ class TestJobCodecEncode:
         assert encoded["delay_seconds"] == 2.5
 
     def test_encoded_keys_are_the_declared_keys(self) -> None:
-        """Every encoded job carries exactly the keys ``decode`` expects."""
-        assert set(JobCodec().encode(AUTO_JOB)) == JOB_KEYS
+        """Every encoded job carries the keys ``decode`` expects and the optional ones."""
+        assert set(JobCodec().encode(AUTO_JOB)) == JOB_KEYS | OPTIONAL_JOB_KEYS
 
     def test_encoded_job_is_accepted_by_json(self) -> None:
         """``json.dumps`` writes the encoded job without help."""
@@ -95,6 +113,37 @@ class TestJobCodecRoundTrip:
         """Selector-mode, auto-mode and browser-window jobs survive encoding and decoding."""
         codec = JobCodec()
         assert codec.decode(codec.encode(job)) == job
+
+    def test_sign_in_first_survives_a_round_trip(self) -> None:
+        """A job that signs in first is written with the tick and read back with it."""
+        codec = JobCodec()
+        encoded = codec.encode(SIGN_IN_JOB)
+        assert encoded[SIGN_IN_KEY] is True
+        assert codec.decode(json.loads(json.dumps(encoded))) == SIGN_IN_JOB
+
+    def test_saved_job_without_sign_in_reads_as_not_signing_in(self) -> None:
+        """A job saved by an earlier version, without the key, does not sign in first."""
+        codec = JobCodec()
+        encoded = codec.encode(WINDOW_JOB)
+        del encoded[SIGN_IN_KEY]
+        decoded = codec.decode(encoded)
+        assert decoded.sign_in_first is False
+        assert decoded == WINDOW_JOB
+
+    @pytest.mark.parametrize("value", [1, "true", None], ids=["number", "text", "null"])
+    def test_sign_in_first_that_is_not_a_boolean_is_refused(self, value: object) -> None:
+        """Only ``true`` or ``false`` is read as the tick."""
+        encoded = JobCodec().encode(WINDOW_JOB)
+        encoded[SIGN_IN_KEY] = value
+        with pytest.raises(StorageError, match=SIGN_IN_KEY):
+            JobCodec().decode(encoded)
+
+    def test_sign_in_first_without_its_window_is_refused(self) -> None:
+        """A saved job that signs in first without Chrome's window breaks the job's rule."""
+        encoded = JobCodec().encode(AUTO_JOB)
+        encoded[SIGN_IN_KEY] = True
+        with pytest.raises(StorageError, match="sign_in_first"):
+            JobCodec().decode(encoded)
 
     def test_browser_window_mode_is_written_as_its_value(self) -> None:
         """``BROWSER_WINDOW`` is stored as ``"browser_window"`` and read back as that member."""

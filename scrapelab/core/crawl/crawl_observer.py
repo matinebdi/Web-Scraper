@@ -50,3 +50,13 @@ class CrawlObserver(ABC):
             page: The page that was scraped.
             datasets: What the extractors found on that page alone, before merging.
         """
+
+    def sign_in_requested(self, url: str) -> None:  # noqa: B027 - optional report, empty by default
+        """Receive that the run waits for the user to sign in on this address.
+
+        Does nothing unless a subclass overrides it, so observers written before signing in
+        existed keep working.
+
+        Args:
+            url: The address shown in Chrome's window for signing in.
+        """

@@ -16,6 +16,7 @@ PROGRESS_EVENT: Final[str] = "progress"
 ROBOTS_EVENT: Final[str] = "robots"
 FRAME_EVENT: Final[str] = "frame"
 PAGE_EVENT: Final[str] = "page"
+SIGN_IN_EVENT: Final[str] = "sign_in"
 
 
 class RecordingObserver(CrawlObserver):
@@ -23,13 +24,14 @@ class RecordingObserver(CrawlObserver):
 
     Attributes:
         events: The name of every report in arrival order: ``"log"``, ``"progress"``,
-            ``"robots"``, ``"frame"`` or ``"page"``.
+            ``"robots"``, ``"frame"``, ``"page"`` or ``"sign_in"``.
         entries: Every log entry, oldest first.
         messages: The text of every log entry, oldest first.
         progress_calls: Every ``(page_number, max_pages)`` pair, oldest first.
         verdicts: Every robots.txt verdict, oldest first.
         frames: Every preview picture, oldest first.
         pages: Every page with the datasets extracted from it, oldest first.
+        sign_in_urls: Every address the run asked the user to sign in on, oldest first.
     """
 
     def __init__(self) -> None:
@@ -40,6 +42,12 @@ class RecordingObserver(CrawlObserver):
         self._verdicts: Final[list[RobotsVerdict]] = []
         self._frames: Final[list[PreviewFrame]] = []
         self._pages: Final[list[tuple[FetchedPage, tuple[Dataset, ...]]]] = []
+        self._sign_in_urls: Final[list[str]] = []
+
+    @property
+    def sign_in_urls(self) -> tuple[str, ...]:
+        """Every address the run asked the user to sign in on, oldest first."""
+        return tuple(self._sign_in_urls)
 
     @property
     def events(self) -> tuple[str, ...]:
@@ -133,6 +141,15 @@ class RecordingObserver(CrawlObserver):
         """
         self._record(PAGE_EVENT)
         self._pages.append((page, datasets))
+
+    def sign_in_requested(self, url: str) -> None:
+        """Keep the address the run waits on for the user to sign in.
+
+        Args:
+            url: The address shown for signing in.
+        """
+        self._record(SIGN_IN_EVENT)
+        self._sign_in_urls.append(url)
 
     def _record(self, event: str) -> None:
         """Note one report, refusing to grow past ``MAX_RECORDED_EVENTS``.

@@ -196,6 +196,37 @@ class BrowserPageSource(PageSource):
         self._recorder.scan(driver, loaded_url, page_number, self._cancel)
         return self._read_page(driver, address, loaded_url, page_number)
 
+    def present(self, url: str) -> None:
+        """Show a page in Chrome's window for the user to sign in, without reading it.
+
+        The browser is sent to the address and the call returns at once: it does not wait
+        for the page, read it or take a picture. Nothing further is sent to the browser
+        until the run goes on with ``fetch()``, which loads the address anew.
+
+        Args:
+            url: Absolute address of the page; checked by the policy here.
+
+        Raises:
+            RuntimeError: If ``open()`` has not been called, or ``close()`` was.
+            BrowserError: If the source's browser has no window on the screen, or Chrome
+                fails to start loading the page.
+            UrlNotAllowedError: If the policy refuses the address.
+            RunCancelledError: If the run was stopped before or while the page was asked for.
+        """
+        if not self._driver_factory.show_window:
+            message = "Chrome runs hidden in this way of loading pages, so there is no window"
+            raise BrowserError(f"{message} to sign in with; choose Chrome, in its own window")
+        driver = self._driver
+        if driver is None:
+            raise RuntimeError("call open() before present()")
+        address = self._policy.check(url)
+        if self._cancel.is_cancelled:
+            raise RunCancelledError(f"stopped before {address} was shown for signing in")
+        try:
+            driver.get(address)
+        except DRIVER_ERRORS as error:
+            raise self._failure(error, address) from error
+
     def close(self) -> None:
         """Quit the browser; safe to call when ``open()`` failed or was never called.
 

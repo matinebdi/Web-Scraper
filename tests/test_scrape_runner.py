@@ -13,6 +13,7 @@ from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.crawl_observer import CrawlObserver
 from scrapelab.core.crawl.job_planner import JobPlanner
 from scrapelab.core.crawl.scrape_service import ScrapeService
+from scrapelab.core.crawl.sign_in_gate import SignInGate
 from scrapelab.core.errors import RunInProgressError
 from scrapelab.core.limits import MIN_DELAY_SECONDS
 from scrapelab.core.models import (
@@ -67,13 +68,20 @@ class FailsOnceService(ScrapeService):
         super().__init__(planner)
         self._failures_left: int = 1
 
-    def run(self, job: ScrapeJob, observer: CrawlObserver, cancel: CancelFlag) -> ScrapeResult:
+    def run(
+        self,
+        job: ScrapeJob,
+        observer: CrawlObserver,
+        cancel: CancelFlag,
+        sign_in: SignInGate | None = None,
+    ) -> ScrapeResult:
         """Fail the first time, then run the job like the real service.
 
         Args:
             job: What the test asks for.
             observer: Receives the reports of a real run.
             cancel: Ends a real run early.
+            sign_in: Passed on to the real service.
 
         Returns:
             The result of the real service, from the second call on.
@@ -84,7 +92,7 @@ class FailsOnceService(ScrapeService):
         if self._failures_left > 0:
             self._failures_left -= 1
             raise KeyError(BUG_TEXT)
-        return super().run(job, observer, cancel)
+        return super().run(job, observer, cancel, sign_in)
 
 
 class RunRecorder(QObject):
