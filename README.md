@@ -9,15 +9,26 @@ The project is a course exercise. It is built to be polite to the sites it visit
 ## What it does
 
 - **Auto-detect:** tables, links, images, headings, metadata and JSON-LD on a page.
-- **Custom selectors:** one record per item, with one CSS selector per field.
-- **Pick on the page:** in "My selectors", press **Pick on the page**. Chrome opens the page in its own window; click the part you want, and the item selector and default fields are filled in for you. Press Run.
+- **Custom selectors:** one record per item, with one CSS selector per field. A field that reads the `src` of an image gives the picture's real address, also when the page fills it in later with a script.
+- **Pick on the page:** in "My selectors", press **Pick on the page**. Chrome opens the page in its own window and outlines the part under the pointer; click the one you want. When that part repeats on the page (a product card, a row), the item selector matches every one of them; a part that stands alone, such as a page title, is taken by itself. The fields are proposed for you, up to eight: the whole text, the heading, the first link, the first image, and the labelled pieces of text such as a price. Rename or remove them as you like, then press Run.
 - **Several pages:** follows a next-page link or an address pattern containing `{page}`, up to a declared page limit.
 - **Chrome at work, in view:** pages are loaded with Chrome, so content built by JavaScript is read too. You choose how: shown as live pictures inside the window (the starting choice), in a real Chrome window on your screen, or a fast plain download without a browser.
 - **Sign in first:** for a site that needs an account, also with a second step by code or phone, tick "Sign in first". Chrome opens in its own window, you sign in yourself, press Continue, and the run reads the pages as you see them.
 - **Pictures and files:** the images a run finds are fetched and shown in the Images table. Each image is listed with the heading of the block it stands in, so a product card gives its name next to its picture. **Save files** fetches the files behind any column of addresses. They are kept in the `downloads` folder of the work folder, and every export gets a `file` column with the path of each saved file.
 - **Export:** CSV, JSON, Excel (`.xlsx`) and SQLite.
 - **Recipes and history:** save a set of settings to run again, and see past runs.
+- **Activity log and themes:** a log below the panels says what the run is doing, page by page, and what it refused and why. The ☼ button switches between the light and the dark theme.
 - **Work folder:** everything the application writes is in one folder, `scrapelab` in your home folder by default: pictures and files in `downloads`, exports in `exports`, beside the recipes and the history. The **Work folder** button opens it. `--work-dir PATH` or the environment variable `SCRAPELAB_WORK` choose another folder.
+
+## A first run
+
+1. Paste an address in **Page address**, for example `https://books.toscrape.com/`, and press **Analyse**. The application reads the site's robots.txt and says whether the page is allowed.
+2. Leave **Auto-detect** on to get the page's tables, links, images, headings and metadata. For your own records, choose **My selectors** and press **Pick on the page**, or type the selectors yourself.
+3. To read several pages, fill in **Next-page link** (on that site, `li.next a`) and raise **Max pages**.
+4. Press **Run**. The **Live preview** tab shows Chrome loading and scrolling each page; the results arrive in one tab per table.
+5. Use **Export** for CSV, JSON, Excel or SQLite, and **Save files** to keep the files behind a column of addresses. **Work folder** opens the folder where all of it is kept.
+
+[`docs/demo-script.md`](docs/demo-script.md) has nine such walks, step by step.
 
 ## Rules it keeps
 
@@ -35,16 +46,37 @@ The project is a course exercise. It is built to be polite to the sites it visit
 - **Pictures a page draws from a style sheet are not listed.** The Images table lists `<img>` pictures, including those a script fills in later (lazy loading, `srcset`, `<picture>`), and backgrounds written on the element itself. A background set in a separate style sheet is not found.
 - **Signing in is yours to do.** With "Sign in first", Chrome opens in its own window on the start address and the run waits, up to ten minutes, until you press Continue. The application does not see or keep what you type, and Chrome's session is thrown away after the run. Some sites refuse to sign in a browser that is driven by a program; the application does not try to get around that. Reading pages behind a sign-in is subject to that site's terms.
 - **In its own window, Chrome is yours to touch.** The run reads the page that window shows, so leave it alone while it works. The address the page ended on is checked against the one-site rule and robots.txt before the page is read.
-- **While picking, the click is taken by the application.** No link is followed and no button pressed on the page; the page is checked against robots.txt before Chrome loads it, as for a run.
+- **While picking, the click is taken by the application.** No link is followed and no button pressed on the page; the page is checked against robots.txt before Chrome loads it, as for a run. Chrome waits up to five minutes for the click, then closes. The selectors are written from the tag and class names of the page, so a field can get an odd name; a page that changes its class names needs a new pick.
 - **Host names are compared as written.** The application does not look up where a name points, so two names for the same server count as two sites.
 
-## Requirements
-
-- Python 3.11 or newer
-- [uv](https://docs.astral.sh/uv/)
-- Google Chrome, for the two Chrome ways of loading pages (one of them is the starting choice); without it, choose "Fast, no browser"
-
 ## Setup
+
+There are two ways to get the application:
+
+- **On Windows, without Python:** build or receive `WebScraper-Setup.exe` (see [Windows installer](#windows-installer)), run it, and start **Web Scraper** from the Start menu. Nothing else is needed apart from Google Chrome.
+- **From the source, on Windows, Linux or macOS:** the steps below.
+
+### 1. Install the tools
+
+| Tool | What it is for | Needed? |
+| --- | --- | --- |
+| [uv](https://docs.astral.sh/uv/getting-started/installation/) | installs Python and the project's packages | yes |
+| [Git](https://git-scm.com/downloads) | gets the code | or download the repository as a ZIP from GitHub |
+| [Google Chrome](https://www.google.com/chrome/) | pages built by JavaScript, "Sign in first", "Pick on the page" | no: without it, choose "Fast, no browser" |
+
+To install uv:
+
+```sh
+# Windows, in PowerShell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# Linux and macOS
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Python itself does not need to be installed: uv reads `.python-version` (3.11) and downloads that version if the computer does not have it. Close and reopen the terminal after installing uv, so that the `uv` command is found.
+
+### 2. Get the code and install
 
 ```sh
 git clone https://github.com/matinebdi/Web-Scraper.git
@@ -52,7 +84,24 @@ cd Web-Scraper
 uv sync
 ```
 
-`uv sync` creates the project's own environment in `.venv`.
+`uv sync` creates the project's own environment in `.venv`, with the exact package versions of `uv.lock`, including the test and build tools. Nothing is installed outside the project folder. Run it again after each `git pull`.
+
+### 3. Check that it works
+
+```sh
+uv run pytest -m "not browser"                                 # the offline tests, a few minutes, no Chrome
+uv run python main.py --headless https://books.toscrape.com/   # one real page, printed in the terminal
+uv run python main.py                                          # the window
+```
+
+The first run in Chrome mode needs an internet connection: Selenium fetches the `chromedriver` that matches the installed Chrome by itself and keeps it for later runs.
+
+### If something goes wrong
+
+- **`uv` is not recognised:** reopen the terminal, or the editor that holds it, after installing uv.
+- **"Chrome not found" or a chromedriver error:** install Google Chrome, or choose "Fast, no browser" in the window.
+- **Running scripts is disabled (PowerShell):** use the uv install command above as written; it passes `-ExecutionPolicy ByPass` for that one command only.
+- **The window does not open on Linux:** Qt needs the usual desktop libraries; on Debian or Ubuntu, `sudo apt install libxkbcommon-x11-0 libxcb-cursor0` is the common fix.
 
 ## Running
 
