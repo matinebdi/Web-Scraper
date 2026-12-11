@@ -84,7 +84,7 @@ cd Web-Scraper
 uv sync
 ```
 
-`uv sync` creates the project's own environment in `.venv`, with the exact package versions of `uv.lock`, including the test and build tools. Nothing is installed outside the project folder. Run it again after each `git pull`.
+`uv sync` creates the project's own environment in `.venv`, with the exact package versions of `uv.lock`, including the test and build tools. It does not touch any other Python on the computer. Run it again after each `git pull`.
 
 ### 3. Check that it works
 
