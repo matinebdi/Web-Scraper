@@ -115,6 +115,7 @@ class TestMainWindow:
             ("openRecipeButton", window.open_recipe_requested),
             ("saveRecipeButton", window.save_recipe_requested),
             ("historyButton", window.history_requested),
+            ("workFolderButton", window.work_folder_requested),
             ("themeButton", window.theme_toggle_requested),
         )
         for name, signal in pairs:
@@ -132,6 +133,16 @@ class TestMainWindow:
         button = parts.window.findChild(QPushButton, "themeButton")
         assert isinstance(button, QPushButton)
         assert "theme" in button.toolTip()
+
+    def test_work_folder_button_sits_next_to_history(self, parts: WindowParts) -> None:
+        """"Work folder" follows History in the header, in the same plain style."""
+        history = parts.window.findChild(QPushButton, "historyButton")
+        folder = parts.window.findChild(QPushButton, "workFolderButton")
+        assert isinstance(history, QPushButton) and isinstance(folder, QPushButton)
+        assert folder.text() == "Work folder"
+        assert folder.property("role") == history.property("role")
+        assert folder.parentWidget() is history.parentWidget()
+        assert "folder" in folder.toolTip()
 
     def test_set_recipe_name(self, parts: WindowParts) -> None:
         """The header shows the recipe's name, and "Unsaved recipe" when it is empty."""

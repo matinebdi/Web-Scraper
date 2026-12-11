@@ -26,6 +26,10 @@ EDITED_TEXT: Final[str] = "{name} (edited)"
 OPEN_RECIPE_TEXT: Final[str] = "Open recipe"
 SAVE_RECIPE_TEXT: Final[str] = "Save recipe"
 HISTORY_TEXT: Final[str] = "History"
+WORK_FOLDER_TEXT: Final[str] = "Work folder"
+WORK_FOLDER_TOOLTIP: Final[str] = (
+    "Open the work folder: recipes, run history, exports, and the pictures and files saved"
+)
 THEME_TEXT: Final[str] = "☼"
 THEME_TOOLTIP: Final[str] = "Switch between the light and the dark theme"
 MAX_RECIPE_NAME_CHARS: Final[int] = 64
@@ -48,20 +52,22 @@ class MainWindow(QMainWindow):
     """Lays out the workspace: header, address bar, setup and results, log and status bar.
 
     From top to bottom: a header band with the name "Web Scraper", the open recipe's name
-    and the Open recipe, Save recipe, History and theme buttons; the address bar; the
-    setup panel on the left beside the results panel on the right, in a splitter the user
-    can drag; the activity log, in a second splitter below them; and the status bar. The
+    and the Open recipe, Save recipe, History, Work folder and theme buttons; the address
+    bar; the setup panel on the left beside the results panel on the right, in a splitter
+    the user can drag; the activity log, in a second splitter below them; and the status bar. The
     window holds no behaviour of its own: each header button only emits its signal, and
     the controller decides what happens.
 
     Child object names: ``headerBar``, ``appLogo``, ``appTitle``, ``recipeName``,
-    ``openRecipeButton``, ``saveRecipeButton``, ``historyButton``, ``themeButton``,
+    ``openRecipeButton``, ``saveRecipeButton``, ``historyButton``, ``workFolderButton``,
+    ``themeButton``,
     ``workspaceSplitter`` (setup and results) and ``logSplitter`` (body and log).
 
     Attributes:
         open_recipe_requested: Emitted when the user presses Open recipe.
         save_recipe_requested: Emitted when the user presses Save recipe.
         history_requested: Emitted when the user presses History.
+        work_folder_requested: Emitted when the user presses Work folder.
         theme_toggle_requested: Emitted when the user presses the theme button.
         closing: Emitted when the window is about to close, before it closes.
     """
@@ -69,6 +75,7 @@ class MainWindow(QMainWindow):
     open_recipe_requested = Signal()
     save_recipe_requested = Signal()
     history_requested = Signal()
+    work_folder_requested = Signal()
     theme_toggle_requested = Signal()
     closing = Signal()
 
@@ -100,12 +107,14 @@ class MainWindow(QMainWindow):
         self._open_button: Final[QPushButton] = QPushButton(OPEN_RECIPE_TEXT, self)
         self._save_button: Final[QPushButton] = QPushButton(SAVE_RECIPE_TEXT, self)
         self._history_button: Final[QPushButton] = QPushButton(HISTORY_TEXT, self)
+        self._work_folder_button: Final[QPushButton] = QPushButton(WORK_FOLDER_TEXT, self)
         self._theme_button: Final[QPushButton] = QPushButton(THEME_TEXT, self)
         self._build(url_bar, setup, results, log)
         self.setStatusBar(status)
         self._open_button.clicked.connect(self._request_open_recipe)
         self._save_button.clicked.connect(self._request_save_recipe)
         self._history_button.clicked.connect(self._request_history)
+        self._work_folder_button.clicked.connect(self._request_work_folder)
         self._theme_button.clicked.connect(self._request_theme_toggle)
         self.set_recipe_name("")
 
@@ -197,12 +206,14 @@ class MainWindow(QMainWindow):
             (self._open_button, "openRecipeButton"),
             (self._save_button, "saveRecipeButton"),
             (self._history_button, "historyButton"),
+            (self._work_folder_button, "workFolderButton"),
             (self._theme_button, "themeButton"),
         )
         for button, name in named:
             button.setParent(header)
             button.setObjectName(name)
             buttons.addWidget(button)
+        self._work_folder_button.setToolTip(WORK_FOLDER_TOOLTIP)
         self._theme_button.setProperty("role", "icon")
         self._theme_button.setToolTip(THEME_TOOLTIP)
         self._theme_button.setAccessibleName(THEME_TOOLTIP)
@@ -220,6 +231,10 @@ class MainWindow(QMainWindow):
     def _request_history(self) -> None:
         """Announce that the user pressed History."""
         self.history_requested.emit()
+
+    def _request_work_folder(self) -> None:
+        """Announce that the user pressed Work folder."""
+        self.work_folder_requested.emit()
 
     def _request_theme_toggle(self) -> None:
         """Announce that the user pressed the theme button."""

@@ -4,6 +4,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -65,6 +67,11 @@ COLUMN_LIST_SPACING: Final[int] = 4
 DIALOG_MARGIN: Final[int] = 16
 DIALOG_SPACING: Final[int] = 10
 BUTTON_SPACING: Final[int] = 8
+FOLDER_NOT_OPENED_TITLE: Final[str] = "Folder not opened"
+FOLDER_NOT_CREATED_TEXT: Final[str] = "The folder {folder} could not be created: {error}."
+FOLDER_NOT_OPENED_TEXT: Final[str] = (
+    "The folder {folder} could not be opened in the file manager. Open it yourself there."
+)
 
 
 class UserDialogs:
@@ -72,7 +79,8 @@ class UserDialogs:
 
     This is the only class of the application that opens a modal dialog: a file dialog
     for where to save an export, an input dialog for a recipe name, a list of columns to
-    save the files of, the recipe and history dialogs, and a message box. The controller
+    save the files of, the recipe and history dialogs, and a message box. It also opens a
+    folder in the system's file manager (``open_folder``). The controller
     asks through it and never opens a dialog itself, so a test can hand the controller a
     subclass that answers at once.
     Every dialog belongs to the parent window and is deleted once it is closed.
@@ -186,6 +194,24 @@ class UserDialogs:
         dialog = HistoryDialog(self._history, self._parent)
         dialog.exec()
         dialog.deleteLater()
+
+    def open_folder(self, folder: Path) -> None:
+        """Open a folder in the system's file manager, such as Explorer.
+
+        The folder is created first when it does not exist yet. When it cannot be created
+        or the file manager does not open, the user is told in a message box.
+
+        Args:
+            folder: The folder to show.
+        """
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            text = FOLDER_NOT_CREATED_TEXT.format(folder=folder, error=error)
+            self.show_message(FOLDER_NOT_OPENED_TITLE, text)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self.show_message(FOLDER_NOT_OPENED_TITLE, FOLDER_NOT_OPENED_TEXT.format(folder=folder))
 
     def show_message(self, title: str, text: str) -> None:
         """Tell the user something went wrong, in plain words, until they press OK.

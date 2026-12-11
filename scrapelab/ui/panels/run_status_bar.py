@@ -12,6 +12,7 @@ from scrapelab.ui.panels.elided_label import ElidedLabel
 READY_TEXT: Final[str] = "Ready"
 STARTING_TEXT: Final[str] = "Starting…"
 SIGN_IN_TEXT: Final[str] = "Waiting for you to sign in"
+PICKING_TEXT: Final[str] = "Waiting for you to pick a part of the page"
 RUNNING_TEXT: Final[str] = "Running"
 NOTHING_DOWNLOADED_TEXT: Final[str] = "Nothing downloaded"
 SAVING_TEXT: Final[str] = "Saving files"
@@ -226,6 +227,15 @@ class RunStatusBar(QStatusBar):
         self._set_word(SIGN_IN_TEXT, "warn")
         self._progress.setVisible(False)
         self._note.set_full_text("")
+
+    def show_picking(self) -> None:
+        """Show "Waiting for you to pick a part of the page" with nothing else.
+
+        The page, the progress bar and the row count are hidden and the note emptied,
+        since a pick scrapes no page and finds no rows.
+        """
+        self._clear_details()
+        self._set_word(PICKING_TEXT, "warn")
 
     def _clear_details(self) -> None:
         """Hide the page, the progress bar and the row count, and empty the note."""

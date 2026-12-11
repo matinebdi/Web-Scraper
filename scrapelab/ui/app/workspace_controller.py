@@ -27,6 +27,7 @@ from scrapelab.core.models import (
     FetchMode,
     LogEntry,
     LogLevel,
+    PickedPart,
     PreviewFrame,
     Recipe,
     RobotsVerdict,
@@ -47,6 +48,7 @@ from scrapelab.ui.panels.run_status_bar import RunStatusBar
 from scrapelab.ui.panels.setup_panel import SetupPanel
 from scrapelab.ui.panels.url_bar import UrlBar
 from scrapelab.ui.run.download_runner import DownloadRunner
+from scrapelab.ui.run.pick_runner import PickRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
 
@@ -60,6 +62,7 @@ ANALYSE_KINDS: Final[frozenset[DatasetKind]] = frozenset(
 )
 SEPARATOR_TEXT: Final[str] = f"{'─' * 16}  New run  {'─' * 16}"
 DOWNLOAD_SEPARATOR_TEXT: Final[str] = f"{'─' * 16}  Saving files  {'─' * 16}"
+PICK_SEPARATOR_TEXT: Final[str] = f"{'─' * 16}  Picking  {'─' * 16}"
 MAX_RECIPE_NAME_CHARS: Final[int] = 64
 NOT_NAME_CHARACTERS: Final[re.Pattern[str]] = re.compile(r"\W+")
 NAME_EDGE_CHARACTERS: Final[str] = "-_ "
@@ -111,6 +114,30 @@ CHROME_CLOSED_REMEDY: Final[str] = (
     "The Chrome window was closed before the page was read. Press Run again to start over."
 )
 DOWNLOAD_STOP_MESSAGE: Final[str] = "Stopping: saving ends before the next file."
+PICK_BUSY_MESSAGE: Final[str] = (
+    "Something is still going. Press Stop, or wait for it to finish, before picking."
+)
+PICK_IN_PROGRESS_MESSAGE: Final[str] = (
+    "A pick is going. Click a part in the Chrome window, or press Stop, first."
+)
+PICK_STOP_MESSAGE: Final[str] = "Stopping: the Chrome window of the pick closes."
+PICKED_MESSAGE: Final[str] = (
+    "The selectors are filled in: {count} parts of the page match. Press Run to scrape them."
+)
+PICKED_ONE_MESSAGE: Final[str] = (
+    "The selectors are filled in: 1 part of the page matches. Press Run to scrape it."
+)
+PICK_NOT_SHOWN_MESSAGE: Final[str] = "The picked part could not be filled in: {error}."
+UNEXPECTED_PICK_LOG: Final[str] = "Picking stopped with an unexpected error: {error}"
+UNEXPECTED_PICK_TITLE: Final[str] = "Picking stopped"
+UNEXPECTED_PICK_TEXT: Final[str] = (
+    "Picking a part of the page stopped because of an unexpected error in Web Scraper: "
+    "{error}\n\nNothing was filled in. The details are in the activity log."
+)
+WORK_FOLDER_MESSAGE: Final[str] = (
+    "Work folder: {folder}. Pictures and files are saved in its downloads folder, "
+    "exports in its exports folder."
+)
 DOWNLOAD_NOT_SHOWN_MESSAGE: Final[str] = "The column of saved files could not be shown: {error}."
 UNEXPECTED_DOWNLOAD_LOG: Final[str] = "Saving the files stopped with an unexpected error: {error}"
 UNEXPECTED_DOWNLOAD_RESULT: Final[str] = "Saving the files stopped with an unexpected error."
@@ -149,6 +176,9 @@ BAD_NAME_TEXT: Final[str] = (
 )
 STORAGE_FAILED_TEXT: Final[str] = "The recipe could not be saved: {error}."
 SAVED_MESSAGE: Final[str] = "Saved the recipe “{name}” to {path}."
+PICK_SHUTDOWN_TIMEOUT_MESSAGE: Final[str] = (
+    "The pick did not stop within {seconds:.0f} seconds of closing the window."
+)
 SHUTDOWN_TIMEOUT_MESSAGE: Final[str] = (
     "The run did not stop within {seconds:.0f} seconds of closing the window."
 )
@@ -221,8 +251,17 @@ class WorkspaceController(QObject):
     lets the run go on (``ScrapeRunner.continue_after_sign_in``). Stop and closing the
     window end such a run as any other.
 
-    Closing the window hides it at once, then stops the run and the download and waits
-    for their threads (see ``shutdown``), so a slow page or file never leaves a frozen
+    "Pick on the page" (``pick``) opens the address bar's page in Chrome's own window and
+    waits for the user to click the part they want, on the pick runner. While it waits
+    the panels are in their running state, the Live preview shows the picking message,
+    the status bar says "Waiting for you to pick a part of the page", Stop ends the pick,
+    and no run or download may start. When the user clicked a part, the setup panel shows
+    it in "My selectors" and one log line says how many parts of the page match; when
+    nothing was picked, the pick's own log line has said why. The header's Work folder
+    button opens the work folder in the file manager, and the log's first line names it.
+
+    Closing the window hides it at once, then stops the run, the download and the pick
+    and waits for their threads (see ``shutdown``), so a slow page or file never leaves a frozen
     window on the screen. From then on nothing starts: a run's end handled afterwards
     is still shown and added to the history, but fetches no pictures, and Analyse, Run
     and "Save files" start nothing.
@@ -239,6 +278,7 @@ class WorkspaceController(QObject):
         status: RunStatusBar,
         runner: ScrapeRunner,
         download_runner: DownloadRunner,
+        pick_runner: PickRunner,
         signals: RunSignals,
         dialogs: UserDialogs,
         exports: ExportService,
@@ -247,6 +287,7 @@ class WorkspaceController(QObject):
         recipes: RecipeStore,
         history: HistoryStore,
         theme: ThemeManager,
+        work_folder: Path,
         parent: QObject | None = None,
     ) -> None:
         """Create the controller and connect it to the window, the panels and the run.
@@ -261,7 +302,8 @@ class WorkspaceController(QObject):
             status: The status bar.
             runner: Runs each job on its worker thread.
             download_runner: Saves the files of a dataset on its worker thread.
-            signals: The signals both runners' observers emit on.
+            pick_runner: Runs each pick on its worker thread.
+            signals: The signals every runner's observer emits on.
             dialogs: Asks the user every question and shows every message box.
             exports: Writes the shown datasets to files inside the export folder.
             downloads: Says which columns of a dataset hold addresses of files to save,
@@ -272,6 +314,8 @@ class WorkspaceController(QObject):
             recipes: Saves recipes.
             history: Records every ended run.
             theme: Switches the application between light and dark.
+            work_folder: The folder holding recipes, history, exports and downloads;
+                named in the log's first line and opened by the Work folder button.
             parent: Qt parent object, usually the window, or ``None``.
         """
         super().__init__(parent)
@@ -284,6 +328,7 @@ class WorkspaceController(QObject):
         self._status: Final[RunStatusBar] = status
         self._runner: Final[ScrapeRunner] = runner
         self._download_runner: Final[DownloadRunner] = download_runner
+        self._pick_runner: Final[PickRunner] = pick_runner
         self._dialogs: Final[UserDialogs] = dialogs
         self._exports: Final[ExportService] = exports
         self._downloads: Final[DownloadService] = downloads
@@ -291,6 +336,7 @@ class WorkspaceController(QObject):
         self._recipes: Final[RecipeStore] = recipes
         self._history: Final[HistoryStore] = history
         self._theme: Final[ThemeManager] = theme
+        self._work_folder: Final[Path] = work_folder
         self._job: ScrapeJob | None = None
         self._started_at: datetime = self._now()
         self._merger: DatasetMerger = DatasetMerger()
@@ -300,11 +346,13 @@ class WorkspaceController(QObject):
         self._download: Dataset | None = None
         self._pictures_name: str = ""
         self._busy: bool = False
+        self._picking: bool = False
         self._closing: bool = False
         self._starts: int = 0
         self._recipe: Recipe | None = None
         self._connect_requests()
         self._connect_run(signals)
+        self._log(LogLevel.INFO, WORK_FOLDER_MESSAGE.format(folder=work_folder))
 
     def analyse(self, url: str) -> None:
         """Run a one-page job that auto-detects every kind of content.
@@ -360,12 +408,56 @@ class WorkspaceController(QObject):
         if self._recipe is not None:
             self._window.set_recipe_name(self._recipe.name, edited=job != self._recipe.job)
 
-    def stop(self) -> None:
-        """Ask the current run, or the current download, to stop.
+    def pick(self) -> None:
+        """Open the address bar's page in Chrome's window and let the user pick a part of it.
 
-        A run ends before its next page, a download before its next file. The user is
-        told in the status bar and the log. Nothing happens when neither is going.
+        The address is completed with ``https://`` when it names no scheme, and shown so
+        once the pick has started. A blank address, another scheme, and a start while a
+        run, a download or another pick is going start nothing; the reason is told to the
+        user. Once the window has closed nothing starts and nothing is told.
         """
+        if self._closing:
+            return
+        try:
+            address = self._url_bar.completed(self._url_bar.url())
+        except ValueError as error:
+            self._refuse_start(str(error))
+            return
+        if self._busy or self._picking:
+            self._refuse_start(PICK_BUSY_MESSAGE)
+            return
+        try:
+            self._pick_runner.start_pick(address)
+        except (RuntimeError, ValueError):
+            self._refuse_start(PICK_BUSY_MESSAGE)
+            return
+        self._picking = True
+        self._url_bar.set_url(address)
+        self._url_bar.clear_verdict()
+        self._status.clearMessage()
+        self._status.show_picking()
+        self._set_running(True)
+        self._results.show_preview()
+        self._preview.show_picking(address)
+        if self._starts > 0:
+            self._log(LogLevel.INFO, PICK_SEPARATOR_TEXT)
+        self._starts += 1
+
+    def open_work_folder(self) -> None:
+        """Open the work folder in the system's file manager."""
+        self._dialogs.open_folder(self._work_folder)
+
+    def stop(self) -> None:
+        """Ask the current run, download or pick to stop.
+
+        A run ends before its next page, a download before its next file, a pick at once.
+        The user is told in the status bar and the log. Nothing happens when none is going.
+        """
+        if self._picking:
+            self._pick_runner.stop()
+            self._status.showMessage(PICK_STOP_MESSAGE, STATUS_MESSAGE_MS)
+            self._log(LogLevel.INFO, PICK_STOP_MESSAGE)
+            return
         if self._download is not None:
             self._download_runner.stop()
             self._status.showMessage(DOWNLOAD_STOP_MESSAGE, STATUS_MESSAGE_MS)
@@ -389,6 +481,9 @@ class WorkspaceController(QObject):
         the window has closed (``shutdown``) nothing is asked and nothing starts.
         """
         if self._closing:
+            return
+        if self._picking:
+            self._refuse_start(PICK_IN_PROGRESS_MESSAGE)
             return
         if self._job is not None:
             self._refuse_start(RUN_BEFORE_DOWNLOAD_MESSAGE)
@@ -523,12 +618,12 @@ class WorkspaceController(QObject):
         self._theme.toggle()
 
     def shutdown(self) -> None:
-        """Hide the window, then stop the run and the download and wait for their threads.
+        """Hide the window, then stop the run, the download and the pick, and wait for them.
 
         The window disappears at once, so the wait never shows as a frozen window. Each
         thread is waited for at most ``RUNNER_STOP_TIMEOUT_SECONDS``; neither is ever
         terminated. A thread still running after its wait is logged. From this call on
-        the controller is closing: no run and no download starts any more, whether asked
+        the controller is closing: no run, download or pick starts any more, whether asked
         by a button or by a run's end handled afterwards, which is still shown and added
         to the history. Calling it again changes nothing more.
         """
@@ -536,8 +631,10 @@ class WorkspaceController(QObject):
         self._window.hide()
         self._runner.stop()
         self._download_runner.stop()
+        self._pick_runner.stop()
         self._wait_for(self._runner, SHUTDOWN_TIMEOUT_MESSAGE)
         self._wait_for(self._download_runner, DOWNLOAD_SHUTDOWN_TIMEOUT_MESSAGE)
+        self._wait_for(self._pick_runner, PICK_SHUTDOWN_TIMEOUT_MESSAGE)
 
     def _wait_for(self, thread: QThread, timeout_message: str) -> None:
         """Wait for a runner's thread to end, logging ``timeout_message`` when it does not."""
@@ -552,6 +649,7 @@ class WorkspaceController(QObject):
         self._url_bar.analyse_requested.connect(self.analyse)
         self._setup.run_requested.connect(self.run)
         self._setup.stop_requested.connect(self.stop)
+        self._setup.pick_requested.connect(self.pick)
         self._results.export_requested.connect(self.export)
         self._results.download_requested.connect(self.download_files)
         self._results.current_dataset_changed.connect(self._show_download_columns)
@@ -559,6 +657,7 @@ class WorkspaceController(QObject):
         self._window.open_recipe_requested.connect(self.open_recipe)
         self._window.save_recipe_requested.connect(self.save_recipe)
         self._window.history_requested.connect(self.show_history)
+        self._window.work_folder_requested.connect(self.open_work_folder)
         self._window.theme_toggle_requested.connect(self.toggle_theme)
         self._window.closing.connect(self.shutdown)
         self._preview.continue_requested.connect(self._runner.continue_after_sign_in)
@@ -575,6 +674,7 @@ class WorkspaceController(QObject):
         signals.run_failed.connect(self._on_failed, queued)
         signals.download_completed.connect(self._on_download_completed, queued)
         signals.sign_in_requested.connect(self._on_sign_in, queued)
+        signals.pick_completed.connect(self._on_pick_completed, queued)
 
     def _start(self, job: ScrapeJob) -> bool:
         """Hand a job to the runner, then reset the panels for the new run.
@@ -588,6 +688,9 @@ class WorkspaceController(QObject):
             Whether the runner accepted the job; a refusal has been told to the user.
         """
         if self._closing:
+            return False
+        if self._picking:
+            self._refuse_start(PICK_IN_PROGRESS_MESSAGE)
             return False
         if self._download is not None:
             self._refuse_start(DOWNLOAD_IN_PROGRESS_MESSAGE)
@@ -825,11 +928,48 @@ class WorkspaceController(QObject):
         text = UNEXPECTED_DOWNLOAD_TEXT.format(error=error, root=self._downloads.root)
         self._dialogs.show_message(UNEXPECTED_DOWNLOAD_TITLE, text)
 
+    def _on_pick_completed(self, part: PickedPart | None) -> None:
+        """End the pick: back to idle, and fill in "My selectors" when a part was picked.
+
+        With ``None`` nothing more is told: the pick's own last log line said why nothing
+        was picked. A result arriving when no pick is going is ignored.
+        """
+        if not self._picking:
+            return
+        self._picking = False
+        self._preview.end_run()
+        self._status.clearMessage()
+        self._status.show_idle()
+        self._set_running(False)
+        if part is None:
+            return
+        try:
+            self._setup.set_picked(part)
+        except ValueError as error:
+            self._log(LogLevel.WARNING, PICK_NOT_SHOWN_MESSAGE.format(error=error))
+            return
+        count = part.match_count
+        message = PICKED_ONE_MESSAGE if count == 1 else PICKED_MESSAGE.format(count=count)
+        self._log(LogLevel.INFO, message)
+
+    def _on_pick_failed(self, error: str) -> None:
+        """Report a pick ended by an unexpected error and return the panels to idle."""
+        self._picking = False
+        self._preview.end_run()
+        self._log(LogLevel.ERROR, UNEXPECTED_PICK_LOG.format(error=error))
+        self._status.clearMessage()
+        self._status.show_idle()
+        self._set_running(False)
+        self._dialogs.show_message(UNEXPECTED_PICK_TITLE, UNEXPECTED_PICK_TEXT.format(error=error))
+
     def _on_failed(self, error: str) -> None:
-        """Report a run, or a download, ended by an unexpected error, and re-enable Run.
+        """Report a run, a download or a pick ended by an unexpected error; re-enable Run.
 
         A failed run also ends the live preview.
         """
+        if self._picking:
+            self._on_pick_failed(error)
+            return
         if self._download is not None:
             self._on_download_failed(error)
             return

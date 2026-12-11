@@ -17,9 +17,11 @@ from pytestqt.qtbot import QtBot
 
 from scrapelab.core.limits import MAX_HTML_PREVIEW_CHARS, MAX_PREVIEW_PAGES
 from scrapelab.core.models import FetchedPage, FrameStage, PreviewFrame
-from scrapelab.ui.panels.preview_panel import PreviewPanel
+from scrapelab.ui.panels.preview_panel import PICK_NOTE, PICK_TITLE, PreviewPanel
 
 SIGN_IN_URL: Final[str] = "https://books.example.com/account/orders"
+PICK_URL: Final[str] = "https://books.example.com/catalogue/page-1.html"
+SETTLE_MS: Final[int] = 100
 PAGE_URL: Final[str] = "https://books.example.com/page-{}.html"
 PICTURE_WIDTH: Final[int] = 64
 PICTURE_HEIGHT: Final[int] = 40
@@ -357,3 +359,55 @@ class ContinueRecorder(QObject):
     def on_continue(self) -> None:
         """Count one press."""
         self.count += 1
+
+
+class TestPreviewPanelPicking:
+    """Checks the picking message: its words, its place, its wrapping and its end."""
+
+    def test_message_takes_the_place_of_the_picture(self, preview: PreviewPanel) -> None:
+        """The message replaces the picture, names the address, and has no button."""
+        preview.show_picking(PICK_URL)
+        message = preview.findChild(QWidget, "pickMessage")
+        assert message is not None and message.isVisibleTo(preview)
+        assert not self._label(preview, "previewPicture").isVisibleTo(preview)
+        assert self._label(preview, "pickTitle").text() == PICK_TITLE
+        assert self._label(preview, "pickNote").text() == PICK_NOTE
+        assert self._label(preview, "previewUrl").text() == PICK_URL
+        assert message.findChildren(QPushButton) == []
+        sign_in = preview.findChild(QWidget, "signInMessage")
+        assert sign_in is not None and not sign_in.isVisibleTo(preview)
+
+    def test_wrapped_lines_get_the_height_they_need(
+        self, preview: PreviewPanel, qtbot: QtBot
+    ) -> None:
+        """Shown in a window, each wrapped label is as tall as its wrapped text."""
+        preview.resize(*WIDE_SIZE)
+        preview.show()
+        qtbot.waitExposed(preview)
+        preview.show_picking(PICK_URL)
+        qtbot.wait(SETTLE_MS)
+        for name in ("pickTitle", "pickNote"):
+            label = self._label(preview, name)
+            assert label.wordWrap()
+            assert label.height() >= label.heightForWidth(label.width()), name
+
+    @pytest.mark.parametrize("ending", ["clear", "end_run", "sign_in"])
+    def test_message_goes_away(self, preview: PreviewPanel, ending: str) -> None:
+        """Clearing, the end of the pick and a sign-in message take the message away."""
+        preview.show_picking(PICK_URL)
+        if ending == "clear":
+            preview.clear()
+        elif ending == "end_run":
+            preview.end_run()
+            assert self._label(preview, "previewStage").text() == ""
+        else:
+            preview.show_sign_in(SIGN_IN_URL)
+        message = preview.findChild(QWidget, "pickMessage")
+        assert message is not None and not message.isVisibleTo(preview)
+
+    @staticmethod
+    def _label(preview: PreviewPanel, name: str) -> QLabel:
+        """One of the panel's labels, by object name."""
+        label = preview.findChild(QLabel, name)
+        assert label is not None, name
+        return label

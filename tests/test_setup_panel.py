@@ -17,13 +17,22 @@ from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
 from scrapelab.core.limits import DEFAULT_DELAY_SECONDS, MAX_DELAY_SECONDS, MAX_PAGES
-from scrapelab.core.models import DatasetKind, ExtractMode, FetchMode, FieldSpec, ScrapeJob
+from scrapelab.core.models import (
+    DatasetKind,
+    ExtractMode,
+    FetchMode,
+    FieldSpec,
+    PickedPart,
+    ScrapeJob,
+)
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.elided_label import ElidedLabel
 from scrapelab.ui.panels.setup_panel import (
     FETCH_CHOICES,
     KIND_CHOICES,
     LOAD_SECTION,
+    PICK_HINT,
+    PICK_TEXT,
     PICTURES_HINT,
     PICTURES_TEXT,
     SIGN_IN_HINT,
@@ -63,6 +72,17 @@ SELECTOR_JOB: Final[ScrapeJob] = ScrapeJob(
     next_page="li.next a",
     max_pages=50,
     delay_seconds=1.0,
+)
+PICKED: Final[PickedPart] = PickedPart(
+    page_url=ADDRESS,
+    item_selector="article.product_pod",
+    fields=(
+        FieldSpec("title", "h3 a", "title"),
+        FieldSpec("link", "h3 a", "href"),
+        FieldSpec("price", "p.price_color", ""),
+        FieldSpec("picture", "img", "src"),
+    ),
+    match_count=20,
 )
 
 
@@ -380,3 +400,59 @@ class TestSetupPanelSignIn(SetupPanelChecks):
         combo = self._find(panel, QComboBox, "fetchModeCombo")
         assert isinstance(combo, QComboBox)
         combo.setCurrentIndex([choice[0] for choice in FETCH_CHOICES].index(mode))
+
+
+class TestSetupPanelPick(SetupPanelChecks):
+    """Checks "Pick on the page", its hint, its signal and ``set_picked``."""
+
+    def test_button_and_hint_sit_under_the_item_selector(self, panel: SetupPanel) -> None:
+        """In My selectors, the button and its one muted, wrapped line follow the item field."""
+        button = self._find(panel, QPushButton, "pickButton")
+        hint = self._find(panel, QLabel, "pickHint")
+        assert isinstance(button, QPushButton) and isinstance(hint, QLabel)
+        assert button.text() == PICK_TEXT
+        assert hint.text() == PICK_HINT
+        assert hint.property("role") == "muted"
+        assert hint.wordWrap()
+        assert not button.isVisibleTo(panel)
+        QTest.mouseClick(self._find(panel, QPushButton, "selectorModeButton"), LEFT)
+        assert button.isVisibleTo(panel) and hint.isVisibleTo(panel)
+        item = self._find(panel, QLineEdit, "itemSelectorField")
+        box = button.parentWidget()
+        assert box is not None and box is item.parentWidget()
+        layout = box.layout()
+        assert layout is not None
+        assert layout.indexOf(item) < layout.indexOf(button) < layout.indexOf(hint)
+
+    def test_button_requests_a_pick(self, panel: SetupPanel, qtbot: QtBot) -> None:
+        """Pressing the button emits ``pick_requested``."""
+        QTest.mouseClick(self._find(panel, QPushButton, "selectorModeButton"), LEFT)
+        with qtbot.waitSignal(panel.pick_requested, timeout=1_000):
+            QTest.mouseClick(self._find(panel, QPushButton, "pickButton"), LEFT)
+
+    def test_button_is_disabled_while_running(self, panel: SetupPanel) -> None:
+        """Nothing can be picked while a run, a download or a pick goes on."""
+        button = self._find(panel, QPushButton, "pickButton")
+        panel.set_running(True)
+        assert not button.isEnabled()
+        panel.set_running(False)
+        assert button.isEnabled()
+
+    def test_set_picked_fills_my_selectors(self, panel: SetupPanel) -> None:
+        """A picked part switches to My selectors with its item selector and fields."""
+        panel.set_job(SELECTOR_JOB)
+        panel.set_picked(PICKED)
+        selectors = self._find(panel, QWidget, "selectorOptions")
+        assert selectors.isVisibleTo(panel)
+        job = panel.job(ADDRESS)
+        assert job.extract_mode is ExtractMode.SELECTORS
+        assert job.item_selector == PICKED.item_selector
+        assert job.fields == PICKED.fields
+        assert job.next_page == SELECTOR_JOB.next_page
+        assert job.max_pages == SELECTOR_JOB.max_pages
+
+    def test_set_picked_from_auto_mode(self, panel: SetupPanel) -> None:
+        """From Auto-detect, the picked part still lands in My selectors."""
+        panel.set_picked(PICKED)
+        assert panel.job(ADDRESS).fields == PICKED.fields
+        assert not self._find(panel, QWidget, "autoOptions").isVisibleTo(panel)

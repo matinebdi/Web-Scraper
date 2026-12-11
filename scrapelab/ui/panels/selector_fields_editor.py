@@ -28,8 +28,9 @@ SELECTOR_COLUMN: Final[int] = 1
 ATTRIBUTE_COLUMN: Final[int] = 2
 MONO_COLUMNS: Final[frozenset[int]] = frozenset({SELECTOR_COLUMN, ATTRIBUTE_COLUMN})
 MONO_ROLE: Final[str] = "mono"
-NAME_COLUMN_WIDTH: Final[int] = 110
-ATTRIBUTE_COLUMN_WIDTH: Final[int] = 90
+# Narrow fixed columns leave the selector, the longest text, most of the panel's width.
+NAME_COLUMN_WIDTH: Final[int] = 88
+ATTRIBUTE_COLUMN_WIDTH: Final[int] = 76
 # As tall as the theme's text fields (34 px inside a 1 px border), so the in-place
 # editor fits its row and the text is never clipped.
 ROW_HEIGHT: Final[int] = 36
@@ -52,6 +53,8 @@ class SelectorFieldsEditor(QWidget):
     Every row is ``ROW_HEIGHT`` tall, as tall as the theme's text fields. The selector
     and attribute cells show their text in the theme's monospace families, and their
     in-place editor carries the ``mono`` role, so typing looks like the text shown.
+    A cell's text stays on one line, shortened with "…" when the column is too narrow
+    (as in the narrow setup panel), and its tooltip always holds the whole text.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -71,6 +74,7 @@ class SelectorFieldsEditor(QWidget):
         self._table.viewport().installEventFilter(self)
         self._add_button.clicked.connect(self._add_empty_row)
         self._remove_button.clicked.connect(self._remove_current_row)
+        self._table.itemChanged.connect(self._show_whole_text)
         self._update_buttons()
 
     def fields(self) -> tuple[FieldSpec, ...]:
@@ -147,6 +151,8 @@ class SelectorFieldsEditor(QWidget):
         rows.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         rows.setMinimumSectionSize(ROW_HEIGHT)
         rows.setDefaultSectionSize(ROW_HEIGHT)
+        self._table.setWordWrap(False)
+        self._table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._table.setMinimumHeight(MIN_TABLE_HEIGHT)
@@ -171,10 +177,17 @@ class SelectorFieldsEditor(QWidget):
         self._table.insertRow(row)
         for column, text in enumerate(texts):
             item = QTableWidgetItem(text)
+            item.setToolTip(text)
             if column in MONO_COLUMNS:
                 # Only the families are set; the size still comes from the style sheet.
                 item.setFont(self._mono_font)
             self._table.setItem(row, column, item)
+
+    def _show_whole_text(self, item: QTableWidgetItem) -> None:
+        """Keep a cell's whole text in its tooltip, since a narrow column shortens it."""
+        text = item.text()
+        if item.toolTip() != text:
+            item.setToolTip(text)
 
     def _add_empty_row(self) -> None:
         """Add a blank row and select it, unless the field limit is reached."""

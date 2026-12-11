@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QLabel,
+    QPlainTextEdit,
     QPushButton,
     QTableView,
 )
@@ -27,7 +28,15 @@ from scrapelab.core.limits import (
     MAX_DOWNLOAD_BYTES,
     MAX_DOWNLOAD_FILES,
 )
-from scrapelab.core.models import Dataset, DatasetKind, ExportFormat, FetchMode, RunStatus
+from scrapelab.core.models import (
+    Dataset,
+    DatasetKind,
+    ExportFormat,
+    FetchMode,
+    FieldSpec,
+    PickedPart,
+    RunStatus,
+)
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.job_codec import JobCodec
 from scrapelab.core.storage.recipe_store import RecipeStore
@@ -44,10 +53,12 @@ from scrapelab.ui.panels.run_status_bar import RunStatusBar
 from scrapelab.ui.panels.setup_panel import FETCH_CHOICES, NO_ADDRESS_MESSAGE, SetupPanel
 from scrapelab.ui.panels.url_bar import UrlBar
 from scrapelab.ui.run.download_runner import DownloadRunner
+from scrapelab.ui.run.pick_runner import PickRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
 from tests.support.fake_download_service import FakeDownloadService
 from tests.support.fake_driver_factory import FakeDriverFactory
+from tests.support.fake_pick_service import FakePickService
 from tests.support.sample_site import SampleSite
 
 RUN_TIMEOUT_MS: Final[int] = 15_000
@@ -59,6 +70,9 @@ IMAGES: Final[Dataset] = Dataset(
     ("page_url", "src", "alt"),
     ((GALLERY, "https://example.com/a.png", "A"), (GALLERY, "https://example.com/b.png", "B")),
 )
+PICKED: Final[PickedPart] = PickedPart(
+    GALLERY, "figure.photo", (FieldSpec("caption", "figcaption", ""),), 2
+)
 
 
 class BuiltApp:
@@ -69,6 +83,7 @@ class BuiltApp:
         controller: The controller connecting it.
         history: The history store the application records runs in.
         downloads: The stand-in download service the application was given.
+        picks: The stand-in pick service the application was given.
     """
 
     def __init__(
@@ -77,6 +92,7 @@ class BuiltApp:
         controller: WorkspaceController,
         history: HistoryStore,
         downloads: FakeDownloadService,
+        picks: FakePickService,
     ) -> None:
         """Keep what a test inspects.
 
@@ -85,11 +101,23 @@ class BuiltApp:
             controller: The controller connecting it.
             history: The history store the application records runs in.
             downloads: The stand-in download service the application was given.
+            picks: The stand-in pick service the application was given.
         """
         self.window = window
         self.controller = controller
         self.history = history
         self.downloads = downloads
+        self.picks = picks
+
+    def pick_runner(self) -> PickRunner:
+        """Find the pick runner the window owns.
+
+        Returns:
+            The pick runner.
+        """
+        found = self.window.findChild(PickRunner)
+        assert isinstance(found, PickRunner), "the window owns a pick runner"
+        return found
 
     def runner(self) -> ScrapeRunner:
         """Find the runner the window owns.
@@ -158,7 +186,8 @@ class BuiltApp:
         Returns:
             True once the run has ended and been shown.
         """
-        threads_ended = not self.runner().isRunning() and not self.download_runner().isRunning()
+        runners = (self.runner(), self.download_runner(), self.pick_runner())
+        threads_ended = not any(runner.isRunning() for runner in runners)
         return self.run_button().isEnabled() and threads_ended
 
 
@@ -182,19 +211,23 @@ def built(qapp: QApplication, qtbot: QtBot, tmp_path: Path) -> Iterator[BuiltApp
     history = HistoryStore(tmp_path / "history.json")
     with requests.Session() as session:
         downloads = FakeDownloadService(session, tmp_path / "downloads")
+        picks = FakePickService(session)
         app = DesktopApp(
             ScrapeService(JobPlanner(session, FakeDriverFactory(None), FakeDriverFactory(None))),
             ExportService(tmp_path / "exports", {ExportFormat.CSV: CsvExporter()}),
             RecipeStore(tmp_path / "recipes", JobCodec()),
             history,
             downloads,
+            picks,
+            tmp_path,
         )
         window, controller = app._build(DesktopApp._application())
-        built_app = BuiltApp(window, controller, history, downloads)
+        built_app = BuiltApp(window, controller, history, downloads, picks)
         yield built_app
         controller.shutdown()
         assert built_app.runner().wait(THREAD_EXIT_TIMEOUT_MS)
         assert built_app.download_runner().wait(THREAD_EXIT_TIMEOUT_MS)
+        assert built_app.pick_runner().wait(THREAD_EXIT_TIMEOUT_MS)
         window.close()
         window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -307,3 +340,31 @@ class TestDesktopApp:
         assert results.datasets()[0].columns[-1] == "file"
         assert built.status_word() == "Files saved"
         assert built.history.records() == ()
+
+    def test_pick_button_runs_through_the_pick_runner(
+        self, built: BuiltApp, qtbot: QtBot
+    ) -> None:
+        """"Pick on the page" reaches the controller, runs on the thread and fills the setup."""
+        built.picks.part = PICKED
+        url_bar = built.window.findChild(UrlBar)
+        assert isinstance(url_bar, UrlBar)
+        url_bar.set_url(GALLERY)
+        mode = built.window.findChild(QPushButton, "selectorModeButton")
+        button = built.window.findChild(QPushButton, "pickButton")
+        assert isinstance(mode, QPushButton) and isinstance(button, QPushButton)
+        QTest.mouseClick(mode, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert not built.is_idle()
+        qtbot.waitUntil(built.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert built.picks.calls == [GALLERY]
+        setup = built.window.findChild(SetupPanel)
+        assert isinstance(setup, SetupPanel)
+        assert setup.job(GALLERY).item_selector == "figure.photo"
+        assert built.history.records() == ()
+
+    def test_log_starts_with_the_work_folder(self, built: BuiltApp, tmp_path: Path) -> None:
+        """The work folder given to the application is named in the log's first line."""
+        view = built.window.findChild(QPlainTextEdit, "logView")
+        assert isinstance(view, QPlainTextEdit)
+        first = view.toPlainText().splitlines()[0]
+        assert f"Work folder: {tmp_path}." in first

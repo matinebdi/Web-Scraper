@@ -43,6 +43,12 @@ SIGN_IN_NOTE: Final[str] = (
 )
 CONTINUE_TEXT: Final[str] = "Continue"
 SIGN_IN_STAGE: Final[str] = "Waiting for you to sign in"
+PICK_TITLE: Final[str] = "Click the part you want in the Chrome window."
+PICK_NOTE: Final[str] = (
+    "The element under the pointer is outlined; a click picks it. Nothing on the page is "
+    "followed or pressed."
+)
+PICK_STAGE: Final[str] = "Waiting for your pick"
 SIGN_IN_TEXT_WIDTH: Final[int] = 420
 SIGN_IN_SPACING: Final[int] = 12
 HTML_PLACEHOLDER: Final[str] = "The HTML of each downloaded page appears here, as plain text."
@@ -82,6 +88,9 @@ class PreviewPanel(QWidget):
     While a run waits for the user to sign in (``show_sign_in()``), the picture card shows,
     in place of the picture, a message saying to sign in in the Chrome window and a
     primary Continue button; ``clear()``, ``end_run()`` and the next picture take it away.
+    While the user picks a part of a page in Chrome's window (``show_picking()``), the
+    picture card shows in the same way a message saying to click the part wanted there,
+    without a button; ``end_run()`` and ``clear()`` take it away.
 
     Memory stays bounded: one full picture, at most ``MAX_PREVIEW_PAGES`` thumbnails
     (only the latest per page number) and at most ``MAX_HTML_PREVIEW_CHARS`` characters.
@@ -89,7 +98,8 @@ class PreviewPanel(QWidget):
     ``previewUrl``, ``previewLive``, ``previewStage``, ``previewPicture``,
     ``previewThumb`` (with ``previewThumbPicture`` and ``previewThumbCaption``),
     ``previewHtml``, ``previewHtmlNote``, ``signInMessage`` (with ``signInTitle``,
-    ``signInNote`` and ``continueButton``).
+    ``signInNote`` and ``continueButton``), ``pickMessage`` (with ``pickTitle`` and
+    ``pickNote``).
 
     Attributes:
         continue_requested: Emitted when the user presses Continue on the sign-in message.
@@ -120,6 +130,7 @@ class PreviewPanel(QWidget):
         self._html_view: Final[QPlainTextEdit] = QPlainTextEdit(self)
         self._html_note: Final[QLabel] = QLabel(self)
         self._sign_in_box: Final[QWidget] = QWidget(self)
+        self._pick_box: Final[QWidget] = QWidget(self)
         self._continue_button: Final[QPushButton] = QPushButton(CONTINUE_TEXT, self)
         self._build()
         self._picture_label.installEventFilter(self)
@@ -179,30 +190,31 @@ class PreviewPanel(QWidget):
         Args:
             url: The address shown in Chrome's window for signing in.
         """
-        button = self._views.button(PICTURE_VIEW)
-        assert button is not None, "both view buttons are added in _build_toolbar"
-        button.setChecked(True)
-        self._stack.setCurrentIndex(PICTURE_VIEW)
-        self._picture_label.setVisible(False)
-        self._sign_in_box.setVisible(True)
-        self._page_label.setVisible(False)
-        self._url_label.setText(url)
-        self._url_label.setToolTip(url)
-        self._stage_label.setText(SIGN_IN_STAGE)
-        for label in (self._url_label, self._stage_label):
-            label.setVisible(True)
+        self._show_message(self._sign_in_box, url, SIGN_IN_STAGE)
         self._continue_button.setEnabled(True)
         self._continue_button.setFocus()
 
+    def show_picking(self, url: str) -> None:
+        """Show, in place of the picture, that the user is picking a part of the page.
+
+        The Picture view comes to the front, the address is shown in the toolbar, and the
+        message says to click the part wanted in Chrome's window. ``end_run()`` takes it
+        away when the pick ends.
+
+        Args:
+            url: The address of the page Chrome opens for picking.
+        """
+        self._show_message(self._pick_box, url, PICK_STAGE)
+
     def end_run(self) -> None:
-        """Take the "Live" badge and any sign-in message away because the run has ended.
+        """Take the "Live" badge and any sign-in or picking message away: the run has ended.
 
         The last picture, its page, address and stage, the strip and the HTML stay on
         show until the next ``clear()``. A picture arriving afterwards shows the badge
         again.
         """
         self._live_label.setVisible(False)
-        if not self._sign_in_box.isHidden():
+        if not (self._sign_in_box.isHidden() and self._pick_box.isHidden()):
             self._hide_sign_in()
             self._stage_label.clear()
 
@@ -299,6 +311,7 @@ class PreviewPanel(QWidget):
         card_layout.setContentsMargins(1, 1, 1, 1)
         card_layout.addWidget(self._picture_label)
         card_layout.addWidget(self._build_sign_in(card))
+        card_layout.addWidget(self._build_picking(card))
         layout = QVBoxLayout(view)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(SPACING)
@@ -335,6 +348,45 @@ class PreviewPanel(QWidget):
         self._sign_in_box.setVisible(False)
         return self._sign_in_box
 
+    def _build_picking(self, card: QFrame) -> QWidget:
+        """Build the picking message: a line and a smaller note, with no button."""
+        self._pick_box.setParent(card)
+        self._pick_box.setObjectName("pickMessage")
+        title = QLabel(PICK_TITLE, self._pick_box)
+        title.setObjectName("pickTitle")
+        title.setProperty("role", "heading")
+        note = QLabel(PICK_NOTE, self._pick_box)
+        note.setObjectName("pickNote")
+        note.setProperty("role", "muted")
+        for label in (title, note):
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setFixedWidth(SIGN_IN_TEXT_WIDTH)
+        column = QVBoxLayout(self._pick_box)
+        column.setSpacing(SIGN_IN_SPACING)
+        column.addStretch(1)
+        column.addLayout(self._centred(title))
+        column.addLayout(self._centred(note))
+        column.addStretch(1)
+        self._pick_box.setVisible(False)
+        return self._pick_box
+
+    def _show_message(self, box: QWidget, url: str, stage: str) -> None:
+        """Bring the Picture view to the front with one message box in place of the picture."""
+        self._hide_sign_in()
+        button = self._views.button(PICTURE_VIEW)
+        assert button is not None, "both view buttons are added in _build_toolbar"
+        button.setChecked(True)
+        self._stack.setCurrentIndex(PICTURE_VIEW)
+        self._picture_label.setVisible(False)
+        box.setVisible(True)
+        self._page_label.setVisible(False)
+        self._url_label.setText(url)
+        self._url_label.setToolTip(url)
+        self._stage_label.setText(stage)
+        for label in (self._url_label, self._stage_label):
+            label.setVisible(True)
+
     def _centred(self, label: QLabel) -> QHBoxLayout:
         """Centre a wrapped label of fixed width in a row of its own.
 
@@ -349,8 +401,9 @@ class PreviewPanel(QWidget):
         return row
 
     def _hide_sign_in(self) -> None:
-        """Put the picture back in place of the sign-in message."""
+        """Put the picture back in place of the sign-in or the picking message."""
         self._sign_in_box.setVisible(False)
+        self._pick_box.setVisible(False)
         self._picture_label.setVisible(True)
 
     def _request_continue(self) -> None:

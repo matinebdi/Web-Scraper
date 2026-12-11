@@ -178,6 +178,20 @@ class TestSelectorFieldsEditor:
         editor.set_fields(BOOK_FIELDS)
         assert editor.fields() == BOOK_FIELDS
 
+    def test_cells_stay_on_one_line_with_the_whole_text_in_the_tooltip(
+        self, editor: SelectorFieldsEditor
+    ) -> None:
+        """Cells are shortened, not wrapped; the tooltip follows the text, also after an edit."""
+        table = editor.findChild(QTableWidget, "fieldsTable")
+        assert isinstance(table, QTableWidget)
+        assert not table.wordWrap()
+        editor.set_fields(BOOK_FIELDS)
+        cell = table.item(0, 1)
+        assert cell is not None
+        assert cell.toolTip() == BOOK_FIELDS[0].selector
+        cell.setText("div.image_container img")
+        assert cell.toolTip() == "div.image_container img"
+
     def test_set_fields_replaces_the_rows(self, editor: SelectorFieldsEditor) -> None:
         """Setting fields again does not keep the earlier rows."""
         editor.set_fields(BOOK_FIELDS)

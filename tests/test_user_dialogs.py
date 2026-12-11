@@ -11,7 +11,11 @@ from scrapelab.core.models import ExportFormat
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.job_codec import JobCodec
 from scrapelab.core.storage.recipe_store import RecipeStore
-from scrapelab.ui.dialogs.user_dialogs import DOWNLOAD_COLUMN_TITLE, UserDialogs
+from scrapelab.ui.dialogs.user_dialogs import (
+    DOWNLOAD_COLUMN_TITLE,
+    FOLDER_NOT_OPENED_TITLE,
+    UserDialogs,
+)
 
 FIXED_TIME: Final[datetime] = datetime(2026, 12, 7, 14, 2, 11)
 COLUMNS: Final[tuple[str, ...]] = ("href", "src")
@@ -60,6 +64,34 @@ class DialogAnswerer(QObject):
         button = dialog.findChild(QPushButton, name)
         assert isinstance(button, QPushButton), f"no button named {name}"
         return button
+
+
+class MessageRecordingDialogs(UserDialogs):
+    """The real asker, except that message boxes are recorded instead of shown.
+
+    Attributes:
+        messages: Every message box asked for, as title and text.
+    """
+
+    def __init__(self, parent: QWidget, recipes: RecipeStore, history: HistoryStore) -> None:
+        """Create an asker that has shown nothing yet.
+
+        Args:
+            parent: The window, passed on to the real class.
+            recipes: Passed on to the real class.
+            history: Passed on to the real class.
+        """
+        super().__init__(parent, recipes, history)
+        self.messages: list[tuple[str, str]] = []
+
+    def show_message(self, title: str, text: str) -> None:
+        """Record the message instead of showing it.
+
+        Args:
+            title: The message box's title.
+            text: The message.
+        """
+        self.messages.append((title, text))
 
 
 @pytest.fixture
@@ -165,3 +197,21 @@ class TestDownloadColumnDialog:
         answerer = DialogAnswerer(dialogs._parent, choice)
         QTimer.singleShot(0, answerer.answer)
         return answerer
+
+
+class TestOpenFolder:
+    """Checks ``open_folder`` on the one path that never reaches the file manager."""
+
+    def test_a_file_in_place_of_the_folder_is_told(self, qtbot: QtBot, tmp_path: Path) -> None:
+        """A folder that cannot be made is told in a message box; nothing is opened."""
+        parent = QWidget()
+        qtbot.addWidget(parent)
+        recipes = RecipeStore(tmp_path / "recipes", JobCodec())
+        asker = MessageRecordingDialogs(parent, recipes, HistoryStore(tmp_path / "history.json"))
+        blocker = tmp_path / "work"
+        blocker.write_text("not a folder", encoding="utf-8")
+        asker.open_folder(blocker)
+        assert len(asker.messages) == 1
+        title, text = asker.messages[0]
+        assert title == FOLDER_NOT_OPENED_TITLE
+        assert str(blocker) in text

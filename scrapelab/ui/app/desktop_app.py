@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Final
 
 from PySide6.QtWidgets import QApplication
@@ -6,6 +7,7 @@ from scrapelab.core.crawl.scrape_service import ScrapeService
 from scrapelab.core.downloads.download_service import DownloadService
 from scrapelab.core.exporters.export_service import ExportService
 from scrapelab.core.limits import MAX_AUTO_PICTURE_BYTES, MAX_AUTO_PICTURES
+from scrapelab.core.pick.pick_service import PickService
 from scrapelab.core.storage.history_store import HistoryStore
 from scrapelab.core.storage.recipe_store import RecipeStore
 from scrapelab.ui.app.main_window import MainWindow
@@ -21,6 +23,7 @@ from scrapelab.ui.panels.setup_panel import SetupPanel
 from scrapelab.ui.panels.thumbnail_cache import ThumbnailCache
 from scrapelab.ui.panels.url_bar import UrlBar
 from scrapelab.ui.run.download_runner import DownloadRunner
+from scrapelab.ui.run.pick_runner import PickRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
 from scrapelab.ui.run.signal_observer import SignalObserver
@@ -36,9 +39,9 @@ class DesktopApp:
     Building is kept apart from the event loop, so a test can build the whole window on
     the application it already has and inspect it without blocking. The window owns
     every object it needs for its lifetime: the panels, the run signals, the scrape
-    runner, the download runner and the controller are its Qt children, and the
-    controller keeps the theme manager and the dialogs. Both runners report through one
-    ``SignalObserver`` on the same ``RunSignals``. The pictures fetched by themselves
+    runner, the download runner, the pick runner and the controller are its Qt children,
+    and the controller keeps the theme manager and the dialogs. The three runners report
+    through one ``SignalObserver`` on the same ``RunSignals``. The pictures fetched by themselves
     after a run are saved by ``downloads.limited(MAX_AUTO_PICTURES,
     MAX_AUTO_PICTURE_BYTES)``, made here, on the same download runner; "Save files"
     uses ``downloads`` itself. The results panel's tables show the pictures saved inside
@@ -52,6 +55,8 @@ class DesktopApp:
         recipes: RecipeStore,
         history: HistoryStore,
         downloads: DownloadService,
+        picks: PickService,
+        work_folder: Path,
     ) -> None:
         """Create the desktop front end; nothing is built until ``run``.
 
@@ -64,17 +69,23 @@ class DesktopApp:
                 runner's worker thread; its limits must be at least
                 ``MAX_AUTO_PICTURES`` files and ``MAX_AUTO_PICTURE_BYTES``, since the
                 picture service is made from it with those.
+            picks: Lets the user pick a part of a page in Chrome's window, on the pick
+                runner's worker thread.
+            work_folder: The folder the stores, the exports and the downloads live in;
+                named in the activity log and opened by the header's Work folder button.
         """
         self._service: Final[ScrapeService] = service
         self._exports: Final[ExportService] = exports
         self._recipes: Final[RecipeStore] = recipes
         self._history: Final[HistoryStore] = history
         self._downloads: Final[DownloadService] = downloads
+        self._picks: Final[PickService] = picks
+        self._work_folder: Final[Path] = work_folder
 
     def run(self) -> int:
         """Show the window and run the event loop until the window is closed.
 
-        When the loop ends, any run or download still going is stopped and its thread
+        When the loop ends, any run, download or pick still going is stopped and its thread
         waited for.
 
         Returns:
@@ -142,6 +153,7 @@ class DesktopApp:
         observer = SignalObserver(signals)
         runner = ScrapeRunner(self._service, observer, signals, window)
         download_runner = DownloadRunner(self._downloads, observer, signals, window)
+        pick_runner = PickRunner(self._picks, observer, signals, window)
         dialogs = UserDialogs(window, self._recipes, self._history)
         controller = WorkspaceController(
             window,
@@ -153,6 +165,7 @@ class DesktopApp:
             status,
             runner,
             download_runner,
+            pick_runner,
             signals,
             dialogs,
             self._exports,
@@ -161,6 +174,7 @@ class DesktopApp:
             self._recipes,
             self._history,
             theme,
+            self._work_folder,
             window,
         )
         return window, controller

@@ -25,7 +25,14 @@ from scrapelab.core.limits import (
     MAX_URL_LENGTH,
     MIN_DELAY_SECONDS,
 )
-from scrapelab.core.models import DatasetKind, ExtractMode, FetchMode, FieldSpec, ScrapeJob
+from scrapelab.core.models import (
+    DatasetKind,
+    ExtractMode,
+    FetchMode,
+    FieldSpec,
+    PickedPart,
+    ScrapeJob,
+)
 from scrapelab.ui.panels.bounded_double_spin_box import BoundedDoubleSpinBox
 from scrapelab.ui.panels.bounded_spin_box import BoundedSpinBox
 from scrapelab.ui.panels.elided_label import ElidedLabel
@@ -50,6 +57,10 @@ KIND_CHOICES: Final[tuple[tuple[DatasetKind, str, str, str], ...]] = (
 DEFAULT_KINDS: Final[frozenset[DatasetKind]] = frozenset(kind for kind, *_ in KIND_CHOICES)
 ITEM_LABEL: Final[str] = "Each item on the page"
 ITEM_PLACEHOLDER: Final[str] = "article.product_pod"
+PICK_TEXT: Final[str] = "Pick on the page"
+PICK_HINT: Final[str] = (
+    "Chrome opens: click the part you want, and the selectors are filled in for you."
+)
 FIELDS_LABEL: Final[str] = "Fields (name and CSS selector)"
 NEXT_LABEL: Final[str] = "Next-page link"
 NEXT_PLACEHOLDER: Final[str] = "li.next a"
@@ -110,6 +121,7 @@ BUTTON_SPACING: Final[int] = 8
 SEGMENT_MARGIN: Final[int] = 3
 SEGMENT_SPACING: Final[int] = 4
 PICTURES_GAP: Final[int] = 4
+PICK_GAP: Final[int] = 4
 LOAD_SPACING: Final[int] = 2
 
 
@@ -139,17 +151,24 @@ class SetupPanel(QWidget):
     Child object names: ``setupSettings`` (everything disabled while running),
     ``autoModeButton``, ``selectorModeButton``, ``autoOptions``, ``selectorOptions``,
     ``kindTables``, ``kindLinks``, ``kindImages``, ``kindHeadings``, ``kindMetadata``,
-    ``kindJsonLd``, ``itemSelectorField``, ``nextPageField``, ``nextPageHint``,
+    ``kindJsonLd``, ``itemSelectorField``, ``pickButton``, ``pickHint``, ``nextPageField``, ``nextPageHint``,
     ``maxPagesSpin``, ``delaySpin``, ``fetchModeCombo``, ``fetchModeHint``,
     ``signInCheck``, ``signInHint``, ``picturesCheck``, ``picturesHint``, ``runButton`` and ``stopButton``.
+
+    In "My selectors", "Pick on the page" under the item selector asks for a pick
+    (``pick_requested``): the user clicks the part they want in Chrome's window, and
+    ``set_picked`` then fills in the item selector and the fields. Like every setting it
+    is disabled while something runs.
 
     Attributes:
         run_requested: Emitted when the user presses Run.
         stop_requested: Emitted when the user presses Stop.
+        pick_requested: Emitted when the user presses "Pick on the page".
     """
 
     run_requested = Signal()
     stop_requested = Signal()
+    pick_requested = Signal()
 
     def __init__(self, fields_editor: SelectorFieldsEditor, parent: QWidget | None = None) -> None:
         """Build the panel in auto-detect mode, idle, with the default crawl options.
@@ -171,6 +190,7 @@ class SetupPanel(QWidget):
         self._selector_options: Final[QWidget] = QWidget(self._settings)
         self._kind_boxes: Final[dict[DatasetKind, QCheckBox]] = {}
         self._item_field: Final[QLineEdit] = QLineEdit(self._settings)
+        self._pick_button: Final[QPushButton] = QPushButton(PICK_TEXT, self._settings)
         self._next_field: Final[QLineEdit] = QLineEdit(self._settings)
         self._pages_spin: Final[BoundedSpinBox] = BoundedSpinBox(self._settings)
         self._delay_spin: Final[BoundedDoubleSpinBox] = BoundedDoubleSpinBox(self._settings)
@@ -186,6 +206,7 @@ class SetupPanel(QWidget):
         self._sign_in_check.toggled.connect(self._sign_in_toggled)
         self._run_button.clicked.connect(self._request_run)
         self._stop_button.clicked.connect(self._request_stop)
+        self._pick_button.clicked.connect(self._request_pick)
         self._apply_mode(ExtractMode.AUTO)
         self._apply_fetch_mode(DEFAULT_FETCH_MODE)
         self.set_running(False)
@@ -259,6 +280,23 @@ class SetupPanel(QWidget):
         self._apply_fetch_mode(job.fetch_mode)
         self._sign_in_check.setChecked(job.sign_in_first)
 
+    def set_picked(self, part: PickedPart) -> None:
+        """Fill "My selectors" with a part the user picked on the page, and show it.
+
+        The mode switches to "My selectors", the item selector becomes the part's, and
+        the fields table is replaced by the part's fields. The crawl and loading options
+        are left as they are.
+
+        Args:
+            part: The part the user clicked.
+
+        Raises:
+            ValueError: If the part has more fields than the editor holds.
+        """
+        self._fields_editor.set_fields(part.fields)
+        self._item_field.setText(part.item_selector)
+        self._apply_mode(ExtractMode.SELECTORS)
+
     def fetch_mode(self) -> FetchMode:
         """Give how the user chose to load pages; Analyse uses it too.
 
@@ -289,14 +327,16 @@ class SetupPanel(QWidget):
     def set_running(self, running: bool) -> None:
         """Switch between the idle and the running state.
 
-        Idle: Run and the settings, "How to load pages", "Sign in first" and "Show the
-        pictures" included, are enabled, Stop is disabled. Running: the reverse.
+        Idle: Run and the settings, "Pick on the page", "How to load pages", "Sign in
+        first" and "Show the pictures" included, are enabled, Stop is disabled. Running:
+        the reverse.
 
         Args:
-            running: Whether a run is going on.
+            running: Whether a run, a download or a pick is going on.
         """
         self._run_button.setEnabled(not running)
         self._stop_button.setEnabled(running)
+        self._pick_button.setEnabled(not running)
         self._settings.setEnabled(not running)
 
     def _build(self) -> None:
@@ -373,18 +413,31 @@ class SetupPanel(QWidget):
         return self._auto_options
 
     def _build_selector_options(self) -> QWidget:
-        """Build the item selector field above the labelled fields editor."""
+        """Build the item selector with the pick button and its hint, above the fields editor."""
         self._selector_options.setObjectName("selectorOptions")
         self._item_field.setObjectName("itemSelectorField")
         self._item_field.setProperty("role", "mono")
         self._item_field.setPlaceholderText(ITEM_PLACEHOLDER)
+        item = self._labelled(ITEM_LABEL, self._item_field)
+        item_layout = item.layout()
+        assert isinstance(item_layout, QVBoxLayout), "_labelled always sets a column"
+        self._pick_button.setParent(item)
+        self._pick_button.setObjectName("pickButton")
+        self._pick_button.setToolTip(PICK_HINT)
+        pick_hint = QLabel(PICK_HINT, item)
+        pick_hint.setObjectName("pickHint")
+        pick_hint.setProperty("role", "muted")
+        pick_hint.setWordWrap(True)
+        item_layout.addSpacing(PICK_GAP)
+        item_layout.addWidget(self._pick_button, 0, Qt.AlignmentFlag.AlignLeft)
+        item_layout.addWidget(pick_hint)
         fields_label = QLabel(FIELDS_LABEL, self._selector_options)
         fields_label.setProperty("role", "field-label")
         self._fields_editor.setParent(self._selector_options)
         column = QVBoxLayout(self._selector_options)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(SPACING)
-        column.addWidget(self._labelled(ITEM_LABEL, self._item_field))
+        column.addWidget(item)
         fields = QVBoxLayout()
         fields.setSpacing(LABEL_SPACING)
         fields.addWidget(fields_label)
@@ -577,3 +630,7 @@ class SetupPanel(QWidget):
     def _request_stop(self) -> None:
         """Announce that the user pressed Stop."""
         self.stop_requested.emit()
+
+    def _request_pick(self) -> None:
+        """Announce that the user pressed "Pick on the page"."""
+        self.pick_requested.emit()

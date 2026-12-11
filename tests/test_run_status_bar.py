@@ -191,6 +191,18 @@ class TestRunStatusBar:
         assert not self._label(status_bar, "rowLabel").isVisibleTo(status_bar)
         assert self._note(status_bar).full_text == ""
 
+    def test_picking_shows_a_word_and_nothing_else(self, status_bar: RunStatusBar) -> None:
+        """While the user picks a part of the page, the bar says so and shows nothing else."""
+        status_bar.show_result(self._result(RunStatus.COMPLETED, 2, (LINKS,)))
+        status_bar.show_picking()
+        word = self._label(status_bar, "statusWord")
+        assert word.text() == "Waiting for you to pick a part of the page"
+        assert word.property("tone") == "warn"
+        assert not self._label(status_bar, "pageLabel").isVisibleTo(status_bar)
+        assert not self._progress(status_bar).isVisibleTo(status_bar)
+        assert not self._label(status_bar, "rowLabel").isVisibleTo(status_bar)
+        assert self._note(status_bar).full_text == ""
+
     def test_long_note_is_shortened_and_never_widens_the_window(self, qtbot: QtBot) -> None:
         """A 2,000-character message ends in "…" on screen and is whole in the tooltip."""
         window = self._window(qtbot)

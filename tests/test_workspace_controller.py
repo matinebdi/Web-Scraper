@@ -51,6 +51,7 @@ from scrapelab.core.models import (
     FetchMode,
     FieldSpec,
     FrameStage,
+    PickedPart,
     PreviewFrame,
     Recipe,
     RobotsVerdict,
@@ -76,6 +77,11 @@ from scrapelab.ui.app.workspace_controller import (
     NO_TABLE_MESSAGE,
     RUN_BEFORE_DOWNLOAD_MESSAGE,
     NOTHING_TO_EXPORT_TITLE,
+    PICK_BUSY_MESSAGE,
+    PICK_IN_PROGRESS_MESSAGE,
+    PICK_STOP_MESSAGE,
+    UNEXPECTED_PICK_TITLE,
+    WORK_FOLDER_MESSAGE,
     PICTURES_LIMITED_MESSAGE,
     PICTURES_MESSAGE,
     RUN_IN_PROGRESS_MESSAGE,
@@ -91,7 +97,13 @@ from scrapelab.ui.panels.dataset_table_model import DECORATION_ROLE, DatasetTabl
 from scrapelab.ui.panels.log_panel import LogPanel
 from scrapelab.ui.panels.preview_panel import PreviewPanel
 from scrapelab.ui.panels.results_panel import PREVIEW_TAB_TEXT, REFUSED_TAB_TEXT, ResultsPanel
-from scrapelab.ui.panels.run_status_bar import STARTING_TEXT, STATUS_WORDS, RunStatusBar
+from scrapelab.ui.panels.run_status_bar import (
+    PICKING_TEXT,
+    READY_TEXT,
+    STARTING_TEXT,
+    STATUS_WORDS,
+    RunStatusBar,
+)
 from scrapelab.ui.panels.selector_fields_editor import SelectorFieldsEditor
 from scrapelab.ui.panels.setup_panel import (
     FETCH_CHOICES,
@@ -102,11 +114,13 @@ from scrapelab.ui.panels.setup_panel import (
 from scrapelab.ui.panels.thumbnail_cache import ThumbnailCache
 from scrapelab.ui.panels.url_bar import ALLOWED_TEXT, BLOCKED_TEXT, UrlBar
 from scrapelab.ui.run.download_runner import DownloadRunner
+from scrapelab.ui.run.pick_runner import PickRunner
 from scrapelab.ui.run.run_signals import RunSignals
 from scrapelab.ui.run.scrape_runner import ScrapeRunner
 from scrapelab.ui.run.signal_observer import SignalObserver
 from tests.support.fake_download_service import DOWNLOAD_BUG_TEXT, FakeDownloadService
 from tests.support.fake_driver_factory import FakeDriverFactory
+from tests.support.fake_pick_service import FakePickService
 from tests.support.sample_site import SampleSite
 
 RUN_TIMEOUT_MS: Final[int] = 15_000
@@ -187,6 +201,32 @@ SESSION_GONE_MESSAGE: Final[str] = (
     "BrowserError: Chrome could not run the preview script: invalid session id"
 )
 NO_CHROME_MESSAGE: Final[str] = "BrowserError: Chrome could not be started"
+SHOP: Final[str] = "https://example.com/shop.html"
+PICKED_FIELDS: Final[tuple[FieldSpec, ...]] = (
+    FieldSpec("title", "h3 a", "title"),
+    FieldSpec("link", "h3 a", "href"),
+    FieldSpec("price", "p.price", ""),
+    FieldSpec("picture", "img", "src"),
+)
+PICKED: Final[PickedPart] = PickedPart(SHOP, "article.card", PICKED_FIELDS, 20)
+OLD_SELECTORS: Final[ScrapeJob] = ScrapeJob(
+    start_url=SHOP,
+    fetch_mode=FetchMode.HTTP,
+    extract_mode=ExtractMode.SELECTORS,
+    auto_kinds=frozenset(),
+    item_selector="li.item",
+    fields=LISTING_FIELDS,
+    next_page="",
+    max_pages=2,
+    delay_seconds=MIN_DELAY_SECONDS,
+)
+PICKED_ONE: Final[PickedPart] = replace(PICKED, match_count=1)
+PICKED_LINE: Final[str] = (
+    "The selectors are filled in: 20 parts of the page match. Press Run to scrape them."
+)
+PICKED_ONE_LINE: Final[str] = (
+    "The selectors are filled in: 1 part of the page matches. Press Run to scrape it."
+)
 
 
 class FailsOnceService(ScrapeService):
@@ -349,6 +389,7 @@ class FakeUserDialogs(UserDialogs):
         name_suggestions: Every name suggested to the user.
         messages: Every message box shown, as title and text.
         history_shown: How many times the history dialog was shown.
+        opened_folders: Every folder the file manager was asked to show.
     """
 
     def __init__(self, parent: QWidget, recipes: RecipeStore, history: HistoryStore) -> None:
@@ -370,6 +411,7 @@ class FakeUserDialogs(UserDialogs):
         self.name_suggestions: list[str] = []
         self.messages: list[tuple[str, str]] = []
         self.history_shown: int = 0
+        self.opened_folders: list[Path] = []
 
     def ask_export_path(self, export_format: ExportFormat, folder: Path) -> Path | None:
         """Record the folder, create it as the real dialog does, and give the prepared path.
@@ -423,6 +465,14 @@ class FakeUserDialogs(UserDialogs):
         """Count the request instead of showing the dialog."""
         self.history_shown += 1
 
+    def open_folder(self, folder: Path) -> None:
+        """Record the folder instead of opening the file manager.
+
+        Args:
+            folder: The folder the user asked to see.
+        """
+        self.opened_folders.append(folder)
+
     def show_message(self, title: str, text: str) -> None:
         """Record the message instead of showing it.
 
@@ -450,6 +500,9 @@ class Workspace:
         picture_downloads: The stand-in's limited copy for the pictures after a run,
             which answers through ``downloads``.
         download_runner: The real download runner.
+        picks: The stand-in pick service, which starts no browser.
+        pick_runner: The real pick runner.
+        work_folder: The work folder the controller names and opens.
         dialogs: The stand-in asker.
         exports: The export service, rooted in the test's folder.
         recipes: The recipe store, in the test's folder.
@@ -489,6 +542,10 @@ class Workspace:
         self.downloads = downloads
         self.picture_downloads = downloads.limited(MAX_AUTO_PICTURES, MAX_AUTO_PICTURE_BYTES)
         self.download_runner = DownloadRunner(downloads, SignalObserver(self.signals), self.signals)
+        self._pick_session: Final[requests.Session] = requests.Session()
+        self.picks = FakePickService(self._pick_session)
+        self.pick_runner = PickRunner(self.picks, SignalObserver(self.signals), self.signals)
+        self.work_folder = folder
         self.recipes = RecipeStore(folder / "recipes", JobCodec())
         self.history = HistoryStore(folder / "history.json")
         self.dialogs = FakeUserDialogs(self.window, self.recipes, self.history)
@@ -512,6 +569,7 @@ class Workspace:
             self.status,
             self.runner,
             self.download_runner,
+            self.pick_runner,
             self.signals,
             self.dialogs,
             self.exports,
@@ -520,6 +578,7 @@ class Workspace:
             self.recipes,
             self.history,
             self.theme,
+            self.work_folder,
             self.window,
         )
         self.choose_fetch_mode(FetchMode.HTTP)
@@ -563,7 +622,8 @@ class Workspace:
         Returns:
             True once the run or the download has ended and been shown.
         """
-        threads_ended = not self.runner.isRunning() and not self.download_runner.isRunning()
+        runners = (self.runner, self.download_runner, self.pick_runner)
+        threads_ended = not any(runner.isRunning() for runner in runners)
         return self._button("runButton").isEnabled() and threads_ended
 
     def history_written(self) -> bool:
@@ -591,6 +651,14 @@ class Workspace:
         badge = self.preview.findChild(QLabel, "previewLive")
         assert isinstance(badge, QLabel), "the preview has a Live badge"
         return badge.isVisibleTo(self.preview)
+
+    def first_log_line(self) -> str:
+        """Read the log's first line, which names the work folder.
+
+        Returns:
+            The first line the log shows.
+        """
+        return self.log_text().splitlines()[0]
 
     def log_text(self) -> str:
         """Read the activity log.
@@ -714,10 +782,12 @@ class Workspace:
         QTest.mouseClick(self._button(name), Qt.MouseButton.LeftButton)
 
     def close(self) -> None:
-        """Stop the run and the download, close the window and delete every widget at once."""
+        """Stop the run, the download and the pick, close the window and delete every widget."""
         self.controller.shutdown()
         assert self.runner.wait(THREAD_EXIT_TIMEOUT_MS), "the runner thread did not end"
         assert self.download_runner.wait(THREAD_EXIT_TIMEOUT_MS), "the download did not end"
+        assert self.pick_runner.wait(THREAD_EXIT_TIMEOUT_MS), "the pick did not end"
+        self._pick_session.close()
         self.window.close()
         self.window.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -1159,7 +1229,7 @@ class TestStartAndStop:
         """Shutting down an idle workspace neither blocks nor logs anything."""
         workspace.controller.shutdown()
         assert not workspace.runner.isRunning()
-        assert workspace.log_text() == ""
+        assert workspace.log_text().splitlines() == [workspace.first_log_line()]
 
     def test_unexpected_error_is_reported(
         self, failing_workspace: Workspace, sample_site: SampleSite, qtbot: QtBot
@@ -1565,7 +1635,7 @@ class TestSaveFiles:
         assert workspace.dialogs.column_questions == [("link", "picture")]
         assert workspace.downloads.calls == []
         assert workspace.is_idle()
-        assert workspace.log_text() == ""
+        assert workspace.log_text().splitlines() == [workspace.first_log_line()]
         workspace.dialogs.download_column = "picture"
         workspace.controller.download_files()
         qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
@@ -2095,3 +2165,130 @@ class TestPicturesAfterARun:
         qtbot.waitUntil(failing_workspace.is_idle, timeout=RUN_TIMEOUT_MS)
         assert failing_workspace.status_word() == STATUS_WORDS[RunStatus.FAILED]
         assert failing_workspace.downloads.calls == []
+
+
+class TestPickOnThePage:
+    """"Pick on the page": refusals, the waiting state, Stop, and how a pick ends."""
+
+    def test_pick_fills_my_selectors_and_says_how_many_match(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """A picked part lands in My selectors; the log counts the matching parts."""
+        workspace.picks.part = PICKED
+        workspace.url_bar.set_url(SHOP)
+        workspace.click("pickButton")
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.picks.calls == [SHOP]
+        job = workspace.setup.job(SHOP)
+        assert job.extract_mode is ExtractMode.SELECTORS
+        assert (job.item_selector, job.fields) == ("article.card", PICKED_FIELDS)
+        assert workspace.log_text().splitlines()[-1].endswith(PICKED_LINE)
+        assert workspace.status_word() == READY_TEXT
+        message = workspace.preview.findChild(QWidget, "pickMessage")
+        assert message is not None and not message.isVisibleTo(workspace.preview)
+
+    def test_one_matching_part_is_said_in_the_singular(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """A part that occurs once on the page is counted as one part."""
+        workspace.picks.part = PICKED_ONE
+        workspace.url_bar.set_url(SHOP)
+        workspace.controller.pick()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.log_text().splitlines()[-1].endswith(PICKED_ONE_LINE)
+
+    def test_address_is_completed_and_shown(self, workspace: Workspace, qtbot: QtBot) -> None:
+        """An address typed without a scheme is picked with https:// and shown so."""
+        workspace.url_bar.set_url("example.com/shop.html")
+        workspace.controller.pick()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert workspace.picks.calls == [SHOP]
+        assert workspace.url_bar.url() == SHOP
+
+    def test_blank_address_starts_nothing(self, workspace: Workspace) -> None:
+        """Without an address nothing starts, and the user is told as for Analyse."""
+        workspace.controller.pick()
+        assert NO_ADDRESS_MESSAGE in workspace.status.currentMessage()
+        assert NO_ADDRESS_MESSAGE in workspace.log_text()
+        assert workspace.picks.calls == []
+        assert workspace.is_idle()
+
+    def test_waiting_for_the_pick_shows_the_message_and_stop_ends_it(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """While waiting: running state, Live preview with the message; Stop goes back to idle."""
+        workspace.picks.hold = True
+        workspace.picks.part = PICKED
+        workspace.setup.set_job(OLD_SELECTORS)
+        before = workspace.setup.job(SHOP)
+        workspace.url_bar.set_url(SHOP)
+        workspace.controller.pick()
+        assert not workspace.is_idle()
+        assert workspace._button("stopButton").isEnabled()
+        assert not workspace._button("pickButton").isEnabled()
+        assert workspace.shown_page() is workspace.preview
+        message = workspace.preview.findChild(QWidget, "pickMessage")
+        assert message is not None and message.isVisibleTo(workspace.preview)
+        assert workspace.status_word() == PICKING_TEXT
+        workspace.click("stopButton")
+        assert PICK_STOP_MESSAGE in workspace.log_text()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+        assert not message.isVisibleTo(workspace.preview)
+        assert workspace.status_word() == READY_TEXT
+        assert workspace.setup.job(SHOP) == before
+        assert "filled in" not in workspace.log_text()
+
+    def test_nothing_starts_while_a_pick_waits(self, workspace: Workspace, qtbot: QtBot) -> None:
+        """A run, a download and another pick are refused while the user picks."""
+        workspace.picks.hold = True
+        workspace.url_bar.set_url(SHOP)
+        workspace.controller.pick()
+        workspace.controller.run()
+        workspace.controller.analyse(SHOP)
+        workspace.results.show_datasets((IMAGES,))
+        workspace.controller.download_files()
+        workspace.controller.pick()
+        log = workspace.log_text()
+        assert log.count(PICK_IN_PROGRESS_MESSAGE) >= 2
+        assert PICK_BUSY_MESSAGE in log
+        assert workspace.picks.calls == [SHOP]
+        assert workspace.downloads.calls == []
+        assert workspace.history.records() == ()
+        workspace.controller.stop()
+        qtbot.waitUntil(workspace.is_idle, timeout=PROMPT_STOP_TIMEOUT_MS)
+
+    def test_unexpected_error_is_shown_and_ends_the_pick(
+        self, workspace: Workspace, qtbot: QtBot
+    ) -> None:
+        """A bug escaping the pick service is told in a message box; the panels go idle."""
+        workspace.picks.failures_left = 1
+        workspace.url_bar.set_url(SHOP)
+        workspace.controller.pick()
+        qtbot.waitUntil(workspace.is_idle, timeout=RUN_TIMEOUT_MS)
+        assert [title for title, _ in workspace.dialogs.messages] == [UNEXPECTED_PICK_TITLE]
+        assert "KeyError" in workspace.log_text()
+        assert workspace.status_word() == READY_TEXT
+
+    def test_closing_the_window_stops_the_pick(self, workspace: Workspace) -> None:
+        """Closing while the user picks stops the pick and leaves no thread running."""
+        workspace.picks.hold = True
+        workspace.url_bar.set_url(SHOP)
+        workspace.controller.pick()
+        started = time.monotonic()
+        assert workspace.window.close()
+        assert not workspace.pick_runner.isRunning()
+        assert time.monotonic() - started < PROMPT_STOP_SECONDS
+
+
+class TestWorkFolder:
+    """The work folder: named in the log's first line, opened by the header button."""
+
+    def test_first_log_line_names_the_work_folder(self, workspace: Workspace) -> None:
+        """The log starts with where pictures, files and exports are saved."""
+        expected = WORK_FOLDER_MESSAGE.format(folder=workspace.work_folder)
+        assert workspace.first_log_line().endswith(expected)
+
+    def test_button_opens_the_work_folder(self, workspace: Workspace) -> None:
+        """The header's Work folder button asks the dialogs to open the folder."""
+        workspace.click("workFolderButton")
+        assert workspace.dialogs.opened_folders == [workspace.work_folder]

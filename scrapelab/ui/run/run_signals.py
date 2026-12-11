@@ -8,8 +8,9 @@ class RunSignals(QObject):
     download of a dataset's files, emits these signals from its worker thread; a receiver
     connected with ``Qt.ConnectionType.QueuedConnection`` is then called on the window's
     thread, where it may touch widgets. Every value carried is a frozen data class, so it
-    can cross threads without being copied. A run and a download never go on at the same
-    time, so a receiver knows from what it started which of the two a signal belongs to.
+    can cross threads without being copied. A run, a download and a pick never go on at
+    the same time, so a receiver knows from what it started which of them a signal
+    belongs to.
 
     Attributes:
         log_added: Emitted with a ``LogEntry`` for each line of the activity log.
@@ -31,6 +32,9 @@ class RunSignals(QObject):
             dataset's files ends, however it ended (saved, stopped or nothing saved).
         sign_in_requested: Emitted with the address when the run waits for the user to
             sign in there in Chrome's window.
+        pick_completed: Emitted once with the ``PickedPart`` the user clicked when a pick
+            ends, or with ``None`` when nothing was picked (refused address, Stop, time
+            up, window closed or browser failure).
     """
 
     log_added = Signal(object)
@@ -42,6 +46,7 @@ class RunSignals(QObject):
     run_failed = Signal(str)
     download_completed = Signal(object)
     sign_in_requested = Signal(str)
+    pick_completed = Signal(object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         """Create the signals of one window.
