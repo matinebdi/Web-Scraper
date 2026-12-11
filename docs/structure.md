@@ -531,6 +531,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Public methods:**
   - `check(url: str) -> str`: returns the address normalised (surrounding whitespace removed, scheme and host lower-cased, fragment removed, `.` and `..` path segments resolved, empty path written as `/`), so the address that is checked is exactly the address that is requested; raises `UrlNotAllowedError` for another scheme, credentials, an overlong address, another host, another port or scheme than the start address (the only change allowed is from plain http on its default port to https on its default port), or a path that holds a backslash, `%5C` or `%2F` in either letter case, because sites and browsers read those differently from robots.txt
   - `resolve(base_url: str, link: str) -> str`: joins a link found on a page to its page address and checks the result
+  - `for_public_site(url: str) -> UrlPolicy`: class method; creates the policy of a site the user did not type, one a page or a redirect names: https only, port 443, a host name with a dot in it, never a bare name or a numeric address; raises `UrlNotAllowedError` otherwise
 - **Public attributes:**
   - `start_url: str`: the address the user typed, normalised
   - `allowed_host: str`: the only host this run may contact; a host name is compared as written, so the policy cannot see which machine a name resolves to
@@ -553,6 +554,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Works with:** `UrlPolicy` (locates robots.txt with); `RobotsRuleFinder` (finds the rule to show with); `RobotsVerdict` (returns); `RequestGuard` (holds each request to its deadline and to Stop with); `GuardedAdapter` (installs on the session); `CancelFlag` (stops on); `RequestFailureWording` (words failures with)
 - **Public methods:**
   - `check(url: str) -> RobotsVerdict`: Protego decides; a missing robots.txt (4xx other than 429) allows; a server error, 429, an answer that takes longer than `REQUEST_TIMEOUT_SECONDS` in all, a connection error or a refused or endless redirect raises `RobotsUnavailableError`, and that failure is not kept for the next check; raises `UrlNotAllowedError` when the address itself is refused by the policy, and `RunCancelledError` when the user stops the run while robots.txt is being read
+- **Notes:** a redirect of robots.txt may stay on the site or, as RFC 9309 asks of a crawler, lead to another public site that `UrlPolicy.for_public_site` allows (https, a host name with a dot in it); the rules found at the end of the redirects are the site's rules.
 
 ### `PageSource`
 
@@ -726,7 +728,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** `Extractor`
 - **File:** `scrapelab/core/extractors/image_extractor.py`
 - **Responsibility:** Lists the address and description of every image on a page.
-- **Notes:** Pages that load their pictures with JavaScript keep the real address somewhere else than `src` until the picture is needed, so the address of an `<img>` is looked for in this order: the usual lazy-loading attributes (`data-src`, `data-lazy-src`, `data-original`, `data-lazy`), `src`, the first address of the image's own `srcset` (or `data-srcset`, `data-lazy-srcset`), then the first address of a `<source>` of its `<picture>`, looking at no more than `MAX_PICTURE_SOURCES` elements. An element of another kind is listed too when its own `style` draws a picture as its background (`background` or `background-image` with `url(...)`), with an empty `alt`. Inline `data:` images with no other address and backgrounds set in a style sheet are left out.
+- **Notes:** Pages that load their pictures with JavaScript keep the real address somewhere else than `src` until the picture is needed, so the address of an `<img>` is looked for in this order: the usual lazy-loading attributes (`data-src`, `data-lazy-src`, `data-original`, `data-lazy`), `src`, the first address of the image's own `srcset` (or `data-srcset`, `data-lazy-srcset`), then the first address of a `<source>` of its `<picture>`, looking at no more than `MAX_PICTURE_SOURCES` elements. An element of another kind is listed too when its own `style` draws a picture as its background (`background` or `background-image` with `url(...)`), with an empty `alt`. Inline `data:` images with no other address and backgrounds set in a style sheet are left out. The columns are `page_url`, `src`, `alt` and `heading`. `heading` is the first heading (`h1` to `h6`) of the block the image stands in: the nearest element around the image, at most `MAX_HEADING_REACH` levels up, that holds a heading. A block holding more than `MAX_BLOCK_HEADINGS` headings is a list or a whole page, so the cell stays empty. A product card thus gives its name next to its picture. Only the first `MAX_IMAGE_HEADINGS` headings of a page take part, each read up to `MAX_IMAGE_HEADING_CHARS` characters.
 
 ### `HeadingExtractor`
 
@@ -1010,7 +1012,7 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 - **Inherits from:** nothing
 - **File:** `scrapelab/core/downloads/download_sites.py`
 - **Responsibility:** Holds the sites one download may take files from, each held to its own rules: the home site (the site of the page the files were listed on) and, for pictures, at most `max_other_sites` other sites in the order their addresses are first checked. Another site is accepted only over https on port 443 and only under a host name with a dot in it, never a bare name or a numeric address, so a page cannot send the program to a machine of the user's own network. An address and each of its redirect hops stay on the site of the address, and that site's robots.txt is asked before anything is requested from it.
-- **Works with:** `UrlPolicy`, `RobotsGate`, `RobotsRuleFinder`, `FileFetcher` (creates one of each per site, when first needed); `FileNamer` (shared by every site's fetcher); `CancelFlag` (hands to the gates and fetchers)
+- **Works with:** `UrlPolicy`, `RobotsGate`, `RobotsRuleFinder`, `FileFetcher` (creates one of each per site, when first needed; `UrlPolicy.for_public_site` holds the rule for other sites); `FileNamer` (shared by every site's fetcher); `CancelFlag` (hands to the gates and fetchers)
 - **Public methods:**
   - `check(url: str) -> str`: the address as the policy of its site normalises it; raises `UrlNotAllowedError` with the home site's refusal when no site of the download may be asked
   - `is_home(address: str) -> bool`: whether an accepted address is on the home site
@@ -1450,6 +1452,11 @@ Files that hold one class, written by `build_diagram.py` from the "Classes" sect
 | `PREVIEW_WINDOW_HEIGHT` | 800 | `scrapelab/core/limits.py` | Height of the hidden Chrome window and of one scroll step. |
 | `MAX_SCROLL_STEPS` | 20 | `scrapelab/core/limits.py` | Pictures taken while scrolling one page; bounds time and memory per page, and is deep enough for pictures a script loads as they come into view. |
 | `MAX_PICTURE_SOURCES` | 10 | `scrapelab/core/limits.py` | Elements looked at around an image for the `<source>` of its `<picture>`. |
+| `MAX_IMAGE_HEADINGS` | 5 000 | `scrapelab/core/limits.py` | Headings of one page that take part in naming its images. |
+| `MAX_HEADING_REACH` | 6 | `scrapelab/core/limits.py` | Levels looked up from an image for the block that holds its heading. |
+| `MAX_BLOCK_HEADINGS` | 3 | `scrapelab/core/limits.py` | Most headings a block may hold and still count as one item; more gives an empty `heading` cell. |
+| `MAX_IMAGE_HEADING_STEPS` | 100 | `scrapelab/core/limits.py` | Steps taken inside one heading to read its text for the `heading` cell, a step being the start or the end of an element; keeps nested headings cheap. |
+| `MAX_IMAGE_HEADING_CHARS` | 300 | `scrapelab/core/limits.py` | Characters kept of one heading in the `heading` cell. |
 | `MAX_PICTURE_SITES` | 8 | `scrapelab/core/limits.py` | Other sites one download of pictures may take them from; bounds the robots.txt files read. |
 | `SCROLL_PAUSE_SECONDS` | 0.4 | `scrapelab/core/limits.py` | Lets lazy content appear after each scroll step. |
 | `MAX_HIGHLIGHTED_ELEMENTS` | 500 | `scrapelab/core/limits.py` | Elements outlined in one picture. |
