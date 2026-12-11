@@ -149,6 +149,20 @@ uv run pyinstaller packaging/web_scraper.spec --noconfirm
 
 Google Chrome is not included. Windows may warn that the publisher is unknown, because the files are not signed.
 
+### Publishing a new version
+
+The download link of [Install on Windows](#install-on-windows) always serves the installer of the newest release, so the link never has to change. To publish a new installer:
+
+1. Write the new version number in three places: `version` in `pyproject.toml`, `AppVersion` in `packaging/web_scraper.iss`, and the status line at the top of this file. Commit and push.
+2. Build the installer with the two commands above.
+3. Create the release with the [GitHub CLI](https://cli.github.com/), with the new number in place of `0.2.0`:
+
+```sh
+gh release create v0.2.0 dist/WebScraper-Setup.exe --target main --title "Web Scraper 0.2.0" --generate-notes
+```
+
+Keep the file name `WebScraper-Setup.exe`: the link looks for that name. The release page shows the SHA-256 of the file, for anyone who wants to check a download.
+
 ## Tests and checks
 
 ```sh
