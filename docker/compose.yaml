@@ -1,0 +1,21 @@
+name: webscraper-sqlite
+
+services:
+  sqlite-viewer:
+    build: .
+    image: webscraper-sqlite
+    environment:
+      SCRAPELAB_DB: ${SCRAPELAB_DB:-}
+    volumes:
+      - type: bind
+        source: ${SCRAPELAB_WORK:-~/scrapelab}
+        target: /work
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:8765:8765"
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: "no"
