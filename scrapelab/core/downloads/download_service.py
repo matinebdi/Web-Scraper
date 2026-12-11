@@ -10,8 +10,8 @@ import requests
 
 from scrapelab.core.crawl.cancel_flag import CancelFlag
 from scrapelab.core.crawl.crawl_observer import CrawlObserver
+from scrapelab.core.downloads.download_sites import DownloadSites
 from scrapelab.core.downloads.download_tally import DownloadTally
-from scrapelab.core.downloads.file_fetcher import FileFetcher
 from scrapelab.core.downloads.file_namer import FileNamer
 from scrapelab.core.downloads.folder_meter import FolderMeter
 from scrapelab.core.errors import (
@@ -36,19 +36,18 @@ from scrapelab.core.limits import (
     MAX_DOWNLOADS_FOLDER_BYTES,
     MAX_DOWNLOADS_FOLDER_ENTRIES,
     MAX_FILE_BYTES,
+    MAX_PICTURE_SITES,
 )
 from scrapelab.core.models import (
     FILE_COLUMN,
     PAGE_URL_COLUMN,
     Dataset,
+    DatasetKind,
     DownloadResult,
     LogEntry,
     LogLevel,
     RobotsVerdict,
 )
-from scrapelab.core.policy.robots_gate import RobotsGate
-from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
-from scrapelab.core.policy.url_policy import UrlPolicy
 
 ABSOLUTE_ADDRESS: Final[re.Pattern[str]] = re.compile(r"https?://\S", re.IGNORECASE)
 UNSAFE_FOLDER_CHARS: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_-]+")
@@ -68,10 +67,15 @@ LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 class DownloadService:
     """Saves the files behind one column of a dataset, as a bounded and polite loop.
 
-    The site is the one of the page address in the dataset's first row: a ``UrlPolicy``,
-    ``RobotsRuleFinder``, ``RobotsGate``, ``FileNamer`` and ``FileFetcher`` are created
-    for it at the start of each download, and the gate and the fetcher watch the
-    download's ``CancelFlag``. The column's cells are read in row order; a blank cell is
+    The site is the one of the page address in the dataset's first row: a ``FileNamer``
+    and a ``DownloadSites`` are created for it at the start of each download, and the
+    robots gates and fetchers of the sites watch the download's ``CancelFlag``. Files
+    come from that site only, with one exception: the pictures of an ``Images`` dataset
+    may also come from at most ``MAX_PICTURE_SITES`` other sites, over https, because
+    pages usually keep their pictures on a separate image server; each such site has its
+    own robots.txt asked first (see ``DownloadSites``). When the robots.txt of another
+    site cannot be read, its pictures are skipped and the download goes on.
+    The column's cells are read in row order; a blank cell is
     ignored and a relative address is read against its row's page address. Each
     different address, as the policy normalises it, is downloaded once however many
     rows hold it. The addresses the policy refuses (another site, another scheme...)
@@ -98,7 +102,8 @@ class DownloadService:
     after each of these. It ends early when the user presses Stop (also during a
     file, which then leaves nothing behind), when the next file is within
     ``max_file_bytes`` but would take the bytes written past ``max_total_bytes``, and
-    when robots.txt cannot be read, in which case nothing more is requested.
+    when the robots.txt of the page's own site cannot be read, in which case nothing
+    more is requested.
 
     ``run`` never raises a ``ScraperError``. An error that is not a ``ScraperError`` is
     a programming error: it ends the download with what was saved so far and is
@@ -305,10 +310,10 @@ class DownloadService:
         if not dataset.rows:
             return LogLevel.WARNING, "The dataset has no rows, so there is no file to save."
         try:
-            policy = UrlPolicy(dataset.rows[0][0])
+            sites = self._sites_of(dataset, cancel)
         except UrlNotAllowedError as error:
             return LogLevel.ERROR, self._sentence(f"The download could not start: {error}")
-        refusals = self._collect(dataset, position, policy, tally)
+        refusals = self._collect(dataset, position, sites, tally)
         if not refusals:
             column = dataset.columns[position]
             return LogLevel.WARNING, f"The column {column} holds no address to save."
@@ -326,40 +331,50 @@ class DownloadService:
             tally.use_folder(self._new_folder(dataset.name))
         except ExportError as error:
             return LogLevel.ERROR, self._sentence(f"No folder could be made for the files: {error}")
-        robots = RobotsGate(self._session, policy, RobotsRuleFinder(), cancel)
-        namer = FileNamer()
+        return self._loop(tried, sites, observer, cancel, tally)
+
+    def _sites_of(self, dataset: Dataset, cancel: CancelFlag) -> DownloadSites:
+        """The sites a download of this dataset may take files from.
+
+        Raises:
+            UrlNotAllowedError: If the page address in the first row is not one a run
+                may start at.
+        """
+        others = MAX_PICTURE_SITES if dataset.kind is DatasetKind.IMAGES else 0
         timeout, max_bytes = self._timeout_seconds, self._max_file_bytes
-        fetcher = FileFetcher(self._session, policy, robots, namer, cancel, timeout, max_bytes)
-        return self._loop(tried, robots, fetcher, observer, cancel, tally)
+        page_url = dataset.rows[0][0]
+        return DownloadSites(
+            self._session, page_url, FileNamer(), cancel, timeout, max_bytes, others
+        )
 
     def _collect(
-        self, dataset: Dataset, position: int, policy: UrlPolicy, tally: DownloadTally
+        self, dataset: Dataset, position: int, sites: DownloadSites, tally: DownloadTally
     ) -> dict[str, str]:
         """Read the column's different addresses in row order and note each row's address.
 
         Returns:
             Every different address, in the order first seen, mapped to the reason the
-            policy refuses it, or to an empty string when it may be requested. An address
-            the policy accepts is written as the policy normalises it.
+            sites refuse it, or to an empty string when it may be requested. An address
+            that is accepted is written as the policy of its site normalises it.
         """
         refusals: dict[str, str] = {}
         for row_number, row in enumerate(dataset.rows):
             cell = row[position].strip()
             if not cell:
                 continue
-            key, refusal = self._address_of(row[0], cell, policy)
+            key, refusal = self._address_of(row[0], cell, sites)
             refusals.setdefault(key, refusal)
             tally.add_row(row_number, key)
         return refusals
 
-    def _address_of(self, page_url: str, cell: str, policy: UrlPolicy) -> tuple[str, str]:
-        """The address a cell stands for, and why the policy refuses it (empty if it does not)."""
+    def _address_of(self, page_url: str, cell: str, sites: DownloadSites) -> tuple[str, str]:
+        """The address a cell stands for, and why the sites refuse it (empty if they do not)."""
         try:
             joined = urldefrag(urljoin(page_url.strip(), cell)).url
         except ValueError:
             return cell, "the address cannot be read"
         try:
-            return policy.check(joined), ""
+            return sites.check(joined), ""
         except UrlNotAllowedError as error:
             return joined, str(error)
 
@@ -428,8 +443,7 @@ class DownloadService:
     def _loop(
         self,
         addresses: tuple[str, ...],
-        robots: RobotsGate,
-        fetcher: FileFetcher,
+        sites: DownloadSites,
         observer: CrawlObserver,
         cancel: CancelFlag,
         tally: DownloadTally,
@@ -445,12 +459,17 @@ class DownloadService:
                 return self._stopped(tally)
             observer.progress(number, total)
             try:
-                full = self._attempt(address, robots, fetcher, observer, cancel, tally)
+                full = self._attempt(address, sites, observer, cancel, tally)
             except RunCancelledError:
                 return self._stopped(tally)
             except RobotsUnavailableError as error:
-                text = f"The site's robots.txt could not be read, so no file was requested: {error}"
-                return LogLevel.ERROR, self._sentence(text)
+                if sites.is_home(address):
+                    text = "The site's robots.txt could not be read, so no file was requested"
+                    return LogLevel.ERROR, self._sentence(f"{text}: {error}")
+                sites.close(address)
+                text = f"Skipped {address} and the other files of its site: {error}"
+                self._skip(observer, tally, text)
+                full = False
             if full:
                 tally.skip(total - number + 1)
                 return LogLevel.WARNING, self._full_message(address, tally)
@@ -459,13 +478,14 @@ class DownloadService:
     def _attempt(
         self,
         address: str,
-        robots: RobotsGate,
-        fetcher: FileFetcher,
+        sites: DownloadSites,
         observer: CrawlObserver,
         cancel: CancelFlag,
         tally: DownloadTally,
     ) -> bool:
-        """Put one address the policy accepts to robots.txt, wait, then save its file.
+        """Put one accepted address to its site's robots.txt, wait, then save its file.
+
+        An address on a site that was closed is counted as skipped without a log line.
 
         Returns:
             True when the file would take the download past ``max_total_bytes``, which
@@ -476,7 +496,10 @@ class DownloadService:
             RobotsUnavailableError: If robots.txt cannot be read.
             ScraperError: If the policy refuses an address it accepted before.
         """
-        verdict = robots.check(address)
+        if sites.is_closed(address):
+            tally.skip()
+            return False
+        verdict = sites.robots_for(address).check(address)
         if not verdict.allowed:
             rule = self._rule(verdict)
             self._skip(observer, tally, f"Skipped {address}: robots.txt does not allow it ({rule})")
@@ -486,7 +509,7 @@ class DownloadService:
         tally.mark_requested()
         room = self._max_total_bytes - tally.written_bytes
         try:
-            path = fetcher.fetch(address, self._folder_of(tally), room)
+            path = sites.fetcher_for(address).fetch(address, self._folder_of(tally), room)
         except DownloadFullError:
             return True
         except DataLimitError as error:

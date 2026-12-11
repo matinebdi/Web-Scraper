@@ -35,8 +35,70 @@ class TestImageExtractor:
         assert images.rows[0][2] == "Oak side table"
 
     def test_inline_and_missing_sources_are_skipped(self) -> None:
-        """``data:`` images, images without ``src`` and blank ``src`` are left out."""
-        html = "<img src='data:image/png;base64,AAAA'><img data-src='lazy.png'><img src=' '>"
+        """``data:`` images, images without any address and blank ``src`` are left out."""
+        html = "<img src='data:image/png;base64,AAAA'><img alt='nothing'><img src=' '>"
+        assert ImageExtractor().extract(PAGES.inline(html)) == ()
+
+    @pytest.mark.parametrize(
+        ("html", "expected"),
+        [
+            pytest.param("<img data-src='lazy.png'>", "lazy.png", id="data-src-alone"),
+            pytest.param(
+                "<img src='data:image/gif;base64,AAAA' data-src='/real.jpg'>",
+                "real.jpg",
+                id="data-src-behind-inline-placeholder",
+            ),
+            pytest.param(
+                "<img src='/spacer.gif' data-lazy-src='/real.jpg'>",
+                "real.jpg",
+                id="lazy-address-before-placeholder-file",
+            ),
+            pytest.param("<img data-original='a/b.webp'>", "a/b.webp", id="data-original"),
+            pytest.param(
+                "<img srcset='small.jpg 480w, large.jpg 1080w'>", "small.jpg", id="srcset"
+            ),
+            pytest.param("<img srcset='one.png, two.png 2x'>", "one.png", id="srcset-bare"),
+            pytest.param("<img data-srcset='set.jpg 1x'>", "set.jpg", id="data-srcset"),
+            pytest.param(
+                "<picture><source srcset='wide.avif 2x'><img alt='x'></picture>",
+                "wide.avif",
+                id="picture-source",
+            ),
+            pytest.param(
+                "<div style='height:9px; background-image: url(\"bg/hero.jpg\")'></div>",
+                "bg/hero.jpg",
+                id="background-image",
+            ),
+            pytest.param(
+                "<a style='BACKGROUND:#fff url( tile.png ) no-repeat'>x</a>",
+                "tile.png",
+                id="background-shorthand",
+            ),
+            pytest.param(
+                "<picture><source data-srcset='late.webp'>"
+                "<img src='data:image/gif;base64,AAAA'></picture>",
+                "late.webp",
+                id="picture-lazy-source",
+            ),
+        ],
+    )
+    def test_images_filled_in_by_scripts_are_listed(self, html: str, expected: str) -> None:
+        """The address a script would put in ``src`` later is read where the page keeps it."""
+        (images,) = ImageExtractor().extract(PAGES.inline(html))
+        assert [row[1] for row in images.rows] == [PAGES.url(expected)]
+
+    def test_other_addresses_in_a_style_are_not_pictures(self) -> None:
+        """A cursor, a list marker and an inline ``data:`` background give nothing."""
+        html = (
+            "<p style='cursor: url(hand.cur), auto'>a</p>"
+            "<ul style='list-style-image: url(dot.png)'><li>b</li></ul>"
+            "<div style='background: url(data:image/png;base64,AAAA)'></div>"
+        )
+        assert ImageExtractor().extract(PAGES.inline(html)) == ()
+
+    def test_source_outside_a_picture_is_not_an_image_address(self) -> None:
+        """A ``<source>`` of a video next to an image without address gives nothing."""
+        html = "<video><source srcset='clip.mp4'><img alt='x'></video>"
         assert ImageExtractor().extract(PAGES.inline(html)) == ()
 
     def test_page_without_images_gives_nothing(self) -> None:
@@ -52,6 +114,12 @@ class TestImageExtractorWorkIsBounded:
         [
             pytest.param("<img src=data:x>" * 150_000, id="150000-inline-images"),
             pytest.param("<span>" * 200_000 + "<img src=/x>" * 20_000, id="deep-images"),
+            pytest.param(
+                "<i style='background:url(/x)'>" * 40_000, id="40000-nested-backgrounds"
+            ),
+            pytest.param(
+                "<i style='background:" + "url( " * 600_000 + "'>", id="3000000-character-style"
+            ),
             pytest.param(
                 "<img src='/" + "x" * 2_400_000 + "' alt='" + "y " * 1_200_000 + "'>",
                 id="4800000-character-attributes",

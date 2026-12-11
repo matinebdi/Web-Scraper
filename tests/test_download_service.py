@@ -270,7 +270,7 @@ class TestDownloadService:
         self, sample_site: SampleSite, http_session: requests.Session, tmp_path: Path
     ) -> None:
         """Thousands of addresses on other sites give one warning, naming the first."""
-        cells = tuple(f"https://elsewhere.test/{index}.png" for index in range(MANY_REFUSED))
+        cells = tuple(f"http://elsewhere.test/{index}.png" for index in range(MANY_REFUSED))
         observer = RecordingObserver()
         result = self._run(sample_site, http_session, tmp_path, cells, observer)
         assert (result.saved, result.skipped, result.failed) == (0, MANY_REFUSED, 0)

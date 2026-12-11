@@ -51,7 +51,8 @@ PREVIEW_WINDOW_WIDTH: Final[int] = 1_280
 PREVIEW_WINDOW_HEIGHT: Final[int] = 800
 PREVIEW_FRAME_INTERVAL_SECONDS: Final[float] = 0.3
 MAX_LOADING_FRAMES: Final[int] = 100
-MAX_SCROLL_STEPS: Final[int] = 6
+MAX_SCROLL_STEPS: Final[int] = 20
+MAX_PICTURE_SOURCES: Final[int] = 10
 SCROLL_PAUSE_SECONDS: Final[float] = 0.4
 MAX_HIGHLIGHTED_ELEMENTS: Final[int] = 500
 MAX_SCREENSHOT_BYTES: Final[int] = 4_000_000
@@ -70,6 +71,7 @@ FILE_NAME_MAX_CHARS: Final[int] = 80
 # What the automatic fetch of a run's pictures may save: less than a download the user asks for.
 MAX_AUTO_PICTURES: Final[int] = 100
 MAX_AUTO_PICTURE_BYTES: Final[int] = 100_000_000
+MAX_PICTURE_SITES: Final[int] = 8
 # The downloads folder as a whole; a download is refused once the folder holds this much.
 MAX_DOWNLOADS_FOLDER_BYTES: Final[int] = 2_000_000_000
 # Entries looked at while the downloads folder is measured; more counts as full.
