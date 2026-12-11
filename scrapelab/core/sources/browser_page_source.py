@@ -196,6 +196,60 @@ class BrowserPageSource(PageSource):
         self._recorder.scan(driver, loaded_url, page_number, self._cancel)
         return self._read_page(driver, address, loaded_url, page_number)
 
+    @property
+    def driver(self) -> WebDriver:
+        """The open browser, for a caller that works on a page ``load()`` left in it.
+
+        Raises:
+            RuntimeError: If ``open()`` has not been called, or ``close()`` was.
+        """
+        if self._driver is None:
+            raise RuntimeError("call open() before using the browser")
+        return self._driver
+
+    def load(self, url: str) -> str:
+        """Load one page with every check of ``fetch()``, but take no picture and read nothing.
+
+        The page is loaded and waited for as ``fetch()`` does, with the same bounds: the
+        address is checked by the policy before loading and at every loading step,
+        Chrome's own error pages are refused, and an address the page ended on other than
+        the one asked for must be allowed by robots.txt. The page is not scrolled, no
+        picture is taken and its HTML is not read; it stays in the browser for the caller.
+
+        Args:
+            url: Absolute address of the page; checked by the policy here.
+
+        Returns:
+            The address the loaded page shows, normalised by the policy.
+
+        Raises:
+            RuntimeError: If ``open()`` has not been called, or ``close()`` was.
+            UrlNotAllowedError: If the policy refuses the address, or the browser shows an
+                address the policy refuses at any loading step or afterwards.
+            RobotsDisallowedError: If the page ended on another address than the one asked
+                for and robots.txt does not allow it.
+            RobotsUnavailableError: If robots.txt has to be asked and cannot be read.
+            RunCancelledError: If the stop request was raised before or while the page
+                loaded, or a browser command failed after it was.
+            FetchError: If the page does not finish loading in time, Chrome times out, or
+                Chrome shows its own error page instead.
+            BrowserError: If Chrome fails in any other way, or chromedriver is lost.
+        """
+        driver = self.driver
+        address = self._policy.check(url)
+        if self._cancel.is_cancelled:
+            raise RunCancelledError(f"stopped before {address} was loaded")
+        self._set_script_timeout(driver, LOADING_STEP_TIMEOUT_SECONDS, address)
+        deadline = time.monotonic() + self._load_timeout_seconds
+        try:
+            driver.get(address)
+        except DRIVER_ERRORS as error:
+            raise self._failure(error, address) from error
+        loaded_url = self._wait_until_loaded(driver, address, None, deadline)
+        self._set_script_timeout(driver, PAGE_LOAD_TIMEOUT_SECONDS, loaded_url)
+        self._check_robots(address, loaded_url)
+        return loaded_url
+
     def present(self, url: str) -> None:
         """Show a page in Chrome's window for the user to sign in, without reading it.
 
@@ -247,7 +301,7 @@ class BrowserPageSource(PageSource):
             LOGGER.warning("Chrome did not quit cleanly: %s", error)
 
     def _wait_until_loaded(
-        self, driver: WebDriver, address: str, page_number: int, deadline: float
+        self, driver: WebDriver, address: str, page_number: int | None, deadline: float
     ) -> str:
         """Take a ``LOADING`` picture per step until the document is complete.
 
@@ -260,7 +314,8 @@ class BrowserPageSource(PageSource):
         Args:
             driver: The browser loading the page.
             address: The address asked for, already accepted by the policy.
-            page_number: Position of the page in the run, starting at 1.
+            page_number: Position of the page in the run, starting at 1; None takes no
+                picture, as for ``load()``.
             deadline: ``time.monotonic()`` value after which the wait gives up.
 
         Returns:
@@ -277,8 +332,9 @@ class BrowserPageSource(PageSource):
             state = self._ready_state(driver, address)
             if state is not None:
                 shown = self._shown_address(driver, address)
-                stage = FrameStage.LOADING
-                self._recorder.capture(driver, shown, page_number, stage, self._cancel)
+                if page_number is not None:
+                    stage = FrameStage.LOADING
+                    self._recorder.capture(driver, shown, page_number, stage, self._cancel)
                 if state == LOADED_STATE:
                     self._check_not_error_page(driver, address)
                     return shown

@@ -410,6 +410,36 @@ class ScrapeResult:
 
 
 @dataclass(frozen=True, slots=True)
+class PickedPart:
+    """The part of a page the user picked by clicking it, ready to be used as selectors.
+
+    Attributes:
+        page_url: Address of the page the part was picked on.
+        item_selector: CSS selector of the part; when the part repeats on the page, the
+            selector matches every one of them. Must not be blank.
+        fields: The fields read from each item by default, in column order.
+        match_count: How many parts of the page the selector matched when it was picked,
+            at least 1.
+    """
+
+    page_url: str
+    item_selector: str
+    fields: tuple[FieldSpec, ...]
+    match_count: int
+
+    def __post_init__(self) -> None:
+        """Reject a part that could not be scraped.
+
+        Raises:
+            ValueError: If the selector is blank or nothing was matched.
+        """
+        if not self.item_selector.strip():
+            raise ValueError("a picked part needs a selector")
+        if self.match_count < 1:
+            raise ValueError(f"a picked part matches at least 1 element, got {self.match_count}")
+
+
+@dataclass(frozen=True, slots=True)
 class DownloadResult:
     """How saving the files behind one column of a dataset ended.
 

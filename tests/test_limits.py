@@ -105,6 +105,15 @@ class TestLimits:
         )
         assert all(count > 0 for count in counts)
 
+    def test_pick_limits(self) -> None:
+        """A pick waits minutes, looks often, and proposes fewer fields than a job holds."""
+        assert limits.PICK_TIMEOUT_SECONDS == 300.0
+        assert limits.PICK_POLL_SECONDS == 0.3
+        assert limits.MAX_PICK_FIELDS == 8
+        assert limits.MAX_PICK_SELECTOR_CHARS == 500
+        assert 0 < limits.PICK_POLL_SECONDS < limits.PICK_TIMEOUT_SECONDS
+        assert 0 < limits.MAX_PICK_FIELDS <= limits.MAX_FIELDS
+
     def test_user_agent_names_the_program(self) -> None:
         """The user agent is a plain product token, so robots.txt rules can address it."""
         assert limits.USER_AGENT.startswith("scrapelab")

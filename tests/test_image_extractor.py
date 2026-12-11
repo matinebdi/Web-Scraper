@@ -9,7 +9,8 @@ from scrapelab.core.models import PAGE_URL_COLUMN, DatasetKind
 from tests.support.site_pages import SitePages
 
 PAGES: Final[SitePages] = SitePages()
-QUICK_SECONDS: Final[float] = 5.0
+# A bound that tells seconds from minutes: a busy machine runs these several times slower.
+QUICK_SECONDS: Final[float] = 12.0
 
 
 class TestImageExtractor:

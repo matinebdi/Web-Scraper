@@ -84,5 +84,9 @@ MAX_DOWNLOADS_FOLDER_ENTRIES: Final[int] = 100_000
 
 # Longest a run waits for the user to sign in in the Chrome window.
 SIGN_IN_TIMEOUT_SECONDS: Final[float] = 600.0
+PICK_TIMEOUT_SECONDS: Final[float] = 300.0
+PICK_POLL_SECONDS: Final[float] = 0.3
+MAX_PICK_FIELDS: Final[int] = 8
+MAX_PICK_SELECTOR_CHARS: Final[int] = 500
 
 RUNNER_STOP_TIMEOUT_SECONDS: Final[float] = 45.0

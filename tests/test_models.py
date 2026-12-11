@@ -21,6 +21,7 @@ from scrapelab.core.models import (
     FetchMode,
     FieldSpec,
     FrameStage,
+    PickedPart,
     PreviewFrame,
     Recipe,
     RunRecord,
@@ -118,6 +119,34 @@ class TestFieldSpec:
         """A field without a selector could never find a value."""
         with pytest.raises(ValueError, match="selector"):
             FieldSpec("title", "", "")
+
+
+class TestPickedPart:
+    """Checks the invariants of a part picked by clicking it."""
+
+    def test_part_keeps_what_was_picked(self) -> None:
+        """A part holds its page, selector, fields and match count, and is frozen."""
+        part = PickedPart(PAGE_URL, "article.product", (TITLE_FIELD,), 20)
+        assert (part.page_url, part.item_selector, part.fields, part.match_count) == (
+            PAGE_URL,
+            "article.product",
+            (TITLE_FIELD,),
+            20,
+        )
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            part.match_count = 3  # type: ignore[misc]  # the assignment itself is under test
+
+    @pytest.mark.parametrize("selector", ["", "   "])
+    def test_blank_selector_is_rejected(self, selector: str) -> None:
+        """A part without a selector could not be scraped."""
+        with pytest.raises(ValueError, match="selector"):
+            PickedPart(PAGE_URL, selector, (), 1)
+
+    @pytest.mark.parametrize("count", [0, -1])
+    def test_part_that_matches_nothing_is_rejected(self, count: int) -> None:
+        """The clicked part itself is always matched, so the count is at least 1."""
+        with pytest.raises(ValueError, match="at least 1"):
+            PickedPart(PAGE_URL, "article.product", (), count)
 
 
 class TestScrapeJob:

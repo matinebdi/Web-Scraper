@@ -145,6 +145,52 @@ class TestSelectorExtractor:
         assert [record.levelno for record in caplog.records] == [logging.WARNING]
         assert "skipped 3 items" in caplog.records[0].getMessage()
 
+    def test_scope_reads_the_item_itself(self) -> None:
+        """``:scope`` gives the item's whole text, or an attribute of the item element."""
+        html = (
+            "<a class='i' href='one.html'> Oak <b>table</b> </a>"
+            "<a class='i' href='two.html'>Pine</a>"
+        )
+        fields = (FieldSpec("text", ":scope", ""), FieldSpec("link", " :scope ", "href"))
+        page = PAGES.inline(html)
+        (records,) = SelectorExtractor("a.i", fields).extract(page)
+        assert [row[1:] for row in records.rows] == [
+            ("Oak table", PAGES.url("one.html")),
+            ("Pine", PAGES.url("two.html")),
+        ]
+
+    @pytest.mark.parametrize(
+        ("image", "expected"),
+        [
+            ("<img src='a.png'>", "a.png"),
+            ("<img data-src='lazy.png' src='data:image/gif;base64,R0lGOD'>", "lazy.png"),
+            ("<img srcset='small.png 1x, big.png 2x'>", "small.png"),
+            ("<picture><source srcset='p.webp 1x'><img alt='x'></picture>", "p.webp"),
+        ],
+        ids=["src", "lazy", "srcset", "picture"],
+    )
+    def test_src_of_an_image_finds_a_script_filled_address(
+        self, image: str, expected: str
+    ) -> None:
+        """A field reading ``src`` from an ``<img>`` finds its address as ImageExtractor does."""
+        extractor = SelectorExtractor("div.i", (FieldSpec("image", "img", "src"),))
+        (records,) = extractor.extract(PAGES.inline(f"<div class='i'>{image}</div>"))
+        assert records.rows[0][1] == PAGES.url(expected)
+
+    def test_src_of_an_image_without_a_web_address_is_read_as_written(self) -> None:
+        """An image with only an inline picture keeps its ``src`` as the page wrote it."""
+        html = "<div class='i'><img src='data:image/gif;base64,R0lGOD'></div>"
+        extractor = SelectorExtractor("div.i", (FieldSpec("image", "img", "src"),))
+        (records,) = extractor.extract(PAGES.inline(html))
+        assert records.rows[0][1] == "data:image/gif;base64,R0lGOD"
+
+    def test_src_of_another_element_is_read_as_an_attribute(self) -> None:
+        """Only an ``<img>`` is looked at by ImageAddress; a ``<script src>`` is not."""
+        html = "<div class='i'><script src='s.js' data-src='no.js'></script></div>"
+        extractor = SelectorExtractor("div.i", (FieldSpec("script", "script", "src"),))
+        (records,) = extractor.extract(PAGES.inline(html))
+        assert records.rows[0][1] == PAGES.url("s.js")
+
     def test_more_items_than_rows_are_refused_before_reading(self) -> None:
         """One item more than ``MAX_ROWS_PER_DATASET`` is refused with ``DataLimitError``."""
         html = "<li>x</li>" * (MAX_ROWS_PER_DATASET + 1)

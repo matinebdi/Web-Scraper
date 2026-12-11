@@ -7,6 +7,7 @@ from parsel import Selector
 
 from scrapelab.core.errors import DataLimitError, ExtractionError
 from scrapelab.core.extractors.extractor import Extractor
+from scrapelab.core.extractors.image_address import ImageAddress
 from scrapelab.core.extractors.linear_translator import LinearTranslator
 from scrapelab.core.extractors.selector_guard import SelectorGuard
 from scrapelab.core.limits import (
@@ -20,6 +21,8 @@ from scrapelab.core.models import PAGE_URL_COLUMN, Dataset, DatasetKind, Fetched
 
 RECORDS_DATASET_NAME: Final[str] = "Records"
 LINK_ATTRIBUTES: Final[frozenset[str]] = frozenset({"href", "src"})
+IMAGE_ATTRIBUTE: Final[str] = "src"
+IMAGE_TAG: Final[str] = "img"
 PROBE_HTML: Final[str] = "<html><body></body></html>"
 ELEMENT_XPATH: Final[str] = "self::*"
 # One item more than a dataset may hold is enough to know the page has too many.
@@ -41,7 +44,13 @@ class SelectorExtractor(Extractor):
     against the page address). A field that matches nothing in an item, or whose element
     lacks the attribute, gives an empty cell. Parsel's ``::text`` and ``::attr(name)``
     may be used in a selector. Only the first match of a field is built; the others are
-    never turned into Python objects.
+    never turned into Python objects. The selector ``:scope`` matches the item itself, so
+    a field can read the item's whole text or an attribute of the item element.
+
+    A field that reads ``src`` from an ``<img>`` gets the address an ``ImageAddress``
+    finds (lazy-loading attributes, ``src``, ``srcset``, the ``<source>`` of its
+    ``<picture>``), so a picture whose ``src`` a script fills in later still gives its
+    address; when it finds none, the ``src`` as written is read as for any attribute.
 
     Every selector is checked when the extractor is created, so a mistake is reported
     before the crawl starts, never in the middle of it. A field named ``page_url`` is
@@ -92,6 +101,7 @@ class SelectorExtractor(Extractor):
             message = f"a field may not be named {PAGE_URL_COLUMN!r}: it holds the page address"
             raise ExtractionError(message)
         self._fields: Final[tuple[FieldSpec, ...]] = fields
+        self._image_address: Final[ImageAddress] = ImageAddress()
         self._translator: Final[LinearTranslator] = LinearTranslator()
         item_xpath = self._compile(item_selector, "item selector")
         self._items_xpath: Final[str] = ITEMS_TO_READ_XPATH.format(xpath=item_xpath)
@@ -221,6 +231,10 @@ class SelectorExtractor(Extractor):
         if not node.xpath(ELEMENT_XPATH):
             # A text or attribute node (``::text``, ``::attr()``) has no attributes.
             return "", 0
+        if attribute.lower() == IMAGE_ATTRIBUTE and node.root.tag == IMAGE_TAG:
+            address = self._image_address.of(page_url, node.root)
+            if address is not None:
+                return address, len(address)
         written = node.attrib.get(attribute, "")
         value = written.strip()
         if value and attribute.lower() in LINK_ATTRIBUTES:
