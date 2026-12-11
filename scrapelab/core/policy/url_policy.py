@@ -1,3 +1,4 @@
+import ipaddress
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
@@ -10,6 +11,8 @@ ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 DEFAULT_PORTS: Final[Mapping[str, int]] = MappingProxyType({"http": 80, "https": 443})
 UPGRADE_FROM: Final[tuple[str, int]] = ("http", 80)
 UPGRADE_TO: Final[tuple[str, int]] = ("https", 443)
+SECURE_SCHEME: Final[str] = "https"
+NAME_SEPARATOR: Final[str] = "."
 DOT_SEGMENTS: Final[Mapping[str, str]] = MappingProxyType(
     {
         ".": ".",
@@ -70,6 +73,44 @@ class UrlPolicy:
         self._allowed_host: Final[str] = host
         self._allowed_origins: Final[frozenset[tuple[str, int]]] = frozenset(origins)
         self._start_url: Final[str] = self.check(start_url)
+
+    @classmethod
+    def for_public_site(cls, url: str) -> "UrlPolicy":
+        """Create the policy of a site the user did not type: one a page or a redirect names.
+
+        Such a site is reached only over https on its usual port and only under a host
+        name with a dot in it, never a bare name or a numeric address, so a page or a
+        redirect cannot send the program to a machine of the user's own network.
+
+        Args:
+            url: An absolute address on that site.
+
+        Returns:
+            The policy that allows https on port 443 on the host of ``url`` and nothing else.
+
+        Raises:
+            UrlNotAllowedError: If ``url`` is malformed, is not an https address, or its
+                host is a bare name or a numeric address.
+        """
+        try:
+            parts = urlsplit(url.strip())
+            host = (parts.hostname or "").lower()
+        except ValueError as error:
+            raise UrlNotAllowedError("the address of the other site is malformed") from error
+        named = NAME_SEPARATOR in host and not cls._is_number(host)
+        if parts.scheme.lower() != SECURE_SCHEME or not named:
+            message = f"{host!r} is not reached: another site is visited only over https,"
+            raise UrlNotAllowedError(f"{message} under a host name with a dot in it")
+        return cls(f"{SECURE_SCHEME}://{host}/")
+
+    @staticmethod
+    def _is_number(host: str) -> bool:
+        """Whether a host is written as a numeric address (IPv4 or IPv6)."""
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return True
 
     @property
     def start_url(self) -> str:

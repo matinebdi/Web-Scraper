@@ -326,3 +326,35 @@ class TestUrlPolicyAmbiguousPaths:
         policy = UrlPolicy(START_URL)
         address = "https://books.example.com/a%20b/100%25.html"
         assert policy.check(address) == address
+
+
+class TestUrlPolicyPublicSite:
+    """``for_public_site``: the policy of a site a page or a redirect names."""
+
+    def test_https_site_under_a_dotted_name_is_allowed(self) -> None:
+        """The policy allows https on port 443 on that host and nothing else."""
+        policy = UrlPolicy.for_public_site("https://Images.Example.net/a/b.png?w=3")
+        assert policy.allowed_host == "images.example.net"
+        assert policy.check("https://images.example.net/c.png") == "https://images.example.net/c.png"
+        with pytest.raises(UrlNotAllowedError):
+            policy.check("http://images.example.net/c.png")
+        with pytest.raises(UrlNotAllowedError):
+            policy.check("https://images.example.net:8443/c.png")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            pytest.param("http://images.example.net/a.png", id="plain-http"),
+            pytest.param("https://192.168.1.10/a.png", id="private-number"),
+            pytest.param("https://127.0.0.1/a.png", id="loopback-number"),
+            pytest.param("https://[::1]/a.png", id="loopback-ipv6"),
+            pytest.param("https://router/a.png", id="bare-name"),
+            pytest.param("https:///a.png", id="no-host"),
+            pytest.param("https://[bad/a.png", id="malformed"),
+            pytest.param("ftp://images.example.net/a.png", id="other-scheme"),
+        ],
+    )
+    def test_other_addresses_are_refused(self, url: str) -> None:
+        """Plain http, numeric addresses and bare names never become a site."""
+        with pytest.raises(UrlNotAllowedError):
+            UrlPolicy.for_public_site(url)

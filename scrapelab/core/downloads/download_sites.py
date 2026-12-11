@@ -1,4 +1,3 @@
-import ipaddress
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -13,9 +12,6 @@ from scrapelab.core.policy.robots_gate import RobotsGate
 from scrapelab.core.policy.robots_rule_finder import RobotsRuleFinder
 from scrapelab.core.policy.url_policy import UrlPolicy
 
-SECURE_SCHEME: Final[str] = "https"
-NAME_SEPARATOR: Final[str] = "."
-
 
 class DownloadSites:
     """The sites one download may take files from, each held to its own rules.
@@ -23,9 +19,10 @@ class DownloadSites:
     The home site is the site of the page the files were listed on. A download of
     pictures may also take them from other sites, because most pages keep their pictures
     on a separate image server: at most ``max_other_sites`` of them, in the order their
-    addresses are first checked. Another site is accepted only over https on its usual
-    port and only under a host name with a dot in it, never a bare name or a numeric
-    address, so a page cannot send the program to a machine of the user's own network.
+    addresses are first checked. Another site is accepted only as
+    ``UrlPolicy.for_public_site`` allows: over https on its usual port and under a host
+    name with a dot in it, never a bare name or a numeric address, so a page cannot send
+    the program to a machine of the user's own network.
 
     Every site gets its own ``UrlPolicy``, ``RobotsGate`` and ``FileFetcher``, made when
     first needed: an address and each of its redirect hops stay on the site of the
@@ -200,35 +197,19 @@ class DownloadSites:
 
         A site not seen before is taken in while fewer than ``max_other_sites`` are.
         """
-        host = self._other_host(url)
-        if host is None:
+        if self._max_other_sites == 0:
             return None
-        known = self._policies.get(host)
+        try:
+            policy = UrlPolicy.for_public_site(url)
+        except UrlNotAllowedError:
+            return None
+        known = self._policies.get(policy.allowed_host)
         if known is not None:
             return known
         if len(self._policies) > self._max_other_sites:
             return None
-        try:
-            policy = UrlPolicy(f"{SECURE_SCHEME}://{host}/")
-        except UrlNotAllowedError:
-            return None
-        self._policies[host] = policy
+        self._policies[policy.allowed_host] = policy
         return policy
-
-    def _other_host(self, url: str) -> str | None:
-        """Host of an https address under a dotted name, in lower case, or None."""
-        try:
-            parts = urlsplit(url.strip())
-            host = (parts.hostname or "").lower()
-        except ValueError:
-            return None
-        if parts.scheme.lower() != SECURE_SCHEME or NAME_SEPARATOR not in host:
-            return None
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            return host
-        return None
 
     def _host(self, address: str) -> str:
         """Host of an address, in lower case; empty when it cannot be read."""

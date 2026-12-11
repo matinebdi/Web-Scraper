@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urljoin
 
 import requests
 from protego import Protego
@@ -39,7 +40,10 @@ class RobotsGate:
 
     The file is downloaded on the first ``check()`` from the root of the run's host, with
     this program's user agent. Redirects are followed one hop at a time, at most
-    ``MAX_REDIRECTS``, and every hop must pass the run's ``UrlPolicy``. Each hop has
+    ``MAX_REDIRECTS``. A hop stays on the site or, as RFC 9309 asks of a crawler, goes
+    on to another site that ``UrlPolicy.for_public_site`` allows (https, a host name
+    with a dot in it); the rules found at the end of the redirects are the site's rules.
+    Each hop has
     ``timeout_seconds`` in all, from sending the request to the last byte read, and ends
     at once when the user presses Stop: a ``RequestGuard`` watches every hop and cuts its
     connection when the time is up or the run's ``CancelFlag`` is raised, also while the
@@ -147,6 +151,7 @@ class RobotsGate:
             RunCancelledError: If the run's flag is raised before or during a hop.
         """
         address = self._robots_url
+        policy = self._policy
         for _ in range(MAX_REDIRECTS + 1):
             if self._cancel.is_cancelled:
                 raise RunCancelledError(f"the run was stopped before {address} was read")
@@ -157,7 +162,7 @@ class RobotsGate:
                     text = self._text_of(address, response, guard)
                     self._robots_url = address
                     return text
-                address = self._next_hop(address, response)
+                address, policy = self._next_hop(address, response, policy)
         message = f"{self._robots_url} redirects more than {MAX_REDIRECTS} times"
         raise RobotsUnavailableError(message)
 
@@ -203,18 +208,43 @@ class RobotsGate:
             )
         return None
 
-    def _next_hop(self, address: str, response: requests.Response) -> str:
-        """Return the address a redirect points to, once the policy accepts it.
+    def _next_hop(
+        self, address: str, response: requests.Response, policy: UrlPolicy
+    ) -> tuple[str, UrlPolicy]:
+        """Return the address a redirect points to and the policy of the site it is on.
+
+        Args:
+            address: The address that answered with the redirect.
+            response: Its answer.
+            policy: The policy of the site ``address`` is on.
+
+        Returns:
+            The target, normalised, with ``policy`` when it stays on the same site, or
+            with the policy of the other public site it leads to.
 
         Raises:
-            RobotsUnavailableError: If the redirect has no target or the policy refuses it.
+            RobotsUnavailableError: If the redirect has no target, or the target is on
+                neither the same site nor another site that may be visited.
         """
         location = response.headers.get("Location")
         if not location:
             raise RobotsUnavailableError(f"{address} redirects without a Location header")
         try:
-            return self._policy.resolve(address, location)
-        except UrlNotAllowedError as error:
+            return policy.resolve(address, location), policy
+        except UrlNotAllowedError:
+            return self._other_site_hop(address, location)
+
+    def _other_site_hop(self, address: str, location: str) -> tuple[str, UrlPolicy]:
+        """Return a redirect target on another public site, with that site's policy.
+
+        Raises:
+            RobotsUnavailableError: If the target is not on a site that may be visited.
+        """
+        try:
+            target = urljoin(address, location.strip())
+            other = UrlPolicy.for_public_site(target)
+            return other.check(target), other
+        except (UrlNotAllowedError, ValueError) as error:
             raise RobotsUnavailableError(f"{address} redirects to a refused address") from error
 
     def _text_of(self, address: str, response: requests.Response, guard: RequestGuard) -> str:
